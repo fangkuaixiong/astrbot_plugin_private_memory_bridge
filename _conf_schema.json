@@ -115,5 +115,13 @@
     "default": 128,
     "minimum": 1,
     "maximum": 1024
+  },
+  "recent_skip_count": {
+    "description": "当前会话跳过最近条数",
+    "hint": "检索时跳过当前会话最近 N 条（已在上下文里），更早的历史仍可注入，救回被上下文压缩挤掉的内容。默认 20，设 0 表示当前会话全部参与。",
+    "type": "int",
+    "default": 20,
+    "minimum": 0,
+    "maximum": 500
   }
 }
