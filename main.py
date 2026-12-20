@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.2.1
+"""记忆心 v1.2.2
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，注入 system prompt，补上跨会话记忆。
@@ -25,12 +25,16 @@ from astrbot.api import logger
 from astrbot.api.event import filter
 from astrbot.api.star import Context, Star, register
 try:
+    from astrbot.api.agents import TextPart as _TextPart
+except Exception:
+    _TextPart = None
+try:
     from astrbot.api.web import request as _web_request
 except Exception:
     _web_request = None
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.2.1"
+_VERSION = "1.2.2"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 
 # 中文按 2-gram 切，英文按单词切
@@ -144,6 +148,40 @@ def _plain_text(value):
         except Exception:
             pass
     return text
+
+
+def _inject_temp(req, current_prompt, injection):
+    """把内容作为本轮临时数据注入，不写进对话历史、不污染缓存。
+
+    优先用官方 TextPart(text=...).mark_as_temp() 追加到 extra_user_content_parts；
+    老版本不支持时回退到 system_prompt 追加。
+    """
+    if _TextPart is not None:
+        try:
+            parts = getattr(req, "extra_user_content_parts", None)
+            if parts is None:
+                parts = []
+                req.extra_user_content_parts = parts
+            parts.append(_TextPart(text=injection).mark_as_temp())
+            return True
+        except Exception:
+            pass
+    req.system_prompt = current_prompt + injection
+    return False
+
+
+def _already_injected(req, current_prompt):
+    """检查本轮是否已注入过（临时 part 或 system_prompt）。"""
+    if _INJECT_MARK in (current_prompt or ""):
+        return True
+    for part in (getattr(req, "extra_user_content_parts", None) or []):
+        try:
+            text = getattr(part, "text", "") or ""
+            if _INJECT_MARK in text:
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def _keyword_terms(keywords):
@@ -985,7 +1023,7 @@ class PrivateMemoryBridge(Star):
                 return
 
             current_prompt = getattr(req, "system_prompt", "") or ""
-            if _INJECT_MARK in current_prompt:
+            if _already_injected(req, current_prompt):
                 return
             umo = getattr(event, "unified_msg_origin", "")
             if callable(umo):
@@ -1088,7 +1126,7 @@ class PrivateMemoryBridge(Star):
                             "</private_memory_history_json>\n"
                             f"{_INJECT_MARK}\n"
                         )
-                        req.system_prompt = current_prompt + injection
+                        _inject_temp(req, current_prompt, injection)
                         return
 
             sessions = await self._load_history(str(umo))
@@ -1151,7 +1189,7 @@ class PrivateMemoryBridge(Star):
                 "</private_memory_history_json>\n"
                 f"{_INJECT_MARK}\n"
             )
-            req.system_prompt = current_prompt + injection
+            _inject_temp(req, current_prompt, injection)
             if diag:
                 logger.info("[pmb-diag] 已注入 %d 条跨会话历史 (%d 字符, umo=%s)",
                             len(picked), used_chars, str(umo)[:50])
