@@ -1,6 +1,6 @@
 # 记忆心
 
-![version](https://img.shields.io/badge/version-v1.2.4-blue)
+![version](https://img.shields.io/badge/version-v1.2.5-blue)
 ![AstrBot](https://img.shields.io/badge/AstrBot-4.x-orange)
 ![Python](https://img.shields.io/badge/Python-3.8%2B-green)
 ![license](https://img.shields.io/badge/license-MIT-lightgrey)

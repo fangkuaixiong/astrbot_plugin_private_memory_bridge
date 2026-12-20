@@ -99,6 +99,7 @@ async function loadConfig() {
       field("最多扫描会话数", "max_conversations", "number", config.max_conversations),
       field("注入最大字符数", "max_chars", "number", config.max_chars),
       field("关键词最短长度", "min_keyword_len", "number", config.min_keyword_len),
+      field("当前会话跳过最近条数", "recent_skip_count", "number", config.recent_skip_count),
       field("实验功能总开关（默认关闭）", "experimental_enabled", "select", config.experimental_enabled, [true, false]),
       field("实验性：相同 UMO 并发读取合并", "singleflight_enabled", "select", config.singleflight_enabled, [true, false]),
       field("Single-Flight 等待超时（秒）", "singleflight_timeout", "number", config.singleflight_timeout),
@@ -150,10 +151,11 @@ async function saveConfig() {
   $("confForm").querySelectorAll("[data-k]").forEach((el) => {
     let v = el.value;
     if (["max_entries", "max_conversations", "max_chars", "min_keyword_len",
-         "singleflight_timeout", "singleflight_pending_max", "max_cache_chars_per_user"].includes(el.dataset.k)) {
+         "singleflight_timeout", "singleflight_pending_max", "max_cache_chars_per_user",
+         "recent_skip_count", "local_history_max"].includes(el.dataset.k)) {
       v = Number(v);
     }
-    if (["enabled", "experimental_enabled", "singleflight_enabled"].includes(el.dataset.k)) {
+    if (["local_history_enabled", "debug_logging", "enabled", "experimental_enabled", "singleflight_enabled"].includes(el.dataset.k)) {
       v = v === "true" || v === "1";
     }
     body[el.dataset.k] = v;

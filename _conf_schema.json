@@ -44,7 +44,7 @@
   },
   "max_entries": {
     "description": "最多导入多少条历史对话",
-    "hint": "按关键词匹配后最多注入 N 条历史到 system prompt。范围 0-1000，默认 8。设为 0 表示不导入任何历史（等同关闭注入）。",
+    "hint": "按关键词匹配后最多注入 N 条历史到本轮临时用户内容。范围 0-1000，默认 8。设为 0 表示不注入任何历史（等同关闭注入）。",
     "type": "int",
     "default": 8,
     "minimum": 0,
@@ -60,10 +60,10 @@
   },
   "max_chars": {
     "description": "注入内容最大字符数",
-    "hint": "防止注入过多撑爆上下文，默认 200。",
+    "hint": "防止注入过多撑爆上下文，默认 50。历史仅通过本轮临时用户内容提供，不修改 system_prompt。",
     "type": "int",
-    "default": 200,
-    "minimum": 200,
+    "default": 50,
+    "minimum": 50,
     "maximum": 20000
   },
   "min_keyword_len": {
@@ -87,6 +87,14 @@
     "default": 50000,
     "minimum": 5000,
     "maximum": 200000
+  },
+  "recent_skip_count": {
+    "description": "当前会话跳过最近条数",
+    "hint": "检索时跳过当前会话最近 N 条（已在上下文里），更早的历史仍可注入，救回被上下文压缩挤掉的内容。默认 20，设 0 表示当前会话全部参与。",
+    "type": "int",
+    "default": 20,
+    "minimum": 0,
+    "maximum": 500
   },
   "experimental_enabled": {
     "description": "实验功能总开关",
@@ -115,13 +123,5 @@
     "default": 128,
     "minimum": 1,
     "maximum": 1024
-  },
-  "recent_skip_count": {
-    "description": "当前会话跳过最近条数",
-    "hint": "检索时跳过当前会话最近 N 条（已在上下文里），更早的历史仍可注入，救回被上下文压缩挤掉的内容。默认 20，设 0 表示当前会话全部参与。",
-    "type": "int",
-    "default": 20,
-    "minimum": 0,
-    "maximum": 500
   }
 }
