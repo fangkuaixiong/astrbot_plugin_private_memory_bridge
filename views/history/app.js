@@ -1,0 +1,197 @@
+const $ = (id) => document.getElementById(id);
+
+// bridge 可能晚于脚本注入，动态获取并等待
+function getBridge() {
+  return window.AstrBotPluginView || window.AstrBotPluginPage || null;
+}
+async function waitBridge() {
+  for (let i = 0; i < 100; i++) {
+    const b = getBridge();
+    if (b) return b;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return null;
+}
+
+let models = [];
+let config = {};
+
+function msg(el, text, ok) {
+  el.textContent = text || "";
+  el.className = "msg " + (ok ? "ok" : "err");
+}
+
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[c]));
+}
+
+async function loadHistory() {
+  const box = $("convList");
+  box.innerHTML = "<div class='card'>加载中…</div>";
+  try {
+    const d = await getBridge().apiGet("history");
+    if (!d || !d.ok) { msg($("histMsg"), "加载失败：" + (d && d.error || "未知"), false); return; }
+    const convs = d.conversations || [];
+    msg($("histMsg"), "共 " + d.total + " 个会话", true);
+    if (!convs.length) { box.innerHTML = "<div class='card'>暂无历史记录（发几条消息后再刷新）</div>"; return; }
+    box.innerHTML = convs.map((c, i) => `
+      <div class="card">
+        <div class="conv-count">${c.count} 条</div>
+        <div class="conv-title">${esc(c.sender_name || c.title || "无标题对话")}</div>
+        <div class="conv-id">${c.umo && c.umo.includes("FriendMessage") ? "私聊 · " : ""}${esc(c.umo || c.conversation_id)}</div>
+        <button class="btn-import" data-umo="${esc(c.umo || "")}" data-cid="${esc(c.conversation_id || "")}" data-name="${esc(c.sender_name || c.title || "对话")}">导入此对话</button>
+        <div class="toggle" data-i="${i}">展开查看 ▾</div>
+        <div class="lines" id="lines-${i}">
+          ${(c.lines || []).map((l) => `<div class="line">${esc(l)}</div>`).join("")}
+        </div>
+      </div>`).join("");
+    box.querySelectorAll(".toggle").forEach((t) => {
+      t.addEventListener("click", () => {
+        const target = $("lines-" + t.dataset.i);
+        target.classList.toggle("open");
+        t.textContent = target.classList.contains("open") ? "收起 ▴" : "展开查看 ▾";
+      });
+    });
+    box.querySelectorAll(".btn-import").forEach((b) => {
+      b.addEventListener("click", () => doImport(b.dataset.umo, b.dataset.cid, b.dataset.name));
+    });
+  } catch (e) {
+    msg($("histMsg"), "加载失败：" + e.message, false);
+  }
+}
+
+const MODE_LABELS = {plugin: "插件本地检索", model: "模型智能检索", hybrid: "模型+插件混合", custom: "自定义关键词"};
+
+function field(label, key, type, value, opts) {
+  if (type === "select") {
+    const options = (opts || []).map((o) => {
+      const shown = (key === "search_mode" && MODE_LABELS[o]) ? MODE_LABELS[o] : (o || "默认");
+      return `<option value="${esc(o)}" ${String(o) === String(value) ? "selected" : ""}>${esc(shown)}</option>`;
+    }).join("");
+    return `<div class="field"><label>${label}</label><select data-k="${key}">${options}</select></div>`;
+  }
+  if (type === "textarea") {
+    return `<div class="field"><label>${label}</label><textarea data-k="${key}">${esc(value || "")}</textarea></div>`;
+  }
+  return `<div class="field"><label>${label}</label><input data-k="${key}" type="${type}" value="${esc(value == null ? "" : value)}"></div>`;
+}
+
+async function loadConfig() {
+  try {
+    const d = await getBridge().apiGet("config");
+    if (!d || !d.ok) { msg($("confMsg"), "加载失败：" + (d && d.error || "未知"), false); return; }
+    config = d.config || {};
+    models = d.models || [];
+    const form = $("confForm");
+    form.innerHTML = [
+      field("启用本地历史库（毫秒检索）", "local_history_enabled", "select", config.local_history_enabled, [true, false]),
+      field("本地历史库最大条数", "local_history_max", "number", config.local_history_max),
+      field("诊断日志开关（排查用，默认关）", "debug_logging", "select", config.debug_logging, [true, false]),
+      field("启用插件", "enabled", "select", config.enabled, [true, false]),
+      field("检索模式", "search_mode", "select", config.search_mode,
+            ["plugin", "model", "hybrid", "custom"]),
+      field("关键词提取模型（留空=默认）", "keyword_model_id", "select", config.keyword_model_id,
+            [""].concat(models)),
+      field("自定义关键词（逗号/顿号/空格分隔）", "custom_keywords", "textarea", config.custom_keywords),
+      field("最多导入条数（0-1000，0=不导入）", "max_entries", "number", config.max_entries),
+      field("最多扫描会话数", "max_conversations", "number", config.max_conversations),
+      field("注入最大字符数", "max_chars", "number", config.max_chars),
+      field("关键词最短长度", "min_keyword_len", "number", config.min_keyword_len),
+      field("实验功能总开关（默认关闭）", "experimental_enabled", "select", config.experimental_enabled, [true, false]),
+      field("实验性：相同 UMO 并发读取合并", "singleflight_enabled", "select", config.singleflight_enabled, [true, false]),
+      field("Single-Flight 等待超时（秒）", "singleflight_timeout", "number", config.singleflight_timeout),
+      field("Single-Flight 最大待处理 UMO 数", "singleflight_pending_max", "number", config.singleflight_pending_max),
+      field("每个 UMO 的缓存字符上限", "max_cache_chars_per_user", "number", config.max_cache_chars_per_user),
+    ].join("");
+    msg($("confMsg"), "已加载，模型 " + models.length + " 个", true);
+  } catch (e) {
+    msg($("confMsg"), "加载失败：" + e.message, false);
+  }
+}
+
+async function doRefresh(btn, targetMsg, then) {
+  btn.disabled = true;
+  try {
+    const d = await getBridge().apiPost("refresh", {});
+    msg(targetMsg, d.ok ? d.message : "失败：" + d.error, !!d.ok);
+    if (d.ok && then) await then(d);
+  } catch (e) {
+    msg(targetMsg, "失败：" + e.message, false);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function doImport(umo, conversationId, name) {
+  if (!umo || !conversationId) { msg($("histMsg"), "该会话缺少 UMO 或会话 ID，无法安全导入", false); return; }
+  msg($("histMsg"), "正在导入「" + name + "」…", true);
+  try {
+    const d = await getBridge().apiPost("import", {mode: "conversation", umo: umo, conversation_id: conversationId});
+    msg($("histMsg"), d.ok ? ("该会话新增导入 " + d.imported + " 条记录") : ("导入失败：" + d.error), !!d.ok);
+  } catch (e) {
+    msg($("histMsg"), "导入失败：" + e.message, false);
+  }
+}
+
+async function doImportAll() {
+  msg($("histMsg"), "正在导入全部私聊历史，可能需要几十秒…", true);
+  try {
+    const d = await getBridge().apiPost("import", {mode: "all"});
+    msg($("histMsg"), d.ok ? ("已导入 " + d.imported + " 条（" + d.users + " 个用户，" + d.conversations + " 个会话）") : ("导入失败：" + d.error), !!d.ok);
+  } catch (e) {
+    msg($("histMsg"), "导入失败：" + e.message, false);
+  }
+}
+
+async function saveConfig() {
+  const body = {};
+  $("confForm").querySelectorAll("[data-k]").forEach((el) => {
+    let v = el.value;
+    if (["max_entries", "max_conversations", "max_chars", "min_keyword_len",
+         "singleflight_timeout", "singleflight_pending_max", "max_cache_chars_per_user"].includes(el.dataset.k)) {
+      v = Number(v);
+    }
+    if (["enabled", "experimental_enabled", "singleflight_enabled"].includes(el.dataset.k)) {
+      v = v === "true" || v === "1";
+    }
+    body[el.dataset.k] = v;
+  });
+  try {
+    const d = await getBridge().apiPost("config", body);
+    msg($("confMsg"), d.ok ? "已保存" : "失败：" + d.error, !!d.ok);
+  } catch (e) {
+    msg($("confMsg"), "失败：" + e.message, false);
+  }
+}
+
+function bind() {
+  document.querySelectorAll(".tab").forEach((t) => {
+    t.addEventListener("click", () => {
+      document.querySelectorAll(".tab").forEach((x) => x.classList.remove("on"));
+      document.querySelectorAll(".panel").forEach((x) => x.classList.remove("on"));
+      t.classList.add("on");
+      $(t.dataset.p).classList.add("on");
+    });
+  });
+  $("btnRefresh").addEventListener("click", (e) =>
+    doRefresh(e.target, $("histMsg"), loadHistory));
+  $("btnReloadHist").addEventListener("click", loadHistory);
+  $("btnImportAll").addEventListener("click", doImportAll);
+  $("btnRefresh2").addEventListener("click", (e) =>
+    doRefresh(e.target, $("confMsg"), () => loadConfig()));
+  $("btnSave").addEventListener("click", saveConfig);
+}
+
+(async function init() {
+  const bridge = await waitBridge();
+  if (!bridge) {
+    msg($("histMsg"), "页面组件未就绪，请刷新页面重试", false);
+    msg($("confMsg"), "页面组件未就绪，请刷新页面重试", false);
+    return;
+  }
+  try { await bridge.ready(); } catch (e) {}
+  bind();
+  await Promise.all([loadHistory(), loadConfig()]);
+})();

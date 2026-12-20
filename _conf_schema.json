@@ -1,0 +1,119 @@
+{
+  "local_history_enabled": {
+    "description": "启用本地历史库（毫秒检索）",
+    "hint": "默认开启。私聊消息实时记录到插件本地数据库，检索时毫秒级响应；关闭后回退读取 AstrBot 会话库。",
+    "type": "bool",
+    "default": true
+  },
+  "local_history_max": {
+    "description": "本地历史库最大条数",
+    "hint": "本地库保留的消息条数上限，超出后清理最旧的。默认 50000。",
+    "type": "int",
+    "default": 50000,
+    "minimum": 100,
+    "maximum": 500000
+  },
+  "enabled": {
+    "description": "启用私聊历史桥接",
+    "type": "bool",
+    "default": true
+  },
+  "search_mode": {
+    "description": "历史检索模式",
+    "hint": "plugin=纯插件本地检索（零成本，推荐弱机）；model=模型智能提取关键词；hybrid=两者合并；custom=只用你手填的自定义关键词。模型失败自动回退本地。温馨提示：尽量使用插件的本地搜索（plugin），把聊天记录留在本地，避免把私聊内容交给外部模型，防止隐私泄露。",
+    "type": "string",
+    "default": "plugin",
+    "options": [
+      "plugin",
+      "model",
+      "hybrid",
+      "custom"
+    ]
+  },
+  "keyword_model_id": {
+    "description": "关键词提取模型ID（留空用默认）",
+    "hint": "从 AstrBot 本地模型列表自动读取。留空=跟随当前会话模型；model/hybrid 模式下用它提取关键词。重载插件可刷新列表。",
+    "type": "string",
+    "default": ""
+  },
+  "custom_keywords": {
+    "description": "自定义搜索关键词",
+    "hint": "检索模式为 custom 时只用它；其它模式下会追加到自动关键词（权重最高）。多个词用逗号、中文逗号、顿号或空格分隔，例如：钓鱼,后山,令牌,农场。",
+    "type": "string",
+    "default": ""
+  },
+  "max_entries": {
+    "description": "最多导入多少条历史对话",
+    "hint": "按关键词匹配后最多注入 N 条历史到 system prompt。范围 0-1000，默认 8。设为 0 表示不导入任何历史（等同关闭注入）。",
+    "type": "int",
+    "default": 8,
+    "minimum": 0,
+    "maximum": 1000
+  },
+  "max_conversations": {
+    "description": "最多扫描多少个历史会话",
+    "hint": "只扫描同发送者最近的 N 个会话，默认 10。",
+    "type": "int",
+    "default": 10,
+    "minimum": 1,
+    "maximum": 100
+  },
+  "max_chars": {
+    "description": "注入内容最大字符数",
+    "hint": "防止注入过多撑爆上下文，默认 200。",
+    "type": "int",
+    "default": 200,
+    "minimum": 200,
+    "maximum": 20000
+  },
+  "min_keyword_len": {
+    "description": "关键词最短长度",
+    "hint": "短于该长度的中文/英文词不参与匹配，默认 2。",
+    "type": "int",
+    "default": 2,
+    "minimum": 1,
+    "maximum": 10
+  },
+  "debug_logging": {
+    "description": "诊断日志开关",
+    "hint": "默认关闭。开启后在 AstrBot 日志里输出私聊历史桥接的详细过程（入口触发、关键词、命中数、注入条数、无匹配原因），方便排查插件是否生效。排查完建议关掉以免刷屏。",
+    "type": "bool",
+    "default": false
+  },
+  "max_cache_chars_per_user": {
+    "description": "每个 UMO 的历史缓存字符上限",
+    "hint": "限制单个 UMO 缓存的总字符数，避免长历史占用过多内存；默认 50000。",
+    "type": "int",
+    "default": 50000,
+    "minimum": 5000,
+    "maximum": 200000
+  },
+  "experimental_enabled": {
+    "description": "实验功能总开关",
+    "hint": "默认关闭。开启后才允许使用下面的实验功能；当前提供按 UMO 隔离的 Single-Flight 并发读取。",
+    "type": "bool",
+    "default": false
+  },
+  "singleflight_enabled": {
+    "description": "实验性：合并相同 UMO 的并发历史读取",
+    "hint": "只有实验功能总开关和本开关同时开启才生效。相同 UMO 并发请求共享一次读取，不同 UMO 相互隔离；超时后允许一次接管。默认关闭。",
+    "type": "bool",
+    "default": false
+  },
+  "singleflight_timeout": {
+    "description": "Single-Flight 等待超时（秒）",
+    "hint": "等待共享读取的最长时间，超时后尝试接管；默认 10 秒。",
+    "type": "int",
+    "default": 10,
+    "minimum": 1,
+    "maximum": 60
+  },
+  "singleflight_pending_max": {
+    "description": "Single-Flight 最大待处理 UMO 数",
+    "hint": "达到上限后新 UMO 回退普通读取，不再创建 pending；默认 128。",
+    "type": "int",
+    "default": 128,
+    "minimum": 1,
+    "maximum": 1024
+  }
+}

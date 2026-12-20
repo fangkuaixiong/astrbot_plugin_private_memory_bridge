@@ -1,0 +1,41 @@
+name: astrbot_plugin_private_memory_bridge
+display_name: 记忆心
+author: fk
+version: "1.2.1"
+desc: "读取您最初的记忆，让您的陪伴角色（您最爱的虚拟人物）记得从前的事情"
+short_desc: 跨会话私聊历史注入，让机器人想起别的会话聊过的事
+repo: https://github.com/fangkuaixiong/astrbot_plugin_private_memory_bridge
+category: utility
+tags:
+  - 实用工具
+  - 记忆
+  - 私聊
+social_link: ""
+support_platforms:
+  - aiocqhttp
+  - qq_official
+  - qq_official_webhook
+  - telegram
+  - wecom
+  - wecom_ai_bot
+  - lark
+  - dingtalk
+  - discord
+  - slack
+  - kook
+  - vocechat
+  - weixin_official_account
+  - weixin_oc
+  - satori
+  - misskey
+  - line
+  - matrix
+  - mattermost
+  - webchat
+astrbot_version: ">=4.16,<5"
+
+views:
+  - name: history
+    target: plugin_page
+    title: 私聊历史
+    icon: logo.png
