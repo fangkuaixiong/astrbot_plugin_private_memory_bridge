@@ -86,25 +86,29 @@ async function loadConfig() {
     models = d.models || [];
     const form = $("confForm");
     form.innerHTML = [
-      field("启用本地历史库（毫秒检索）", "local_history_enabled", "select", config.local_history_enabled, [true, false]),
-      field("本地历史库最大条数", "local_history_max", "number", config.local_history_max),
-      field("诊断日志开关（排查用，默认关）", "debug_logging", "select", config.debug_logging, [true, false]),
       field("启用插件", "enabled", "select", config.enabled, [true, false]),
-      field("检索模式", "search_mode", "select", config.search_mode,
+      field("历史检索模式", "search_mode", "select", config.search_mode,
             ["plugin", "model", "hybrid", "custom"]),
       field("关键词提取模型（留空=默认）", "keyword_model_id", "select", config.keyword_model_id,
             [""].concat(models)),
       field("自定义关键词（逗号/顿号/空格分隔）", "custom_keywords", "textarea", config.custom_keywords),
-      field("最多导入条数（0-1000，0=不导入）", "max_entries", "number", config.max_entries),
-      field("最多扫描会话数", "max_conversations", "number", config.max_conversations),
       field("注入最大字符数", "max_chars", "number", config.max_chars),
+      field("单条记忆最大字符数", "max_chars_per_entry", "number", config.max_chars_per_entry),
+      field("最多导入条数（0-1000，0=不导入）", "max_entries", "number", config.max_entries),
       field("关键词最短长度", "min_keyword_len", "number", config.min_keyword_len),
       field("当前会话跳过最近条数", "recent_skip_count", "number", config.recent_skip_count),
+      field("启用本地历史库（毫秒检索）", "local_history_enabled", "select", config.local_history_enabled, [true, false]),
+      field("本地历史库最大条数", "local_history_max", "number", config.local_history_max),
+      field("上下文快照(跨重启保留)", "context_snapshot_enabled", "select", config.context_snapshot_enabled, [true, false]),
+      field("快照保留轮数", "context_snapshot_rounds", "number", config.context_snapshot_rounds),
+      field("快照最大字符数", "context_snapshot_chars", "number", config.context_snapshot_chars),
+      field("每个 UMO 的缓存字符上限", "max_cache_chars_per_user", "number", config.max_cache_chars_per_user),
+      field("最多扫描会话数", "max_conversations", "number", config.max_conversations),
       field("实验功能总开关（默认关闭）", "experimental_enabled", "select", config.experimental_enabled, [true, false]),
       field("实验性：相同 UMO 并发读取合并", "singleflight_enabled", "select", config.singleflight_enabled, [true, false]),
       field("Single-Flight 等待超时（秒）", "singleflight_timeout", "number", config.singleflight_timeout),
       field("Single-Flight 最大待处理 UMO 数", "singleflight_pending_max", "number", config.singleflight_pending_max),
-      field("每个 UMO 的缓存字符上限", "max_cache_chars_per_user", "number", config.max_cache_chars_per_user),
+      field("诊断日志开关（排查用，默认关）", "debug_logging", "select", config.debug_logging, [true, false]),
     ].join("");
     msg($("confMsg"), "已加载，模型 " + models.length + " 个", true);
   } catch (e) {
@@ -152,10 +156,10 @@ async function saveConfig() {
     let v = el.value;
     if (["max_entries", "max_conversations", "max_chars", "min_keyword_len",
          "singleflight_timeout", "singleflight_pending_max", "max_cache_chars_per_user",
-         "recent_skip_count", "local_history_max"].includes(el.dataset.k)) {
+         "recent_skip_count", "local_history_max", "context_snapshot_rounds", "context_snapshot_chars", "max_chars_per_entry"].includes(el.dataset.k)) {
       v = Number(v);
     }
-    if (["local_history_enabled", "debug_logging", "enabled", "experimental_enabled", "singleflight_enabled"].includes(el.dataset.k)) {
+    if (["local_history_enabled", "debug_logging", "enabled", "experimental_enabled", "singleflight_enabled", "context_snapshot_enabled"].includes(el.dataset.k)) {
       v = v === "true" || v === "1";
     }
     body[el.dataset.k] = v;

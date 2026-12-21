@@ -1,18 +1,4 @@
 {
-  "local_history_enabled": {
-    "description": "启用本地历史库（毫秒检索）",
-    "hint": "默认开启。私聊消息实时记录到插件本地数据库，检索时毫秒级响应；关闭后回退读取 AstrBot 会话库。",
-    "type": "bool",
-    "default": true
-  },
-  "local_history_max": {
-    "description": "本地历史库最大条数",
-    "hint": "本地库保留的消息条数上限，超出后清理最旧的。默认 50000。",
-    "type": "int",
-    "default": 50000,
-    "minimum": 100,
-    "maximum": 500000
-  },
   "enabled": {
     "description": "启用私聊历史桥接",
     "type": "bool",
@@ -42,6 +28,22 @@
     "type": "string",
     "default": ""
   },
+  "max_chars": {
+    "description": "注入内容最大字符数",
+    "hint": "防止注入过多撑爆上下文，默认 500。越大能带回越多旧记忆。",
+    "type": "int",
+    "default": 500,
+    "minimum": 50,
+    "maximum": 20000
+  },
+  "max_chars_per_entry": {
+    "description": "单条记忆最大字符数",
+    "hint": "每条注入记忆最多占多少字符，默认150。防止一条超长内容吃光整个注入预算；调大可保留更完整的单条记忆。",
+    "type": "int",
+    "default": 150,
+    "minimum": 30,
+    "maximum": 2000
+  },
   "max_entries": {
     "description": "最多导入多少条历史对话",
     "hint": "按关键词匹配后最多注入 N 条历史到本轮临时用户内容。范围 0-1000，默认 8。设为 0 表示不注入任何历史（等同关闭注入）。",
@@ -49,22 +51,6 @@
     "default": 8,
     "minimum": 0,
     "maximum": 1000
-  },
-  "max_conversations": {
-    "description": "最多扫描多少个历史会话",
-    "hint": "只扫描同发送者最近的 N 个会话，默认 10。",
-    "type": "int",
-    "default": 10,
-    "minimum": 1,
-    "maximum": 100
-  },
-  "max_chars": {
-    "description": "注入内容最大字符数",
-    "hint": "防止注入过多撑爆上下文，默认 50。历史仅通过本轮临时用户内容提供，不修改 system_prompt。",
-    "type": "int",
-    "default": 50,
-    "minimum": 50,
-    "maximum": 20000
   },
   "min_keyword_len": {
     "description": "关键词最短长度",
@@ -74,11 +60,49 @@
     "minimum": 1,
     "maximum": 10
   },
-  "debug_logging": {
-    "description": "诊断日志开关",
-    "hint": "默认关闭。开启后在 AstrBot 日志里输出私聊历史桥接的详细过程（入口触发、关键词、命中数、注入条数、无匹配原因），方便排查插件是否生效。排查完建议关掉以免刷屏。",
+  "recent_skip_count": {
+    "description": "当前会话跳过最近条数",
+    "hint": "检索时跳过当前会话最近 N 条（已在上下文里），更早的历史仍可注入，救回被上下文压缩挤掉的内容。默认 20，设 0 表示当前会话全部参与。",
+    "type": "int",
+    "default": 20,
+    "minimum": 0,
+    "maximum": 500
+  },
+  "local_history_enabled": {
+    "description": "启用本地历史库（毫秒检索）",
+    "hint": "默认开启。私聊消息实时记录到插件本地数据库，检索时毫秒级响应；关闭后回退读取 AstrBot 会话库。",
+    "type": "bool",
+    "default": true
+  },
+  "local_history_max": {
+    "description": "本地历史库最大条数",
+    "hint": "本地库保留的消息条数上限，超出后清理最旧的。默认 50000。",
+    "type": "int",
+    "default": 50000,
+    "minimum": 100,
+    "maximum": 500000
+  },
+  "context_snapshot_enabled": {
+    "description": "上下文快照（跨重启保留）",
+    "hint": "开启后，每轮把最近若干轮私聊原文作为临时内容注入，AstrBot 重启后仍能接上之前的话题。默认关闭。",
     "type": "bool",
     "default": false
+  },
+  "context_snapshot_rounds": {
+    "description": "快照保留轮数",
+    "hint": "上下文快照保留的最近对话轮数，默认 6 轮（约 12 条消息）。",
+    "type": "int",
+    "default": 6,
+    "minimum": 1,
+    "maximum": 50
+  },
+  "context_snapshot_chars": {
+    "description": "快照最大字符数",
+    "hint": "上下文快照最多占用多少字符，默认 800。越大越连贯但越占上下文。",
+    "type": "int",
+    "default": 800,
+    "minimum": 100,
+    "maximum": 4000
   },
   "max_cache_chars_per_user": {
     "description": "每个 UMO 的历史缓存字符上限",
@@ -88,13 +112,13 @@
     "minimum": 5000,
     "maximum": 200000
   },
-  "recent_skip_count": {
-    "description": "当前会话跳过最近条数",
-    "hint": "检索时跳过当前会话最近 N 条（已在上下文里），更早的历史仍可注入，救回被上下文压缩挤掉的内容。默认 20，设 0 表示当前会话全部参与。",
+  "max_conversations": {
+    "description": "最多扫描多少个历史会话",
+    "hint": "只扫描同发送者最近的 N 个会话，默认 10。",
     "type": "int",
-    "default": 20,
-    "minimum": 0,
-    "maximum": 500
+    "default": 10,
+    "minimum": 1,
+    "maximum": 100
   },
   "experimental_enabled": {
     "description": "实验功能总开关",
@@ -123,5 +147,11 @@
     "default": 128,
     "minimum": 1,
     "maximum": 1024
+  },
+  "debug_logging": {
+    "description": "诊断日志开关",
+    "hint": "默认关闭。开启后在 AstrBot 日志里输出私聊历史桥接的详细过程（入口触发、关键词、命中数、注入条数、无匹配原因），方便排查插件是否生效。排查完建议关掉以免刷屏。",
+    "type": "bool",
+    "default": false
   }
 }
