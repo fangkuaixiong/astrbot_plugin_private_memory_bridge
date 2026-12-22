@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.4.2
+"""记忆心 v1.4.5
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -35,7 +35,7 @@ except Exception:
     _web_request = None
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.4.2"
+_VERSION = "1.4.5"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 
 # 中文按 2-gram 切，英文按单词切
@@ -196,26 +196,38 @@ def _already_injected(req):
 _NOISE_PATTERNS = (
     "不记得", "没印象", "脑子全空白", "全空白", "回忆不出", "想不起来",
     "别逼我", "记忆心插件里", "翻了一圈", "没这档子事", "不清楚", "不好乱猜",
-    "我是直接翻", "data_v4", "不是靠", "没有记录", "没去过", "没真正去过",
+    "我是直接翻", "data_v4", "不是靠", "没有记录", "没去过", "没真去过", "没真正去过",
     "token：", "工具定义", "工具调用", "21724", "我往前翻到头",
 )
 
 
 def _is_noise(text):
-    """判断是否为'否认记忆'类元话语(检索噪音)。"""
+    """判断是否为纯'否认记忆'类元话语(检索噪音)。
+
+    只丢弃"主要是否认"的消息；若一句话里虽含否定词但仍有实质内容
+    （例如"托儿所是鲸鱼聚集的地方…我还没真去过"），应保留，否则会
+    把有价值的记忆事实整条丢掉。
+    """
     t = str(text or "")
     if not t:
-        return True
-    # 短句且含噪音词 → 噪音
-    hits = sum(1 for pat in _NOISE_PATTERNS if pat in t)
-    if hits >= 1:
         return True
     # 内部 think/reasoning 块不是记忆
     if t.lstrip().startswith("[{'type': 'think'") or t.lstrip().startswith('[{"type": "think"'):
         return True
     if "'think':" in t[:40] or '"think":' in t[:40]:
         return True
-    return False
+    # 去掉噪音词后看剩余内容是否还有实质
+    rest = t
+    hits = 0
+    for pat in _NOISE_PATTERNS:
+        if pat in rest:
+            hits += 1
+            rest = rest.replace(pat, "")
+    if hits == 0:
+        return False
+    # 剩余内容很少 → 纯否认，丢弃；仍有较长实质内容 → 保留
+    cleaned = re.sub(r"[\s，。！？、；：….,!?;:　]", "", rest)
+    return len(cleaned) < 12
 
 
 def _fact_score(text):
@@ -443,10 +455,10 @@ class PrivateMemoryBridge(Star):
 
     # 推荐配置档位: 后端统一兜底, 原生配置面板只改 config_preset 时也能联动
     _PRESETS = {
-        "low": {"search_mode": "plugin", "max_chars": 200, "max_chars_per_entry": 100, "max_entries": 4, "min_keyword_len": 2, "recent_skip_count": 30, "local_history_enabled": True, "local_history_max": 10000, "context_snapshot_enabled": False, "context_snapshot_rounds": 6, "context_snapshot_chars": 800, "max_cache_chars_per_user": 20000, "max_conversations": 5},
-        "normal": {"search_mode": "plugin", "max_chars": 500, "max_chars_per_entry": 150, "max_entries": 8, "min_keyword_len": 2, "recent_skip_count": 20, "local_history_enabled": True, "local_history_max": 50000, "context_snapshot_enabled": False, "context_snapshot_rounds": 6, "context_snapshot_chars": 800, "max_cache_chars_per_user": 50000, "max_conversations": 10},
-        "full": {"search_mode": "hybrid", "max_chars": 1500, "max_chars_per_entry": 300, "max_entries": 16, "min_keyword_len": 2, "recent_skip_count": 10, "local_history_enabled": True, "local_history_max": 100000, "context_snapshot_enabled": True, "context_snapshot_rounds": 6, "context_snapshot_chars": 800, "max_cache_chars_per_user": 100000, "max_conversations": 20},
-        "deep": {"search_mode": "hybrid", "max_chars": 3000, "max_chars_per_entry": 500, "max_entries": 32, "min_keyword_len": 2, "recent_skip_count": 0, "local_history_enabled": True, "local_history_max": 200000, "context_snapshot_enabled": True, "context_snapshot_rounds": 20, "context_snapshot_chars": 2000, "max_cache_chars_per_user": 200000, "max_conversations": 40},
+        "low": {"search_mode": "plugin", "max_chars": 500, "max_chars_per_entry": 100, "max_entries": 4, "min_keyword_len": 2, "recent_skip_count": 30, "local_history_enabled": True, "local_history_max": 10000, "context_snapshot_enabled": False, "context_snapshot_rounds": 6, "context_snapshot_chars": 800, "max_cache_chars_per_user": 20000, "max_conversations": 5},
+        "normal": {"search_mode": "plugin", "max_chars": 1000, "max_chars_per_entry": 150, "max_entries": 8, "min_keyword_len": 2, "recent_skip_count": 20, "local_history_enabled": True, "local_history_max": 50000, "context_snapshot_enabled": False, "context_snapshot_rounds": 6, "context_snapshot_chars": 800, "max_cache_chars_per_user": 50000, "max_conversations": 10},
+        "full": {"search_mode": "hybrid", "max_chars": 2000, "max_chars_per_entry": 300, "max_entries": 16, "min_keyword_len": 2, "recent_skip_count": 10, "local_history_enabled": True, "local_history_max": 100000, "context_snapshot_enabled": True, "context_snapshot_rounds": 6, "context_snapshot_chars": 800, "max_cache_chars_per_user": 100000, "max_conversations": 20},
+        "deep": {"search_mode": "hybrid", "max_chars": 4000, "max_chars_per_entry": 500, "max_entries": 32, "min_keyword_len": 2, "recent_skip_count": 0, "local_history_enabled": True, "local_history_max": 200000, "context_snapshot_enabled": True, "context_snapshot_rounds": 20, "context_snapshot_chars": 2000, "max_cache_chars_per_user": 200000, "max_conversations": 40},
     }
 
     @staticmethod
@@ -1409,6 +1421,20 @@ class PrivateMemoryBridge(Star):
                 if diag:
                     logger.info("[pmb-diag] 本地库命中 %d 条", len(hits))
                 if hits:
+                    # 过滤纯提问的用户消息: 问句本身不含答案, 常占满注入窗口
+                    filtered = []
+                    for item in hits:
+                        _sc, role, line = item
+                        if role == "user":
+                            stripped = str(line).strip()
+                            # 带实质内容的(URL/指令/事实)保留; 纯问句丢掉
+                            has_substance = bool(re.search(r"https?://|令牌|园牌|/记住|记住[：:]", stripped))
+                            is_question = bool(re.search(r"[？?]|什么|怎么|知道|吗|呢|是不是", stripped))
+                            if is_question and not has_substance:
+                                continue
+                        filtered.append(item)
+                    if filtered:
+                        hits = filtered
                     hits.sort(key=lambda item: -item[0])
                     picked = []
                     used_chars = 0
