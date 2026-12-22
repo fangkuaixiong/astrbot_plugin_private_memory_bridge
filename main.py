@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.5.1
+"""记忆心 v1.5.2
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -35,13 +35,19 @@ except Exception:
     _web_request = None
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.5.1"
+_VERSION = "1.5.2"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 
 # 中文按 2-gram 切，英文按单词切
 _STOP = {
     "的", "了", "吗", "呢", "吧", "啊", "哦", "我", "你", "他", "她", "它", "是", "在", "有",
     "和", "就", "不", "这", "那", "个", "把", "被", "给", "对", "从", "到", "说", "问", "请",
+    # 常见虚词/追问词: 纯追问(如"然后呢")应判定为无实词
+    "然后", "后来", "之后", "接着", "所以", "但是", "不过", "还有", "还是", "就是",
+    "怎么", "什么", "为什么", "哪里", "哪儿", "哪个", "多少", "是否", "是不是",
+    "现在", "今天", "昨天", "明天", "刚才", "一下", "一些", "这个", "那个", "这样",
+    "那样", "因为", "如果", "虽然", "可以", "应该", "知道", "觉得", "记得", "忘记",
+    "怎么样",
     "the", "a", "an", "is", "are", "was", "were", "to", "of", "in", "on", "at", "for", "and",
 }
 # 单字虚词：作为 gram 边界时降权，避免噪音
@@ -91,6 +97,8 @@ def _keywords(text, min_len=2):
             if len(tok) >= min_len:
                 _add(tok, 2.2 if len(tok) >= 3 else 1.0)
         # 相邻实词拼接(如"大肥鱼"被拆成"大肥"+"鱼"时补长词)
+        # 注意：单 token 走 _STOP 过滤，拼接词不走 _STOP 过滤（保留上下文）；
+        # 若需判断拼接词是否含实词，在 _has_entity_token 里做
         for i in range(len(tokens) - 1):
             a, b = tokens[i].strip(), tokens[i + 1].strip()
             if 2 <= len(a) <= 4 and len(b) >= 1:
@@ -125,6 +133,68 @@ def _keywords(text, min_len=2):
         if len(kept) >= 24:
             break
     return kept
+
+
+def _has_entity_token(kw):
+    """判断一个关键词是否含"实词"（用于区分纯追问 vs 有实体）。
+
+    - 多字虚词从 _STOP 里逐词剔除
+    - 单字虚词用 _STOP_CHARS 字符过滤，不走 replace
+    - 剩余长度 >= 2 认为有实词
+    """
+    t = str(kw or "")
+    for w in _STOP:
+        if len(w) >= 2:
+            t = t.replace(w, "")
+    t = "".join(ch for ch in t if ch not in _STOP_CHARS and not ch.isspace())
+    return len(t) >= 2
+
+
+def _kw_key(kw):
+    """关键词归一化：去多字虚词、去单字虚词与空白。
+
+    用于跨轮话题重叠判定（与 _has_entity_token 同一套去虚词规则）。
+    """
+    t = str(kw or "")
+    for w in _STOP:
+        if len(w) >= 2:
+            t = t.replace(w, "")
+    t = "".join(ch for ch in t if ch not in _STOP_CHARS and not ch.isspace())
+    return t
+
+
+def _kw_overlap(cur_kw, prev_kw):
+    """判断当前轮关键词与上轮关键词是否话题重叠（归一化后求交，忽略空串）。"""
+    cur = {_kw_key(k) for k, _w in cur_kw or []}
+    prev = {_kw_key(k) for k, _w in prev_kw or []}
+    cur.discard("")
+    prev.discard("")
+    return bool(cur & prev)
+
+
+def _is_topic_shift(text):
+    """判断是否"换话题"转折词：句首匹配，带两个豁免。
+
+    - 去掉前导空白/标点/语气词后取前 6 字符比对
+    - "另外一个人/一位/一边" 是实义，不判转折
+    - "等等" 只有后面紧跟标点才算转折（"苹果香蕉等等"是列举结尾）
+    """
+    s = re.sub(r"^[\s，,。.、！!？?~～…:：;；\-—嗯啊哦唔呃]+", "", str(text or ""))
+    if not s:
+        return False
+    if "换个话题" in s:
+        return True
+    head = s[:6]
+    for kw in ("对了", "话说回来", "话说", "说回来", "还有一个", "顺便问一下", "顺便说", "还有一件事"):
+        if head.startswith(kw):
+            return True
+    if head.startswith("另外"):
+        if s[2:4] in ("一个", "一位", "一边"):
+            return False
+        return True
+    if head.startswith("等等"):
+        return len(s) > 2 and s[2] in "，,。.！!？? "
+    return False
 
 
 def _custom_keywords(raw):
@@ -1421,10 +1491,12 @@ class PrivateMemoryBridge(Star):
             local_kw = _keywords(text, min_len)
             custom_kw = _custom_keywords(self._cfg("custom_keywords", ""))
             keywords = []
+            cur_kw = []  # 本轮原始关键词(模型词+本地词, 不含 custom_kw)，用于复用判定与缓存写回
             used_model = False
             if search_mode == "custom":
                 # 纯自定义关键词
                 keywords = list(custom_kw)
+                cur_kw = list(custom_kw)
             else:
                 if search_mode in ("model", "hybrid"):
                     model_kw = await self._model_keywords(text, str(umo))
@@ -1440,6 +1512,8 @@ class PrivateMemoryBridge(Star):
                                     seen_kw.add(k.casefold())
                 if not keywords:
                     keywords = local_kw
+                # 保存"追加 custom_kw 之前"的本轮关键词，供复用判定与缓存写回
+                cur_kw = list(keywords)
                 # 自定义词在所有自动模式下都追加（权重最高）
                 if custom_kw:
                     seen_kw = {k.casefold() for k, _w in keywords}
@@ -1450,29 +1524,36 @@ class PrivateMemoryBridge(Star):
             # 自适应召回: 短追问 / 话题接续时沿用上轮关键词(TTL 10分钟, 转折词否决)
             adaptive = bool(self._cfg("adaptive_recall_enabled", True))
             prev = self._last_recall.get(str(umo)) if adaptive else None
-            if adaptive and prev:
+            reused = False
+            if adaptive and prev and cur_kw:
                 prev_kw, prev_ts = prev
                 age = time.time() - float(prev_ts or 0)
                 if age <= 600:
-                    # 转折词 -> 换话题, 否决复用
-                    turn = bool(re.search(r"对了|另外|换个话题|还有一件事|顺便说|话说回来", text))
-                    cur_keys = {k.casefold() for k, _w in local_kw}
-                    prev_keys = {k.casefold() for k, _w in prev_kw}
-                    overlap = bool(cur_keys & prev_keys)
-                    # 复用条件: A 关键词<2(纯追问) 或 B 与上轮关键词有重叠(话题接续)
-                    if not turn and (len(local_kw) < 2 or overlap):
+                    turn = _is_topic_shift(text)
+                    overlap = _kw_overlap(cur_kw, prev_kw)
+                    # 复用条件(任一): A 本轮无实词(纯追问) 或 B 与上轮关键词有重叠
+                    # 追加门槛(AND): 仅在本轮关键词<5 时追加，且上轮词降权 ×0.5
+                    # 实词判定: 长度>=2 且不在停用词表 -> 有实词则不算纯追问
+                    has_entity = any(_has_entity_token(k) for k, _w in cur_kw)
+                    # overlap 无条件触发复用；<5 只约束"无实词纯追问"这一支
+                    if not turn and (overlap or (not has_entity and len(cur_kw) < 5)):
                         seen_kw = {k.casefold() for k, _w in keywords}
                         for k, w in prev_kw:
                             if k.casefold() not in seen_kw:
-                                keywords.append((k, w))
+                                keywords.append((k, w * 0.5))
                                 seen_kw.add(k.casefold())
+                        reused = True
+                        # 按权重降序取前 32，避免简单按列表顺序截断丢掉当前轮词
+                        keywords.sort(key=lambda x: -float(x[1]))
+                        keywords = keywords[:32]
                         if diag:
                             logger.info("[pmb-diag] 跨轮关键词复用 %d 个 (age=%.0fs overlap=%s)",
                                         len(prev_kw), age, overlap)
                 else:
                     self._last_recall.pop(str(umo), None)
-            if adaptive and keywords:
-                self._last_recall[str(umo)] = (list(keywords), time.time())
+            # 只在"未复用"时写回本轮原始关键词(不含 custom_kw)，复用轮不续期
+            if adaptive and cur_kw and not reused:
+                self._last_recall[str(umo)] = (list(cur_kw), time.time())
 
             if not keywords:
                 return
