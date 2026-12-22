@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.4.6
+"""记忆心 v1.4.7
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -35,7 +35,7 @@ except Exception:
     _web_request = None
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.4.6"
+_VERSION = "1.4.7"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 
 # 中文按 2-gram 切，英文按单词切
@@ -462,14 +462,6 @@ class PrivateMemoryBridge(Star):
         "deep": {"search_mode": "hybrid", "max_chars": 4000, "max_chars_per_entry": 500, "max_entries": 32, "min_keyword_len": 2, "recent_skip_count": 0, "local_history_enabled": True, "local_history_max": 200000, "context_snapshot_enabled": True, "context_snapshot_rounds": 20, "context_snapshot_chars": 2000, "max_cache_chars_per_user": 200000, "max_conversations": 40},
     }
 
-    # 旧档位兼容表(1.4.5 之前): 升级后旧数值也算该档有效, 不误转自定义
-    _LEGACY_PRESETS = {
-        "low": {"max_chars": 200},
-        "normal": {"max_chars": 500},
-        "full": {"max_chars": 1500},
-        "deep": {"max_chars": 3000},
-    }
-
     @staticmethod
     def _persist_config(cfg):
         """持久化配置: AstrBotConfig 用 save_config(), 其它对象尝试 save()。"""
@@ -516,11 +508,13 @@ class PrivateMemoryBridge(Star):
             pass
 
     def _apply_preset_to_config(self):
-        """档位联动: 原生配置面板只改 config_preset 时, 把该档固定参数补齐。
+        """档位联动: 用 values 基线区分"手动改过"和"插件升级改了档位定义"。
 
-        用状态文件区分"刚切换档位"和"手动改过数值":
-        - config_preset 变了 -> 刚切档位 -> 按档位填值
-        - config_preset 没变但数值不符 -> 手动改过 -> 自动标为自定义, 不覆盖
+        preset_state.json: {"preset": "normal", "values": {"max_chars": 500, ...}}
+        - 切档位 -> 按新档补值 + 写基线
+        - 有基线且 cfg != 基线 -> 用户手动改过 -> 转 custom
+        - 有基线且 cfg == 基线但档位定义变了 -> 插件升级 -> 按新档补值 + 更新基线
+        - 无基线(旧状态文件) -> 按新档补值 + 写基线
         """
         try:
             cfg = getattr(self, "config", None)
@@ -529,47 +523,56 @@ class PrivateMemoryBridge(Star):
             preset = str(cfg.get("config_preset", "normal") or "normal").strip().lower()
             state = self._read_preset_state()
             last = str(state.get("preset") or "").strip().lower()
+            saved = state.get("values") or {}
 
             if preset not in self._PRESETS:
-                # custom 或未知: 不覆盖数值, 只记录状态
                 if last != preset:
                     self._write_preset_state({"preset": preset})
                 return
 
             p = self._PRESETS[preset]
             keys = [k for k in p if k not in ("enabled", "config_preset")]
+
+            def _write_baseline():
+                self._write_preset_state({
+                    "preset": preset,
+                    "values": {k: p[k] for k in keys},
+                })
+
             if last != preset:
-                # 刚切换档位: 填入该档固定值
+                # 刚切档位: 按该档补齐
                 for k in keys:
                     if cfg.get(k) != p[k]:
                         cfg[k] = p[k]
                 self._persist_config(cfg)
-                self._write_preset_state({"preset": preset})
+                _write_baseline()
                 logger.info("[private-memory-bridge] 已按档位 %s 补齐配置", preset)
-            else:
-                # 同档位但数值被改过 -> 判断是否只是旧版档位数值(升级场景)
-                legacy = self._LEGACY_PRESETS.get(preset, {})
-                legacy_keys = [k for k in keys if k in legacy and legacy[k] != p[k]]
-                other_keys = [k for k in keys if k not in legacy]
-                # 只有非 max_chars 的字段被改, 或 max_chars 既不是新值也不是旧值 -> 才转自定义
-                mismatch = any(cfg.get(k) != p[k] for k in other_keys)
-                if not mismatch:
-                    for k in legacy_keys:
-                        v = cfg.get(k)
-                        if v != p[k] and v != legacy[k]:
-                            mismatch = True
-                            break
-                if mismatch:
+                return
+
+            # last == preset
+            if saved:
+                if any(cfg.get(k) != saved.get(k) for k in keys):
+                    # 用户手动改过 -> 转自定义, 不覆盖
                     cfg["config_preset"] = "custom"
                     self._persist_config(cfg)
                     self._write_preset_state({"preset": "custom"})
                     logger.info("[private-memory-bridge] 检测到手动改动, 档位已转为自定义")
-                elif legacy_keys and any(cfg.get(k) == legacy[k] for k in legacy_keys):
-                    # 旧版档位数值: 升级到新档位数值, 保持档位不变
-                    for k in legacy_keys:
+                    return
+                # 没改过, 但档位定义升级了 -> 按新档补齐
+                if any(cfg.get(k) != p[k] for k in keys):
+                    for k in keys:
                         cfg[k] = p[k]
                     self._persist_config(cfg)
-                    logger.info("[private-memory-bridge] 档位 %s 已从旧版数值升级到新版数值", preset)
+                    logger.info("[private-memory-bridge] 插件升级, 档位 %s 已按新版补齐", preset)
+                _write_baseline()
+            else:
+                # 旧状态文件无 values -> 按新档补齐并写基线
+                for k in keys:
+                    if cfg.get(k) != p[k]:
+                        cfg[k] = p[k]
+                self._persist_config(cfg)
+                _write_baseline()
+                logger.info("[private-memory-bridge] 首次记录档位 %s 基线值", preset)
         except Exception as exc:
             logger.debug("[private-memory-bridge] 档位联动失败: %s", exc)
 
@@ -1854,14 +1857,8 @@ class PrivateMemoryBridge(Star):
                         )
                         migrated += 1
                 conn.commit()
-                # 清空旧库事实表, 避免重复迁移
-                gc = sqlite3.connect(global_db)
-                try:
-                    gc.execute("DELETE FROM facts")
-                    gc.commit()
-                finally:
-                    gc.close()
-                logger.info("[private-memory-bridge] 已从旧库迁移 %d 条事实到当前用户", migrated)
+                # 不删除旧库数据: 靠 fact 去重保证幂等, 绝不丢用户原始事实
+                logger.info("[private-memory-bridge] 已从旧库迁移 %d 条事实到当前用户(旧库保留)", migrated)
             finally:
                 conn.close()
         except Exception as exc:
