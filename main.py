@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.4.0
+"""记忆心 v1.4.1
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -35,7 +35,7 @@ except Exception:
     _web_request = None
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.4.0"
+_VERSION = "1.4.1"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 
 # 中文按 2-gram 切，英文按单词切
@@ -1817,9 +1817,13 @@ class PrivateMemoryBridge(Star):
             conn.close()
 
     @filter.command("记住")
-    async def cmd_remember(self, event: AstrMessageEvent, fact: str = ""):
+    async def cmd_remember(self, event: AstrMessageEvent):
         """记住一条事实：/记住 内容"""
-        fact = str(fact or "").strip()
+        raw = str(getattr(event, "message_str", "") or "").strip()
+        parts = raw.split(maxsplit=1)
+        fact = parts[1].strip() if len(parts) >= 2 else ""
+        if fact.startswith("/"):
+            fact = fact[1:].strip()
         if not fact:
             yield event.plain_result("用法：/记住 要记的事实，例如 /记住 反馈邮箱是 672736246@qq.com")
             return
@@ -1827,9 +1831,13 @@ class PrivateMemoryBridge(Star):
         yield event.plain_result("已记住：" + fact[:100] if ok else "记忆失败，请查看日志")
 
     @filter.command("事实")
-    async def cmd_fact(self, event: AstrMessageEvent, query: str = ""):
+    async def cmd_fact(self, event: AstrMessageEvent):
         """查询事实：/事实 关键词"""
-        query = str(query or "").strip()
+        raw = str(getattr(event, "message_str", "") or "").strip()
+        parts = raw.split(maxsplit=1)
+        query = parts[1].strip() if len(parts) >= 2 else ""
+        if query.startswith("/"):
+            query = query[1:].strip()
         if not query:
             facts = await asyncio.get_running_loop().run_in_executor(None, self._fact_list, 20)
             if not facts:
