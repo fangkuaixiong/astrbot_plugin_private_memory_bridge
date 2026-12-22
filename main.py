@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.3.5
+"""记忆心 v1.4.0
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -24,6 +24,7 @@ from collections.abc import Mapping
 from astrbot.api import logger
 from astrbot.api.event import filter
 from astrbot.api.star import Context, Star, register
+from astrbot.api.event import AstrMessageEvent
 try:
     from astrbot.api.agents import TextPart as _TextPart
 except Exception:
@@ -34,7 +35,7 @@ except Exception:
     _web_request = None
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.3.5"
+_VERSION = "1.4.0"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 
 # 中文按 2-gram 切，英文按单词切
@@ -675,6 +676,12 @@ class PrivateMemoryBridge(Star):
                     conn.execute(
                         "CREATE INDEX IF NOT EXISTS idx_messages_role_id "
                         "ON messages(role, id DESC)"
+                    )
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS facts ("
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        "fact TEXT NOT NULL, keywords TEXT NOT NULL DEFAULT '', "
+                        "verified INTEGER NOT NULL DEFAULT 0, ts REAL NOT NULL)"
                     )
                     conn.commit()
                     self._local_db_ready.add(path)
@@ -1356,6 +1363,27 @@ class PrivateMemoryBridge(Star):
                     logger.info("[pmb-diag] 当前 conversation_id 不可用，跳过历史注入以避免当前会话混入")
                 return
 
+            # 优先查事实库(外部大脑): 命中就作为独立临时 part 注入
+            try:
+                fact_hits = await asyncio.get_running_loop().run_in_executor(
+                    None, self._fact_search, text, 5
+                )
+                if fact_hits:
+                    fact_lines = [("【已核验】" if v else "【待核验】") + f for _s, f, v in fact_hits]
+                    fact_payload = json.dumps(fact_lines, ensure_ascii=False)
+                    fact_payload = fact_payload.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+                    fact_injection = (
+                        f"\n{_INJECT_MARK}\n"
+                        "【事实记忆】以下是主人明确让我记住的事实，是可靠的背景信息，可直接采信。\n"
+                        f"<private_memory_facts>\n{fact_payload}\n</private_memory_facts>\n"
+                        f"{_INJECT_MARK}\n"
+                    )
+                    ok = _inject_temp(req, fact_injection)
+                    if diag:
+                        logger.info("[pmb-diag] 事实记忆注入 %d 条 (temp=%s)", len(fact_lines), ok)
+            except Exception as fact_exc:
+                logger.debug("[private-memory-bridge] 事实注入失败: %s", fact_exc)
+
             # 优先查本地历史库；无结果再回退 AstrBot ConversationManager
             local_hits = []
             if self._cfg("local_history_enabled", True) and current_conv:
@@ -1712,6 +1740,110 @@ class PrivateMemoryBridge(Star):
             return {"ok": False, "error": "不支持的导入模式"}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+
+    # ---------------- 事实记忆（外部大脑） ----------------
+    def _fact_add(self, fact, keywords=None, verified=False):
+        """存一条事实。"""
+        fact = str(fact or "").strip()
+        if not fact:
+            return False
+        conn = self._local_db("")
+        if conn is None:
+            return False
+        try:
+            kw = []
+            if keywords:
+                kw = [str(x).strip() for x in keywords if str(x).strip()]
+            if not kw:
+                kw = [k for k, _w in _keywords(fact, 2)]
+            conn.execute(
+                "INSERT INTO facts(fact, keywords, verified, ts) VALUES(?,?,?,?)",
+                (fact[:1000], json.dumps(kw, ensure_ascii=False), 1 if verified else 0, time.time()),
+            )
+            conn.commit()
+            return True
+        except Exception as exc:
+            logger.debug("[private-memory-bridge] 事实写入失败: %s", exc)
+            return False
+        finally:
+            conn.close()
+
+    def _fact_search(self, text, limit=5):
+        """检索事实：关键词匹配，按命中数排序。"""
+        text = str(text or "").strip()
+        if not text:
+            return []
+        conn = self._local_db("")
+        if conn is None:
+            return []
+        try:
+            rows = conn.execute("SELECT fact, keywords, verified FROM facts").fetchall()
+            q = text.casefold()
+            scored = []
+            for fact, kws, verified in rows:
+                score = 0.0
+                low = str(fact).casefold()
+                if q in low:
+                    score += 3.0
+                try:
+                    klist = json.loads(kws or "[]")
+                except Exception:
+                    klist = []
+                for kw in klist:
+                    if str(kw).casefold() in q:
+                        score += 1.0
+                if score > 0:
+                    scored.append((score, str(fact), bool(verified)))
+            scored.sort(key=lambda x: -x[0])
+            return scored[:limit]
+        except Exception as exc:
+            logger.debug("[private-memory-bridge] 事实查询失败: %s", exc)
+            return []
+        finally:
+            conn.close()
+
+    def _fact_list(self, limit=20):
+        conn = self._local_db("")
+        if conn is None:
+            return []
+        try:
+            rows = conn.execute(
+                "SELECT fact, verified FROM facts ORDER BY ts DESC LIMIT ?", (limit,)
+            ).fetchall()
+            return [(str(f), bool(v)) for f, v in rows]
+        except Exception:
+            return []
+        finally:
+            conn.close()
+
+    @filter.command("记住")
+    async def cmd_remember(self, event: AstrMessageEvent, fact: str = ""):
+        """记住一条事实：/记住 内容"""
+        fact = str(fact or "").strip()
+        if not fact:
+            yield event.plain_result("用法：/记住 要记的事实，例如 /记住 反馈邮箱是 672736246@qq.com")
+            return
+        ok = await asyncio.get_running_loop().run_in_executor(None, self._fact_add, fact, None, False)
+        yield event.plain_result("已记住：" + fact[:100] if ok else "记忆失败，请查看日志")
+
+    @filter.command("事实")
+    async def cmd_fact(self, event: AstrMessageEvent, query: str = ""):
+        """查询事实：/事实 关键词"""
+        query = str(query or "").strip()
+        if not query:
+            facts = await asyncio.get_running_loop().run_in_executor(None, self._fact_list, 20)
+            if not facts:
+                yield event.plain_result("还没有记录任何事实。用 /记住 内容 添加。")
+                return
+            lines = ["已记住的事实："] + [("✓ " if v else "· ") + f[:80] for f, v in facts]
+            yield event.plain_result("\n".join(lines))
+            return
+        hits = await asyncio.get_running_loop().run_in_executor(None, self._fact_search, query, 5)
+        if not hits:
+            yield event.plain_result("没找到相关事实。")
+            return
+        lines = ["找到这些事实："] + [("✓ " if v else "· ") + f[:120] for _s, f, v in hits]
+        yield event.plain_result("\n".join(lines))
 
     async def terminate(self):
         task = getattr(self, "_model_refresh_task", None)
