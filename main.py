@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.5.2
+"""记忆心 v1.5.3
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -35,8 +35,17 @@ except Exception:
     _web_request = None
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.5.2"
+_VERSION = "1.5.3"
 _INJECT_MARK = "<!--private-memory-bridge-->"
+
+# 无记忆注入时给模型的状态说明（说清状态 + 行为边界，不诱导编造）
+_NO_RECALL_NOTICES = {
+    "empty": "本轮没有找到与当前话题相关的历史记录。若用户问起以前的事，如实说记不起来，不要凭猜测补出细节。",
+    "no_keywords": "本轮没能从这句话里提取出检索线索，未查询历史记录。不要据此推断用户以前说过什么。",
+    "no_sessions": "本轮未能读取到可用的历史会话，未做记忆检索。不要据此推断用户以前说过什么。",
+    "truncated": "本轮历史记录较多，只带了前几条，后面的没有展开。没展开的部分不要凭印象补。",
+}
+
 
 # 中文按 2-gram 切，英文按单词切
 _STOP = {
@@ -238,6 +247,16 @@ def _plain_text(value):
         except Exception:
             pass
     return text
+
+
+def _no_recall_notice(reason):
+    """无记忆注入时给模型的简短状态说明：说清状态 + 给出行为边界。"""
+    text = _NO_RECALL_NOTICES.get(reason, _NO_RECALL_NOTICES["empty"])
+    return (
+        f"\n{_INJECT_MARK}\n"
+        "【记忆检索状态】" + text + "\n"
+        f"{_INJECT_MARK}\n"
+    )
 
 
 def _inject_temp(req, injection):
@@ -1556,6 +1575,9 @@ class PrivateMemoryBridge(Star):
                 self._last_recall[str(umo)] = (list(cur_kw), time.time())
 
             if not keywords:
+                if diag:
+                    logger.info("[pmb-diag] 无检索线索，跳过检索并注入状态说明")
+                _inject_temp(req, _no_recall_notice("no_keywords"))
                 return
             if diag:
                 logger.info("[pmb-diag] 搜索模式=%s 模型=%s 自定义词=%d 关键词数=%d 会话待查",
@@ -1624,6 +1646,10 @@ class PrivateMemoryBridge(Star):
                         picked.append(clipped)
                         used_chars += len(clipped)
                     if picked:
+                        # 有内容因条数或预算被截断时补充状态说明
+                        truncated = len(picked) < len(hits) and (
+                            len(picked) >= max_entries or used_chars >= max_chars
+                        )
                         if diag:
                             logger.info("[pmb-diag] 注入内容: %s", " || ".join(x[:45] for x in picked))
                         payload = json.dumps(picked, ensure_ascii=False)
@@ -1639,12 +1665,15 @@ class PrivateMemoryBridge(Star):
                             f"{_INJECT_MARK}\n"
                         )
                         injected = _inject_temp(req, injection)
+                        if truncated and injected:
+                            _inject_temp(req, _no_recall_notice("truncated"))
                         if not injected and diag:
                             logger.warning("[pmb-diag] 当前 AstrBot 请求不支持临时内容注入，已跳过本轮记忆；不会回退修改 system_prompt")
                         return
 
             sessions = await self._load_history(str(umo))
             if not sessions:
+                _inject_temp(req, _no_recall_notice("no_sessions"))
                 return
 
             hits = []
@@ -1673,6 +1702,7 @@ class PrivateMemoryBridge(Star):
                 if diag:
                     logger.info("[pmb-diag] 无匹配历史 (关键词数=%d, 会话数=%d, umo=%s)",
                                 len(keywords), len(sessions), str(umo)[:50])
+                _inject_temp(req, _no_recall_notice("empty"))
                 return
 
             hits.sort(key=lambda item: item[0], reverse=True)
