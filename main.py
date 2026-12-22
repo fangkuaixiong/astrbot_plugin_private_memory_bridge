@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.5.3
+"""记忆心 v1.5.5
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -35,7 +35,7 @@ except Exception:
     _web_request = None
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.5.3"
+_VERSION = "1.5.5"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 
 # 无记忆注入时给模型的状态说明（说清状态 + 行为边界，不诱导编造）
@@ -704,8 +704,12 @@ class PrivateMemoryBridge(Star):
         custom_id = str(self._cfg("keyword_model_id", "") or "").strip()
         cache_key = (custom_id, str(umo or ""), text[:500])
         now = time.monotonic()
+        try:
+            kw_ttl = float(self._cfg("keyword_cache_ttl", self._kw_cache_ttl))
+        except (TypeError, ValueError):
+            kw_ttl = self._kw_cache_ttl
         cached = self._kw_cache.get(cache_key)
-        if cached and now - cached[0] < self._kw_cache_ttl:
+        if cached and now - cached[0] < kw_ttl:
             self._kw_cache.move_to_end(cache_key)
             return cached[1]
 
@@ -745,7 +749,16 @@ class PrivateMemoryBridge(Star):
             "用户消息：\n" + text[:800]
         )
         try:
-            resp = await provider.text_chat(prompt=prompt)
+            # 超时保护：模型慢时不拖住整轮请求，超时回退本地关键词
+            try:
+                kw_timeout = max(0.5, min(30.0, float(self._cfg("keyword_model_timeout", 3.0))))
+            except (TypeError, ValueError):
+                kw_timeout = 3.0
+            try:
+                resp = await asyncio.wait_for(provider.text_chat(prompt=prompt), timeout=kw_timeout)
+            except asyncio.TimeoutError:
+                logger.warning("[private-memory-bridge] 模型关键词提取超时 %.1fs，回退本地关键词", kw_timeout)
+                return None
             raw = str(getattr(resp, "completion_text", "") or resp or "").strip()
             # 抽取JSON数组（用 raw_decode 支持嵌套/前后多段）
             arr_start = raw.find("[")
@@ -1069,7 +1082,11 @@ class PrivateMemoryBridge(Star):
                     # 近因加权只乘关键词分, 事实分不衰减(保住"第4次报到"这类稀有旧事实)
                     if adaptive:
                         age_days = max(0.0, (now_ts - float(ts or now_ts)) / 86400.0)
-                        score = score / (1.0 + age_days * 0.02)
+                        try:
+                            decay = float(self._cfg("near_decay_rate", 0.02))
+                        except (TypeError, ValueError):
+                            decay = 0.02
+                        score = score / (1.0 + age_days * max(0.0, decay))
                     total = score + _fact_score(text)
                     ranked.append((total, str(role), str(text)))
             ranked.sort(key=lambda x: -x[0])
@@ -1248,8 +1265,12 @@ class PrivateMemoryBridge(Star):
 
     def _prune_cache(self, now):
         """清理过期缓存并确保缓存总量有界。"""
+        try:
+            ttl = float(self._cfg("local_cache_ttl", self._cache_ttl))
+        except (TypeError, ValueError):
+            ttl = self._cache_ttl
         expired = [key for key, value in self._cache.items()
-                   if now - value[0] >= self._cache_ttl]
+                   if now - value[0] >= ttl]
         for key in expired:
             self._cache.pop(key, None)
         while len(self._cache) > self._cache_max_users:
@@ -1586,7 +1607,7 @@ class PrivateMemoryBridge(Star):
             # 优先查事实库(外部大脑): 命中就作为独立临时 part 注入
             try:
                 fact_hits = await asyncio.get_running_loop().run_in_executor(
-                    None, self._fact_search, text, 5, str(umo)
+                    None, self._fact_search, text, self._fact_limit(), str(umo)
                 )
                 if fact_hits:
                     fact_lines = [("【已核验】" if v else "【待核验】") + f for _s, f, v in fact_hits]
@@ -1858,7 +1879,8 @@ class PrivateMemoryBridge(Star):
                     "context_snapshot_enabled", "context_snapshot_rounds", "context_snapshot_chars",
                     "experimental_enabled", "singleflight_enabled", "singleflight_timeout",
                     "singleflight_pending_max", "max_cache_chars_per_user",
-                    "adaptive_recall_enabled", "debug_logging"]
+                    "adaptive_recall_enabled", "keyword_model_timeout", "keyword_cache_ttl",
+                    "local_cache_ttl", "near_decay_rate", "fact_max_items", "debug_logging"]
             # defaults 从 normal 预设派生，避免与档位数值不一致
             defaults = {
                 "config_preset": "normal",
@@ -1866,7 +1888,8 @@ class PrivateMemoryBridge(Star):
                 "min_keyword_len": 2,
                 "experimental_enabled": False, "singleflight_enabled": False,
                 "singleflight_timeout": 10, "singleflight_pending_max": 128,
-                "adaptive_recall_enabled": True, "debug_logging": False,
+                "adaptive_recall_enabled": True, "keyword_model_timeout": 3, "keyword_cache_ttl": 300,
+                "local_cache_ttl": 120, "near_decay_rate": 0.02, "fact_max_items": 5, "debug_logging": False,
             }
             defaults.update(dict(self._PRESETS["normal"]))
             values = {}
@@ -1911,7 +1934,9 @@ class PrivateMemoryBridge(Star):
                        "max_entries", "max_conversations", "max_chars", "max_chars_per_entry", "min_keyword_len", "recent_skip_count",
                        "context_snapshot_enabled", "context_snapshot_rounds", "context_snapshot_chars",
                        "experimental_enabled", "singleflight_enabled", "singleflight_timeout",
-                       "singleflight_pending_max", "max_cache_chars_per_user", "adaptive_recall_enabled", "debug_logging"]
+                       "singleflight_pending_max", "max_cache_chars_per_user", "adaptive_recall_enabled",
+                       "keyword_model_timeout", "keyword_cache_ttl", "local_cache_ttl", "near_decay_rate",
+                       "fact_max_items", "debug_logging"]
             bool_keys = {"local_history_enabled", "enabled", "experimental_enabled", "adaptive_recall_enabled",
                          "singleflight_enabled", "debug_logging", "context_snapshot_enabled"}
             for k in allowed:
@@ -2059,6 +2084,14 @@ class PrivateMemoryBridge(Star):
             return False
         finally:
             conn.close()
+
+    def _fact_limit(self):
+        """事实检索条数（1-20，默认 5）。"""
+        try:
+            v = int(self._cfg("fact_max_items", 5))
+        except (TypeError, ValueError):
+            v = 5
+        return max(1, min(20, v))
 
     def _fact_search(self, text, limit=5, umo=""):
         """检索事实：关键词匹配，按命中数排序（按 UMO 隔离）。"""

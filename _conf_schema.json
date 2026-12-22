@@ -48,6 +48,18 @@
     "type": "string",
     "default": ""
   },
+  "keyword_model_timeout": {
+    "description": "模型关键词提取超时（秒）",
+    "hint": "默认 3 秒。超时立即回退本地关键词检索，不拖住本轮回复；hybrid/完整/深度模式遇到慢模型时靠它兜底。",
+    "type": "int",
+    "default": 3
+  },
+  "keyword_cache_ttl": {
+    "description": "模型关键词缓存有效期（秒）",
+    "hint": "默认 300 秒。同一句话重复问时不重复调模型。",
+    "type": "int",
+    "default": 300
+  },
   "custom_keywords": {
     "description": "自定义搜索关键词",
     "hint": "检索模式为 custom 时只用它；其它模式下会追加到自动关键词（权重最高）。多个词用逗号、中文逗号、顿号或空格分隔，例如：钓鱼,后山,令牌,农场。",
@@ -108,6 +120,12 @@
     "minimum": 100,
     "maximum": 500000
   },
+  "local_cache_ttl": {
+    "description": "历史缓存有效期（秒）",
+    "hint": "默认 120 秒。本地库命中结果在内存里缓存这么久；改小更实时，改大更省 CPU。",
+    "type": "int",
+    "default": 120
+  },
   "context_snapshot_enabled": {
     "description": "上下文快照（跨重启保留）",
     "hint": "开启后，每轮把最近若干轮私聊原文作为临时内容注入，AstrBot 重启后仍能接上之前的话题。默认关闭。",
@@ -129,6 +147,24 @@
     "default": 800,
     "minimum": 100,
     "maximum": 4000
+  },
+  "adaptive_recall_enabled": {
+    "description": "自适应召回（近因加权 + 跨轮追问复用）",
+    "hint": "默认开启、零额外开销：旧记忆关键词匹配略微降权（事实类记忆不衰减）；短追问/话题接续沿用上轮关键词，时间窗 10 分钟；换话题词自动否决复用。",
+    "type": "bool",
+    "default": true
+  },
+  "near_decay_rate": {
+    "description": "近因衰减系数",
+    "hint": "默认 0.02，纯计算无开销。数值越大，旧记忆的关键词匹配分降得越快（事实分不受影响）。",
+    "type": "float",
+    "default": 0.02
+  },
+  "fact_max_items": {
+    "description": "事实记忆注入条数（1-20）",
+    "hint": "默认 5。每轮从事实库检索时最多取多少条注入。",
+    "type": "int",
+    "default": 5
   },
   "max_cache_chars_per_user": {
     "description": "每个 UMO 的历史缓存字符上限",
@@ -179,11 +215,5 @@
     "hint": "默认关闭。开启后在 AstrBot 日志里输出私聊历史桥接的详细过程（入口触发、关键词、命中数、注入条数、无匹配原因），方便排查插件是否生效。排查完建议关掉以免刷屏。",
     "type": "bool",
     "default": false
-  },
-  "adaptive_recall_enabled": {
-    "description": "自适应召回（近因加权 + 跨轮追问复用）",
-    "hint": "默认开启、零额外开销：旧记忆关键词匹配略微降权（事实类记忆不衰减）；短追问/话题接续沿用上轮关键词，时间窗 10 分钟；换话题词自动否决复用。",
-    "type": "bool",
-    "default": true
   }
 }
