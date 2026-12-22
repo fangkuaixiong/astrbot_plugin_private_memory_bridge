@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.3.3
+"""记忆心 v1.3.4
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -34,7 +34,7 @@ except Exception:
     _web_request = None
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.3.3"
+_VERSION = "1.3.4"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 
 # 中文按 2-gram 切，英文按单词切
@@ -286,6 +286,8 @@ class PrivateMemoryBridge(Star):
         self._kw_cache = OrderedDict()
         self._kw_cache_ttl = 300
         self._kw_cache_max = 256
+        # 档位兜底(原生配置面板只改 config_preset 时也能联动)
+        self._apply_preset_to_config()
         # 自动把 AstrBot 本地模型列表写进配置面板的下拉选项
         self._refresh_model_options()
         self._model_refresh_task = None
@@ -435,6 +437,100 @@ class PrivateMemoryBridge(Star):
                 break
             except Exception as exc:
                 logger.debug("[private-memory-bridge] 自动刷新模型列表失败: %s", exc)
+
+    # 推荐配置档位: 后端统一兜底, 原生配置面板只改 config_preset 时也能联动
+    _PRESETS = {
+        "low": {"search_mode": "plugin", "max_chars": 200, "max_chars_per_entry": 100, "max_entries": 4, "min_keyword_len": 2, "recent_skip_count": 30, "local_history_enabled": True, "local_history_max": 10000, "context_snapshot_enabled": False, "context_snapshot_rounds": 6, "context_snapshot_chars": 800, "max_cache_chars_per_user": 20000, "max_conversations": 5},
+        "normal": {"search_mode": "plugin", "max_chars": 500, "max_chars_per_entry": 150, "max_entries": 8, "min_keyword_len": 2, "recent_skip_count": 20, "local_history_enabled": True, "local_history_max": 50000, "context_snapshot_enabled": False, "context_snapshot_rounds": 6, "context_snapshot_chars": 800, "max_cache_chars_per_user": 50000, "max_conversations": 10},
+        "full": {"search_mode": "hybrid", "max_chars": 1500, "max_chars_per_entry": 300, "max_entries": 16, "min_keyword_len": 2, "recent_skip_count": 10, "local_history_enabled": True, "local_history_max": 100000, "context_snapshot_enabled": True, "context_snapshot_rounds": 6, "context_snapshot_chars": 800, "max_cache_chars_per_user": 100000, "max_conversations": 20},
+        "deep": {"search_mode": "hybrid", "max_chars": 3000, "max_chars_per_entry": 500, "max_entries": 32, "min_keyword_len": 2, "recent_skip_count": 0, "local_history_enabled": True, "local_history_max": 200000, "context_snapshot_enabled": True, "context_snapshot_rounds": 20, "context_snapshot_chars": 2000, "max_cache_chars_per_user": 200000, "max_conversations": 40},
+    }
+
+    @staticmethod
+    def _persist_config(cfg):
+        """持久化配置: AstrBotConfig 用 save_config(), 其它对象尝试 save()。"""
+        if cfg is None:
+            return
+        try:
+            fn = getattr(cfg, "save_config", None)
+            if callable(fn):
+                fn()
+                return
+        except Exception:
+            pass
+        try:
+            fn = getattr(cfg, "save", None)
+            if callable(fn):
+                fn()
+        except Exception:
+            pass
+
+    def _preset_state_path(self):
+        base = self._local_base_dir()
+        if not base:
+            return None
+        return os.path.join(os.path.dirname(base), "preset_state.json")
+
+    def _read_preset_state(self):
+        path = self._preset_state_path()
+        if not path:
+            return {}
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f) or {}
+        except Exception:
+            return {}
+
+    def _write_preset_state(self, state):
+        path = self._preset_state_path()
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(state, f, ensure_ascii=False)
+        except Exception:
+            pass
+
+    def _apply_preset_to_config(self):
+        """档位联动: 原生配置面板只改 config_preset 时, 把该档固定参数补齐。
+
+        用状态文件区分"刚切换档位"和"手动改过数值":
+        - config_preset 变了 -> 刚切档位 -> 按档位填值
+        - config_preset 没变但数值不符 -> 手动改过 -> 自动标为自定义, 不覆盖
+        """
+        try:
+            cfg = getattr(self, "config", None)
+            if cfg is None:
+                return
+            preset = str(cfg.get("config_preset", "normal") or "normal").strip().lower()
+            state = self._read_preset_state()
+            last = str(state.get("preset") or "").strip().lower()
+
+            if preset not in self._PRESETS:
+                # custom 或未知: 不覆盖数值, 只记录状态
+                if last != preset:
+                    self._write_preset_state({"preset": preset})
+                return
+
+            p = self._PRESETS[preset]
+            keys = [k for k in p if k not in ("enabled", "config_preset")]
+            if last != preset:
+                # 刚切换档位: 填入该档固定值
+                for k in keys:
+                    if cfg.get(k) != p[k]:
+                        cfg[k] = p[k]
+                self._persist_config(cfg)
+                self._write_preset_state({"preset": preset})
+                logger.info("[private-memory-bridge] 已按档位 %s 补齐配置", preset)
+            else:
+                # 同档位但数值被改过 -> 自动变为自定义, 不覆盖用户修改
+                if any(cfg.get(k) != p[k] for k in keys):
+                    cfg["config_preset"] = "custom"
+                    self._persist_config(cfg)
+                    self._write_preset_state({"preset": "custom"})
+                    logger.info("[private-memory-bridge] 检测到手动改动, 档位已转为自定义")
+        except Exception as exc:
+            logger.debug("[private-memory-bridge] 档位联动失败: %s", exc)
 
     def _cfg(self, key, default):
         cfg = getattr(self, "config", None)
@@ -1555,8 +1651,7 @@ class PrivateMemoryBridge(Star):
                     except Exception:
                         pass
             try:
-                if hasattr(cfg, "save"):
-                    cfg.save()
+                self._persist_config(cfg)
             except Exception:
                 pass
             # 清缓存让新配置立即生效
