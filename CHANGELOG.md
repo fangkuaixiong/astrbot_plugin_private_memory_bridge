@@ -1,5 +1,15 @@
 # 更新日志
 
+## 1.4.2
+
+- 事实记忆按 UMO 隔离：不同私聊用户的事实不再互相串数据。
+- 修复 `current_conv` 检查太晚导致 model/hybrid 模式白烧模型调用的问题：拿不到会话 ID 时提前返回。
+- 修复 deep 档 `recent_skip_count=0` 时当前输入可能被当作历史注入的问题：按写入 ID 精确排除本轮消息。
+- `api_set_config` 直接 POST `config_preset` 时也会触发档位联动。
+- `TextPart` 不可用时输出 warning 而非静默失效，便于排查 AstrBot 版本问题。
+- 清理 `_local_search` 的死参数；事实检索加扫描上限（500 条）；模型配置路径候选统一；模型关键词 JSON 提取改用 raw_decode。
+- WebUI 布尔下拉显示「开/关」而非 true/false。
+
 ## 1.4.1
 
 - 修复 `/记住` 和 `/事实` 命令只取到第一个词的问题：改用 `event.message_str` 解析完整参数，现在可以记住整句话。

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.4.1
+"""记忆心 v1.4.2
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -35,7 +35,7 @@ except Exception:
     _web_request = None
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.4.1"
+_VERSION = "1.4.2"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 
 # 中文按 2-gram 切，英文按单词切
@@ -159,6 +159,7 @@ def _inject_temp(req, injection):
     system_prompt，否则动态记忆会进入持久化上下文并破坏提示词缓存。
     """
     if _TextPart is None:
+        logger.warning("[private-memory-bridge] TextPart 不可用，本轮记忆注入跳过（AstrBot 需 ≥4.24.0）")
         return False
     try:
         parts = getattr(req, "extra_user_content_parts", None)
@@ -318,6 +319,26 @@ class PrivateMemoryBridge(Star):
         except Exception as exc:
             logger.debug("[private-memory-bridge] WebUI 注册失败: %s", exc)
 
+    def _model_config_candidates(self):
+        """统一的 cmd_config.json 候选路径（启动与自动刷新共用）。"""
+        import os as _os
+        candidates = []
+        try:
+            base = getattr(self.context, "astrbot_config_mgr", None)
+            if base is not None:
+                for attr in ("config_path", "path", "config_file"):
+                    v = getattr(base, attr, None)
+                    if v:
+                        candidates.append(str(v))
+        except Exception:
+            pass
+        candidates += [
+            "/root/data/cmd_config.json",
+            "/opt/astrbot/data/cmd_config.json",
+            _os.path.expanduser("~/data/cmd_config.json"),
+        ]
+        return candidates
+
     def _refresh_model_options(self):
         """读取 AstrBot 本地 provider 列表，动态生成 keyword_model_id 下拉选项。"""
         try:
@@ -333,23 +354,8 @@ class PrivateMemoryBridge(Star):
             import json as _json
             import os as _os
 
-            # AstrBot 数据目录：从 context config 路径或常见位置找 cmd_config.json
-            candidates = []
-            raw_conf = getattr(self.context, "_config", None)
-            try:
-                base = getattr(self.context, "astrbot_config_mgr", None)
-                if base is not None:
-                    for attr in ("config_path", "path", "config_file"):
-                        v = getattr(base, attr, None)
-                        if v:
-                            candidates.append(str(v))
-            except Exception:
-                pass
-            candidates += [
-                "/root/data/cmd_config.json",
-                "/opt/astrbot/data/cmd_config.json",
-                _os.path.expanduser("~/data/cmd_config.json"),
-            ]
+            # AstrBot 数据目录：统一候选路径
+            candidates = self._model_config_candidates()
             # 遍历所有候选，取第一个含有效 provider 列表的配置（避免选到旧的小配置）
             data = None
             for cp in candidates:
@@ -404,11 +410,7 @@ class PrivateMemoryBridge(Star):
                     continue
                 import json as _json
                 import os as _os
-                candidates = [
-                    "/root/data/cmd_config.json",
-                    "/opt/astrbot/data/cmd_config.json",
-                    _os.path.expanduser("~/data/cmd_config.json"),
-                ]
+                candidates = self._model_config_candidates()
                 data = None
                 for cp in candidates:
                     try:
@@ -594,11 +596,16 @@ class PrivateMemoryBridge(Star):
         try:
             resp = await provider.text_chat(prompt=prompt)
             raw = str(getattr(resp, "completion_text", "") or resp or "").strip()
-            # 抽取JSON数组
-            m = re.search(r"\[.*?\]", raw, re.S)
-            if not m:
+            # 抽取JSON数组（用 raw_decode 支持嵌套/前后多段）
+            arr_start = raw.find("[")
+            if arr_start < 0:
                 return None
-            words = json.loads(m.group(0))
+            try:
+                words, _end = json.JSONDecoder().raw_decode(raw[arr_start:])
+            except Exception:
+                return None
+            if not isinstance(words, list):
+                return None
             result = []
             for w in words:
                 w = str(w).strip()
@@ -717,11 +724,15 @@ class PrivateMemoryBridge(Star):
             if conn is None:
                 return
             try:
-                conn.execute(
+                cur = conn.execute(
                     "INSERT INTO messages(conversation_id, role, text, ts) VALUES(?,?,?,?)",
                     (str(conversation_id), str(role), text[:2000], time.time()),
                 )
                 conn.commit()
+                try:
+                    self._last_write_id = int(cur.lastrowid or 0)
+                except Exception:
+                    self._last_write_id = 0
                 path = self._local_db_path(umo)
                 with self._local_state_lock:
                     self._local_write_ops[path] = self._local_write_ops.get(path, 0) + 1
@@ -837,7 +848,7 @@ class PrivateMemoryBridge(Star):
             f"{_INJECT_MARK}\n"
         )
 
-    def _local_search(self, umo, keywords, current_conversation_id, limit_entries=8, max_chars=3000):
+    def _local_search(self, umo, keywords, current_conversation_id):
         """检索历史消息；当前会话只跳过最近 N 条，更早的允许注入以救回被压缩挤掉的内容。"""
         if not keywords or not current_conversation_id:
             return []
@@ -860,6 +871,10 @@ class PrivateMemoryBridge(Star):
                 "SELECT id FROM messages WHERE conversation_id=? ORDER BY ts DESC, id DESC LIMIT ?",
                 (str(current_conversation_id), skip_n),
             ).fetchall()]
+            # 排除本轮刚写入的当前输入（deep档 skip_n=0 时尤其重要）
+            last_id = getattr(self, "_last_write_id", 0)
+            if last_id and last_id not in recent_ids:
+                recent_ids.append(last_id)
             if recent_ids:
                 placeholders = ",".join("?" for _ in recent_ids)
                 sql = (
@@ -1283,6 +1298,11 @@ class PrivateMemoryBridge(Star):
 
             text = _current_text(event)
             current_conv = await self._current_conversation_id(str(umo))
+            # 拿不到会话 ID 时提前返回，避免 model/hybrid 白烧一次模型调用。
+            if not current_conv:
+                if diag:
+                    logger.info("[pmb-diag] 当前 conversation_id 不可用，跳过本轮注入")
+                return
             # 只有拿到可靠会话 ID 才处理；旧数据库中的无归属记录不会参与检索。
             if current_conv:
                 # 先读取历史快照，再写入本轮 user 消息，避免把当前输入重复注入快照。
@@ -1357,16 +1377,10 @@ class PrivateMemoryBridge(Star):
                 logger.info("[pmb-diag] 搜索模式=%s 模型=%s 自定义词=%d 关键词数=%d 会话待查",
                             search_mode, used_model, len(custom_kw), len(keywords))
 
-            # 无法确认当前会话 ID 时，不能安全判断哪些记录属于其它会话，直接跳过注入。
-            if not current_conv:
-                if diag:
-                    logger.info("[pmb-diag] 当前 conversation_id 不可用，跳过历史注入以避免当前会话混入")
-                return
-
             # 优先查事实库(外部大脑): 命中就作为独立临时 part 注入
             try:
                 fact_hits = await asyncio.get_running_loop().run_in_executor(
-                    None, self._fact_search, text, 5
+                    None, self._fact_search, text, 5, str(umo)
                 )
                 if fact_hits:
                     fact_lines = [("【已核验】" if v else "【待核验】") + f for _s, f, v in fact_hits]
@@ -1388,7 +1402,7 @@ class PrivateMemoryBridge(Star):
             local_hits = []
             if self._cfg("local_history_enabled", True) and current_conv:
                 local_hits = await asyncio.get_running_loop().run_in_executor(
-                    None, self._local_search, str(umo), keywords, current_conv, max_entries, max_chars
+                    None, self._local_search, str(umo), keywords, current_conv
                 )
             if local_hits:
                 hits = [x for x in local_hits if x[2].strip() != text.strip()]
@@ -1685,6 +1699,9 @@ class PrivateMemoryBridge(Star):
             # 清缓存让新配置立即生效
             self._kw_cache.clear()
             self._cache.clear()
+            # 若直接 POST config_preset，也要触发档位联动
+            if "config_preset" in body:
+                self._apply_preset_to_config()
             return {"ok": True, "config": {k: self._cfg(k, None) for k in allowed}}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -1742,12 +1759,12 @@ class PrivateMemoryBridge(Star):
             return {"ok": False, "error": str(exc)}
 
     # ---------------- 事实记忆（外部大脑） ----------------
-    def _fact_add(self, fact, keywords=None, verified=False):
-        """存一条事实。"""
+    def _fact_add(self, fact, keywords=None, verified=False, umo=""):
+        """存一条事实（按 UMO 隔离）。"""
         fact = str(fact or "").strip()
         if not fact:
             return False
-        conn = self._local_db("")
+        conn = self._local_db(umo)
         if conn is None:
             return False
         try:
@@ -1768,16 +1785,16 @@ class PrivateMemoryBridge(Star):
         finally:
             conn.close()
 
-    def _fact_search(self, text, limit=5):
-        """检索事实：关键词匹配，按命中数排序。"""
+    def _fact_search(self, text, limit=5, umo=""):
+        """检索事实：关键词匹配，按命中数排序（按 UMO 隔离）。"""
         text = str(text or "").strip()
         if not text:
             return []
-        conn = self._local_db("")
+        conn = self._local_db(umo)
         if conn is None:
             return []
         try:
-            rows = conn.execute("SELECT fact, keywords, verified FROM facts").fetchall()
+            rows = conn.execute("SELECT fact, keywords, verified FROM facts ORDER BY ts DESC LIMIT 500").fetchall()
             q = text.casefold()
             scored = []
             for fact, kws, verified in rows:
@@ -1802,8 +1819,8 @@ class PrivateMemoryBridge(Star):
         finally:
             conn.close()
 
-    def _fact_list(self, limit=20):
-        conn = self._local_db("")
+    def _fact_list(self, limit=20, umo=""):
+        conn = self._local_db(umo)
         if conn is None:
             return []
         try:
@@ -1827,7 +1844,8 @@ class PrivateMemoryBridge(Star):
         if not fact:
             yield event.plain_result("用法：/记住 要记的事实，例如 /记住 反馈邮箱是 672736246@qq.com")
             return
-        ok = await asyncio.get_running_loop().run_in_executor(None, self._fact_add, fact, None, False)
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        ok = await asyncio.get_running_loop().run_in_executor(None, self._fact_add, fact, None, False, umo)
         yield event.plain_result("已记住：" + fact[:100] if ok else "记忆失败，请查看日志")
 
     @filter.command("事实")
@@ -1839,14 +1857,16 @@ class PrivateMemoryBridge(Star):
         if query.startswith("/"):
             query = query[1:].strip()
         if not query:
-            facts = await asyncio.get_running_loop().run_in_executor(None, self._fact_list, 20)
+            umo = str(getattr(event, "unified_msg_origin", "") or "")
+            facts = await asyncio.get_running_loop().run_in_executor(None, self._fact_list, 20, umo)
             if not facts:
                 yield event.plain_result("还没有记录任何事实。用 /记住 内容 添加。")
                 return
             lines = ["已记住的事实："] + [("✓ " if v else "· ") + f[:80] for f, v in facts]
             yield event.plain_result("\n".join(lines))
             return
-        hits = await asyncio.get_running_loop().run_in_executor(None, self._fact_search, query, 5)
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        hits = await asyncio.get_running_loop().run_in_executor(None, self._fact_search, query, 5, umo)
         if not hits:
             yield event.plain_result("没找到相关事实。")
             return

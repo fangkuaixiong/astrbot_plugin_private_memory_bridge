@@ -142,7 +142,8 @@ function detectPreset() {
 function field(label, key, type, value, opts) {
   if (type === "select") {
     const options = (opts || []).map((o) => {
-      const shown = (key === "config_preset" && PRESETS[o]) ? PRESETS[o].label : (key === "search_mode" && MODE_LABELS[o]) ? MODE_LABELS[o] : (o || "默认");
+      const boolLabel = (o === true || o === "true" || o === "1") ? "开" : (o === false || o === "false" || o === "0") ? "关" : "";
+      const shown = (key === "config_preset" && PRESETS[o]) ? PRESETS[o].label : (key === "search_mode" && MODE_LABELS[o]) ? MODE_LABELS[o] : boolLabel || (o || "默认");
       return `<option value="${esc(o)}" ${String(o) === String(value) ? "selected" : ""}>${esc(shown)}</option>`;
     }).join("");
     return `<div class="field"><label>${label}</label><select data-k="${key}">${options}</select></div>`;
