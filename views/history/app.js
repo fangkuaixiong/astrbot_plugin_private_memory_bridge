@@ -66,10 +66,10 @@ const MODE_LABELS = {plugin: "插件本地检索", model: "模型智能检索", 
 
 // 推荐配置档位: 切换时填入固定值; 手动改动档位内字段自动变为自定义
 const PRESETS = {
-  low:    { label: "低配省钱（零成本）", search_mode: "plugin", max_chars: 200,  max_chars_per_entry: 100, max_entries: 4,  min_keyword_len: 2, recent_skip_count: 30, local_history_enabled: true, local_history_max: 10000,  context_snapshot_enabled: false, context_snapshot_rounds: 6,  context_snapshot_chars: 800,  max_cache_chars_per_user: 20000, max_conversations: 5 },
-  normal: { label: "普通 · 默认（零成本）", search_mode: "plugin", max_chars: 500,  max_chars_per_entry: 150, max_entries: 8,  min_keyword_len: 2, recent_skip_count: 20, local_history_enabled: true, local_history_max: 50000,  context_snapshot_enabled: false, context_snapshot_rounds: 6,  context_snapshot_chars: 800,  max_cache_chars_per_user: 50000, max_conversations: 10 },
-  full:   { label: "完整（启用模型·消耗调用）", search_mode: "hybrid", max_chars: 1500, max_chars_per_entry: 300, max_entries: 16, min_keyword_len: 2, recent_skip_count: 10, local_history_enabled: true, local_history_max: 100000, context_snapshot_enabled: true,  context_snapshot_rounds: 6,  context_snapshot_chars: 800,  max_cache_chars_per_user: 100000, max_conversations: 20 },
-  deep:   { label: "深度（启用模型·尽量记起所有）", search_mode: "hybrid", max_chars: 3000, max_chars_per_entry: 500, max_entries: 32, min_keyword_len: 2, recent_skip_count: 0,  local_history_enabled: true, local_history_max: 200000, context_snapshot_enabled: true,  context_snapshot_rounds: 20, context_snapshot_chars: 2000, max_cache_chars_per_user: 200000, max_conversations: 40 },
+  low:    { label: "低配省钱（零成本）· 记忆有限导入，尽量想起以前的事情", search_mode: "plugin", max_chars: 200,  max_chars_per_entry: 100, max_entries: 4,  min_keyword_len: 2, recent_skip_count: 30, local_history_enabled: true, local_history_max: 10000,  context_snapshot_enabled: false, context_snapshot_rounds: 6,  context_snapshot_chars: 800,  max_cache_chars_per_user: 20000, max_conversations: 5 },
+  normal: { label: "普通 · 默认（零成本）· 尽量记起详细片段", search_mode: "plugin", max_chars: 500,  max_chars_per_entry: 150, max_entries: 8,  min_keyword_len: 2, recent_skip_count: 20, local_history_enabled: true, local_history_max: 50000,  context_snapshot_enabled: false, context_snapshot_rounds: 6,  context_snapshot_chars: 800,  max_cache_chars_per_user: 50000, max_conversations: 10 },
+  full:   { label: "完整（启用模型·消耗调用）· 尽量想起某处精确回忆", search_mode: "hybrid", max_chars: 1500, max_chars_per_entry: 300, max_entries: 16, min_keyword_len: 2, recent_skip_count: 10, local_history_enabled: true, local_history_max: 100000, context_snapshot_enabled: true,  context_snapshot_rounds: 6,  context_snapshot_chars: 800,  max_cache_chars_per_user: 100000, max_conversations: 20 },
+  deep:   { label: "深度（启用模型·消耗调用）· 尽量想起你提过所有事情", search_mode: "hybrid", max_chars: 3000, max_chars_per_entry: 500, max_entries: 32, min_keyword_len: 2, recent_skip_count: 0,  local_history_enabled: true, local_history_max: 200000, context_snapshot_enabled: true,  context_snapshot_rounds: 20, context_snapshot_chars: 2000, max_cache_chars_per_user: 200000, max_conversations: 40 },
   custom: { label: "自定义" }
 };
 const PRESET_KEYS = ["search_mode","max_chars","max_chars_per_entry","max_entries","min_keyword_len","recent_skip_count","local_history_enabled","local_history_max","context_snapshot_enabled","context_snapshot_rounds","context_snapshot_chars","max_cache_chars_per_user","max_conversations"];
@@ -105,6 +105,10 @@ async function quickSetPreset(name) {
       highlightPreset(name);
       const note = $("presetNote");
       if (note) note.textContent = "已切换到「" + (PRESETS[name] ? PRESETS[name].label : name) + "」";
+      // 同步设置页表单, 避免文件里还是旧档位数值
+      if ($("confForm") && $("confForm").children.length) {
+        await loadConfig();
+      }
     }
   } catch (e) {}
 }
@@ -158,7 +162,7 @@ async function loadConfig() {
     const form = $("confForm");
     form.innerHTML = [
       field("推荐配置（切换自动填值）", "config_preset", "select", config.config_preset || "normal",
-            ["low", "normal", "full", "deep", "custom"], true),
+            ["low", "normal", "full", "deep", "custom"]),
       field("启用插件", "enabled", "select", config.enabled, [true, false]),
       field("历史检索模式", "search_mode", "select", config.search_mode,
             ["plugin", "model", "hybrid", "custom"]),

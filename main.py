@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.3.2
+"""记忆心 v1.3.3
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -34,7 +34,7 @@ except Exception:
     _web_request = None
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.3.2"
+_VERSION = "1.3.3"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 
 # 中文按 2-gram 切，英文按单词切
@@ -691,7 +691,9 @@ class PrivateMemoryBridge(Star):
             picked = []
             used = 0
             for role, text in reversed(rows):
-                if not text or _is_noise(text):
+                if not text:
+                    continue
+                if str(role) == "assistant" and _is_noise(text):
                     continue
                 t = str(text).strip()
                 if not t or len(t) > 500:
@@ -761,19 +763,22 @@ class PrivateMemoryBridge(Star):
                     f"SELECT role, text FROM messages "
                     f"WHERE conversation_id IS NOT NULL AND conversation_id != '' "
                     f"AND id NOT IN ({placeholders}) "
-                    f"AND ({conditions}) ORDER BY ts DESC, id DESC"
+                    f"AND ({conditions}) ORDER BY ts DESC, id DESC LIMIT 20000"
                 )
                 rows = conn.execute(sql, recent_ids + terms).fetchall()
             else:
                 sql = (f"SELECT role, text FROM messages "
                        f"WHERE conversation_id IS NOT NULL AND conversation_id != '' "
-                       f"AND ({conditions}) ORDER BY ts DESC, id DESC")
+                       f"AND ({conditions}) ORDER BY ts DESC, id DESC LIMIT 20000")
                 rows = conn.execute(sql, terms).fetchall()
             seen = set()
             # 关键词分 + 事实分排序:让"第4次报到"这类真记忆排在"我不记得"前面
             ranked = []
             for role, text in rows:
-                if not text or _is_noise(text):
+                if not text:
+                    continue
+                # 否认类元话语只过滤助手自己的回复; 用户原话里的"不清楚/没去过"是真实记忆
+                if str(role) == "assistant" and _is_noise(text):
                     continue
                 identity = (str(role), str(text))
                 if identity in seen:
@@ -1304,7 +1309,6 @@ class PrivateMemoryBridge(Star):
 
             hits = []
             seen_lines = set()
-            hit_limit = max_entries * 3
             for conv_id, lines in sessions:
                 if conv_id == current_conv:
                     continue
