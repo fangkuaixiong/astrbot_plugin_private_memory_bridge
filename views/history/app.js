@@ -182,6 +182,7 @@ async function loadConfig() {
       field("快照最大字符数", "context_snapshot_chars", "number", config.context_snapshot_chars),
       field("每个 UMO 的缓存字符上限", "max_cache_chars_per_user", "number", config.max_cache_chars_per_user),
       field("最多扫描会话数", "max_conversations", "number", config.max_conversations),
+      field("自适应召回（默认开·零成本）", "adaptive_recall_enabled", "select", config.adaptive_recall_enabled !== false, [true, false]),
       field("实验功能总开关（默认关闭）", "experimental_enabled", "select", config.experimental_enabled, [true, false]),
       field("实验性：相同 UMO 并发读取合并", "singleflight_enabled", "select", config.singleflight_enabled, [true, false]),
       field("Single-Flight 等待超时（秒）", "singleflight_timeout", "number", config.singleflight_timeout),
@@ -246,7 +247,7 @@ async function saveConfig() {
          "recent_skip_count", "local_history_max", "context_snapshot_rounds", "context_snapshot_chars", "max_chars_per_entry"].includes(el.dataset.k)) {
       v = Number(v);
     }
-    if (["local_history_enabled", "debug_logging", "enabled", "experimental_enabled", "singleflight_enabled", "context_snapshot_enabled"].includes(el.dataset.k)) {
+    if (["local_history_enabled", "debug_logging", "enabled", "experimental_enabled", "singleflight_enabled", "adaptive_recall_enabled", "context_snapshot_enabled"].includes(el.dataset.k)) {
       v = v === "true" || v === "1";
     }
     body[el.dataset.k] = v;

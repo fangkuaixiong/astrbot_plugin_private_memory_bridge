@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.5.0
+"""记忆心 v1.5.1
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -35,7 +35,7 @@ except Exception:
     _web_request = None
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.5.0"
+_VERSION = "1.5.1"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 
 # 中文按 2-gram 切，英文按单词切
@@ -312,6 +312,8 @@ class PrivateMemoryBridge(Star):
         self._local_db_ready = set()
         self._local_write_ops = {}
         self._last_write_ids = {}
+        # 跨轮关键词复用: umo -> (keywords, timestamp); 仅缓存关键词, 不缓存注入文本
+        self._last_recall = {}
         self._local_state_lock = threading.RLock()
         # 实验性按 UMO 合并并发历史读取。默认关闭，需同时开启总开关和独立开关。
         self._pending_history = {}  # umo -> asyncio.Task
@@ -941,21 +943,25 @@ class PrivateMemoryBridge(Star):
             if recent_ids:
                 placeholders = ",".join("?" for _ in recent_ids)
                 sql = (
-                    f"SELECT role, text FROM messages "
+                    f"SELECT role, text, ts FROM messages "
                     f"WHERE conversation_id IS NOT NULL AND conversation_id != '' "
                     f"AND id NOT IN ({placeholders}) "
                     f"AND ({conditions}) ORDER BY ts DESC, id DESC LIMIT 20000"
                 )
                 rows = conn.execute(sql, recent_ids + terms).fetchall()
             else:
-                sql = (f"SELECT role, text FROM messages "
+                sql = (f"SELECT role, text, ts FROM messages "
                        f"WHERE conversation_id IS NOT NULL AND conversation_id != '' "
                        f"AND ({conditions}) ORDER BY ts DESC, id DESC LIMIT 20000")
                 rows = conn.execute(sql, terms).fetchall()
             seen = set()
             # 关键词分 + 事实分排序:让"第4次报到"这类真记忆排在"我不记得"前面
             ranked = []
-            for role, text in rows:
+            adaptive = bool(self._cfg("adaptive_recall_enabled", True))
+            now_ts = time.time()
+            for row in rows:
+                role, text = row[0], row[1]
+                ts = row[2] if len(row) > 2 else now_ts
                 if not text:
                     continue
                 # 否认类元话语只过滤助手自己的回复; 用户原话里的"不清楚/没去过"是真实记忆
@@ -971,6 +977,10 @@ class PrivateMemoryBridge(Star):
                     if str(kw).casefold() in lowered:
                         score += float(weight)
                 if score > 0:
+                    # 近因加权只乘关键词分, 事实分不衰减(保住"第4次报到"这类稀有旧事实)
+                    if adaptive:
+                        age_days = max(0.0, (now_ts - float(ts or now_ts)) / 86400.0)
+                        score = score / (1.0 + age_days * 0.02)
                     total = score + _fact_score(text)
                     ranked.append((total, str(role), str(text)))
             ranked.sort(key=lambda x: -x[0])
@@ -1437,6 +1447,33 @@ class PrivateMemoryBridge(Star):
                         if k.casefold() not in seen_kw:
                             keywords.append((k, w))
                             seen_kw.add(k.casefold())
+            # 自适应召回: 短追问 / 话题接续时沿用上轮关键词(TTL 10分钟, 转折词否决)
+            adaptive = bool(self._cfg("adaptive_recall_enabled", True))
+            prev = self._last_recall.get(str(umo)) if adaptive else None
+            if adaptive and prev:
+                prev_kw, prev_ts = prev
+                age = time.time() - float(prev_ts or 0)
+                if age <= 600:
+                    # 转折词 -> 换话题, 否决复用
+                    turn = bool(re.search(r"对了|另外|换个话题|还有一件事|顺便说|话说回来", text))
+                    cur_keys = {k.casefold() for k, _w in local_kw}
+                    prev_keys = {k.casefold() for k, _w in prev_kw}
+                    overlap = bool(cur_keys & prev_keys)
+                    # 复用条件: A 关键词<2(纯追问) 或 B 与上轮关键词有重叠(话题接续)
+                    if not turn and (len(local_kw) < 2 or overlap):
+                        seen_kw = {k.casefold() for k, _w in keywords}
+                        for k, w in prev_kw:
+                            if k.casefold() not in seen_kw:
+                                keywords.append((k, w))
+                                seen_kw.add(k.casefold())
+                        if diag:
+                            logger.info("[pmb-diag] 跨轮关键词复用 %d 个 (age=%.0fs overlap=%s)",
+                                        len(prev_kw), age, overlap)
+                else:
+                    self._last_recall.pop(str(umo), None)
+            if adaptive and keywords:
+                self._last_recall[str(umo)] = (list(keywords), time.time())
+
             if not keywords:
                 return
             if diag:
@@ -1710,7 +1747,7 @@ class PrivateMemoryBridge(Star):
                     "context_snapshot_enabled", "context_snapshot_rounds", "context_snapshot_chars",
                     "experimental_enabled", "singleflight_enabled", "singleflight_timeout",
                     "singleflight_pending_max", "max_cache_chars_per_user",
-                    "debug_logging"]
+                    "adaptive_recall_enabled", "debug_logging"]
             # defaults 从 normal 预设派生，避免与档位数值不一致
             defaults = {
                 "config_preset": "normal",
@@ -1718,7 +1755,7 @@ class PrivateMemoryBridge(Star):
                 "min_keyword_len": 2,
                 "experimental_enabled": False, "singleflight_enabled": False,
                 "singleflight_timeout": 10, "singleflight_pending_max": 128,
-                "debug_logging": False,
+                "adaptive_recall_enabled": True, "debug_logging": False,
             }
             defaults.update(dict(self._PRESETS["normal"]))
             values = {}
@@ -1763,8 +1800,8 @@ class PrivateMemoryBridge(Star):
                        "max_entries", "max_conversations", "max_chars", "max_chars_per_entry", "min_keyword_len", "recent_skip_count",
                        "context_snapshot_enabled", "context_snapshot_rounds", "context_snapshot_chars",
                        "experimental_enabled", "singleflight_enabled", "singleflight_timeout",
-                       "singleflight_pending_max", "max_cache_chars_per_user", "debug_logging"]
-            bool_keys = {"local_history_enabled", "enabled", "experimental_enabled",
+                       "singleflight_pending_max", "max_cache_chars_per_user", "adaptive_recall_enabled", "debug_logging"]
+            bool_keys = {"local_history_enabled", "enabled", "experimental_enabled", "adaptive_recall_enabled",
                          "singleflight_enabled", "debug_logging", "context_snapshot_enabled"}
             for k in allowed:
                 if k in body:
