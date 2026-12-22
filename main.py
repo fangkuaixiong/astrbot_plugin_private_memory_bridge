@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.4.8
+"""记忆心 v1.4.9
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -35,7 +35,7 @@ except Exception:
     _web_request = None
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.4.8"
+_VERSION = "1.4.9"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 
 # 中文按 2-gram 切，英文按单词切
@@ -56,56 +56,75 @@ def _field(obj, name, default=None):
 
 
 def _keywords(text, min_len=2):
-    """本地智能关键词：中文 2/3-gram + 英文词，按信息量加权。
+    """本地智能关键词：jieba 分词优先（真实词组），不可用时回退 n-gram。
 
-    返回 [(keyword, weight)]，长词、英文专名权重更高；询问词/停用词降权。
+    返回 [(keyword, weight)]，长词、专名权重更高；询问词/停用词降权。
     """
     if not text:
         return []
     scored = {}
 
-    # 英文/数字词：完整词优先，权重 2.0
-    for word in re.findall(r"[a-zA-Z0-9_]{2,}", text):
-        word = word.lower()
-        if word in _STOP or len(word) < min_len:
-            continue
-        scored[word] = max(scored.get(word, 0), 2.0)
-
-    # 中文：2-gram 权重 1.0，3-gram 权重 1.8，长串整段权重 2.2
-    for segment in re.findall(r"[\u4e00-\u9fff]+", text):
-        n = len(segment)
-        if n < min_len:
-            continue
-        if n <= 4:
-            if segment not in _STOP:
-                scored[segment] = max(scored.get(segment, 0), 2.2)
-        # 3-gram：首尾虚词跳过
-        if n >= 3:
-            for i in range(n - 2):
-                g = segment[i:i + 3]
-                if g in _STOP or g[0] in _STOP_CHARS or g[-1] in _STOP_CHARS:
-                    continue
-                scored[g] = max(scored.get(g, 0), 1.8)
-        # 2-gram：首尾虚词降权
-        for i in range(n - 1):
-            g = segment[i:i + 2]
-            if g in _STOP:
-                continue
-            w = 0.5 if (g[0] in _STOP_CHARS or g[-1] in _STOP_CHARS) else 1.0
-            scored[g] = max(scored.get(g, 0), w)
-
-
-    # 过滤纯数字、单个重复字符
-    result = []
-    for kw, w in scored.items():
-        if re.fullmatch(r"\d+", kw):
-            continue
+    def _add(kw, w):
+        kw = str(kw or "").strip()
+        if not kw or kw in _STOP:
+            return
+        if re.fullmatch(r"[\d]+", kw):
+            return
         if len(set(kw)) == 1 and len(kw) > 2:
-            continue
-        result.append((kw, w))
-    # 权重降序、长词优先，取前40
+            return
+        # 首尾虚词降权
+        if kw[0] in _STOP_CHARS or kw[-1] in _STOP_CHARS:
+            w *= 0.6
+        scored[kw] = max(scored.get(kw, 0), w)
+
+    # 英文/数字词
+    for word in re.findall(r"[a-zA-Z0-9_]{2,}", text):
+        if len(word) >= min_len:
+            _add(word.lower(), 2.0)
+
+    # 中文：优先 jieba 分词；无 jieba 时回退 2/3-gram
+    try:
+        import jieba
+        tokens = [t for t in jieba.cut(text) if re.search(r"[\u4e00-\u9fff]", t)]
+        for tok in tokens:
+            tok = tok.strip()
+            if len(tok) >= min_len:
+                _add(tok, 2.2 if len(tok) >= 3 else 1.0)
+        # 相邻实词拼接(如"大肥鱼"被拆成"大肥"+"鱼"时补长词)
+        for i in range(len(tokens) - 1):
+            a, b = tokens[i].strip(), tokens[i + 1].strip()
+            if 2 <= len(a) <= 4 and len(b) >= 1:
+                comb = a + b
+                if 3 <= len(comb) <= 8 and comb not in _STOP:
+                    _add(comb, 1.6)
+    except Exception:
+        for segment in re.findall(r"[\u4e00-\u9fff]+", text):
+            n = len(segment)
+            if n < min_len:
+                continue
+            if n <= 4 and segment not in _STOP:
+                _add(segment, 2.2)
+            if n >= 3:
+                for i in range(n - 2):
+                    g = segment[i:i + 3]
+                    if g not in _STOP and g[0] not in _STOP_CHARS and g[-1] not in _STOP_CHARS:
+                        _add(g, 1.8)
+            for i in range(n - 1):
+                g = segment[i:i + 2]
+                if g not in _STOP:
+                    _add(g, 1.0)
+
+    result = list(scored.items())
     result.sort(key=lambda x: (-x[1], -len(x[0])))
-    return result[:40]
+    # 重叠去冗: 短词是长词子串则丢弃
+    kept = []
+    for kw, w in result:
+        if any(kw in existing and w <= existing_w for existing, existing_w in kept):
+            continue
+        kept.append((kw, w))
+        if len(kept) >= 24:
+            break
+    return kept
 
 
 def _custom_keywords(raw):
