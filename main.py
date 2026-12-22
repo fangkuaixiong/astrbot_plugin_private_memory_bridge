@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.4.5
+"""记忆心 v1.4.6
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -35,7 +35,7 @@ except Exception:
     _web_request = None
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.4.5"
+_VERSION = "1.4.6"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 
 # 中文按 2-gram 切，英文按单词切
@@ -227,7 +227,7 @@ def _is_noise(text):
         return False
     # 剩余内容很少 → 纯否认，丢弃；仍有较长实质内容 → 保留
     cleaned = re.sub(r"[\s，。！？、；：….,!?;:　]", "", rest)
-    return len(cleaned) < 12
+    return len(cleaned) < 8
 
 
 def _fact_score(text):
@@ -292,6 +292,7 @@ class PrivateMemoryBridge(Star):
         # SQLite 文件初始化与清理状态；锁只保护短暂的元数据操作。
         self._local_db_ready = set()
         self._local_write_ops = {}
+        self._last_write_ids = {}
         self._local_state_lock = threading.RLock()
         # 实验性按 UMO 合并并发历史读取。默认关闭，需同时开启总开关和独立开关。
         self._pending_history = {}  # umo -> asyncio.Task
@@ -461,6 +462,14 @@ class PrivateMemoryBridge(Star):
         "deep": {"search_mode": "hybrid", "max_chars": 4000, "max_chars_per_entry": 500, "max_entries": 32, "min_keyword_len": 2, "recent_skip_count": 0, "local_history_enabled": True, "local_history_max": 200000, "context_snapshot_enabled": True, "context_snapshot_rounds": 20, "context_snapshot_chars": 2000, "max_cache_chars_per_user": 200000, "max_conversations": 40},
     }
 
+    # 旧档位兼容表(1.4.5 之前): 升级后旧数值也算该档有效, 不误转自定义
+    _LEGACY_PRESETS = {
+        "low": {"max_chars": 200},
+        "normal": {"max_chars": 500},
+        "full": {"max_chars": 1500},
+        "deep": {"max_chars": 3000},
+    }
+
     @staticmethod
     def _persist_config(cfg):
         """持久化配置: AstrBotConfig 用 save_config(), 其它对象尝试 save()。"""
@@ -538,12 +547,29 @@ class PrivateMemoryBridge(Star):
                 self._write_preset_state({"preset": preset})
                 logger.info("[private-memory-bridge] 已按档位 %s 补齐配置", preset)
             else:
-                # 同档位但数值被改过 -> 自动变为自定义, 不覆盖用户修改
-                if any(cfg.get(k) != p[k] for k in keys):
+                # 同档位但数值被改过 -> 判断是否只是旧版档位数值(升级场景)
+                legacy = self._LEGACY_PRESETS.get(preset, {})
+                legacy_keys = [k for k in keys if k in legacy and legacy[k] != p[k]]
+                other_keys = [k for k in keys if k not in legacy]
+                # 只有非 max_chars 的字段被改, 或 max_chars 既不是新值也不是旧值 -> 才转自定义
+                mismatch = any(cfg.get(k) != p[k] for k in other_keys)
+                if not mismatch:
+                    for k in legacy_keys:
+                        v = cfg.get(k)
+                        if v != p[k] and v != legacy[k]:
+                            mismatch = True
+                            break
+                if mismatch:
                     cfg["config_preset"] = "custom"
                     self._persist_config(cfg)
                     self._write_preset_state({"preset": "custom"})
                     logger.info("[private-memory-bridge] 检测到手动改动, 档位已转为自定义")
+                elif legacy_keys and any(cfg.get(k) == legacy[k] for k in legacy_keys):
+                    # 旧版档位数值: 升级到新档位数值, 保持档位不变
+                    for k in legacy_keys:
+                        cfg[k] = p[k]
+                    self._persist_config(cfg)
+                    logger.info("[private-memory-bridge] 档位 %s 已从旧版数值升级到新版数值", preset)
         except Exception as exc:
             logger.debug("[private-memory-bridge] 档位联动失败: %s", exc)
 
@@ -671,6 +697,7 @@ class PrivateMemoryBridge(Star):
         path = self._local_db_path(umo)
         if not path:
             return None
+        conn = None
         try:
             conn = sqlite3.connect(path, timeout=5)
             conn.execute("PRAGMA busy_timeout=5000")
@@ -742,10 +769,12 @@ class PrivateMemoryBridge(Star):
                 )
                 conn.commit()
                 try:
-                    self._last_write_id = int(cur.lastrowid or 0)
+                    self._last_write_ids[str(umo)] = int(cur.lastrowid or 0)
                 except Exception:
-                    self._last_write_id = 0
+                    pass
                 path = self._local_db_path(umo)
+                if not path:
+                    return
                 with self._local_state_lock:
                     self._local_write_ops[path] = self._local_write_ops.get(path, 0) + 1
                     should_cleanup = self._local_write_ops[path] % 100 == 0
@@ -884,7 +913,7 @@ class PrivateMemoryBridge(Star):
                 (str(current_conversation_id), skip_n),
             ).fetchall()]
             # 排除本轮刚写入的当前输入（deep档 skip_n=0 时尤其重要）
-            last_id = getattr(self, "_last_write_id", 0)
+            last_id = self._last_write_ids.get(str(umo), 0) if hasattr(self, "_last_write_ids") else 0
             if last_id and last_id not in recent_ids:
                 recent_ids.append(last_id)
             if recent_ids:
@@ -1135,7 +1164,10 @@ class PrivateMemoryBridge(Star):
         except (TypeError, ValueError):
             max_conv = 10
         try:
-            conversations = await manager.get_conversations(unified_msg_origin=umo)
+            try:
+                conversations = await manager.get_conversations(unified_msg_origin=umo)
+            except TypeError:
+                conversations = await manager.get_conversations()
         except Exception as exc:
             logger.debug("[private-memory-bridge] 读取会话列表失败: %s", exc)
             return []  # 列表读取失败不能缓存空结果
@@ -1429,7 +1461,11 @@ class PrivateMemoryBridge(Star):
                             stripped = str(line).strip()
                             # 带实质内容的(URL/指令/事实)保留; 纯问句丢掉
                             has_substance = bool(re.search(r"https?://|令牌|园牌|/记住|记住[：:]", stripped))
-                            is_question = bool(re.search(r"[？?]|什么|怎么|知道|吗|呢|是不是", stripped))
+                            # 只有"整句是问句"才过滤：以问号结尾，或以"是什么/吗/呢/怎么"结尾且不含句号
+                            is_question = bool(re.search(r"[？?]$", stripped)) or bool(
+                                re.search(r"(是什么|怎么|为什么|吗|呢)$", stripped)
+                                and "。" not in stripped
+                            )
                             if is_question and not has_substance:
                                 continue
                         filtered.append(item)
@@ -1653,17 +1689,16 @@ class PrivateMemoryBridge(Star):
                     "experimental_enabled", "singleflight_enabled", "singleflight_timeout",
                     "singleflight_pending_max", "max_cache_chars_per_user",
                     "debug_logging"]
+            # defaults 从 normal 预设派生，避免与档位数值不一致
             defaults = {
                 "config_preset": "normal",
-                "local_history_enabled": True, "local_history_max": 50000,
-                "enabled": True, "search_mode": "plugin", "keyword_model_id": "",
-                "custom_keywords": "", "max_entries": 8, "max_conversations": 10,
-                "max_chars": 500, "max_chars_per_entry": 150, "min_keyword_len": 2, "recent_skip_count": 20,
-                "context_snapshot_enabled": False, "context_snapshot_rounds": 6, "context_snapshot_chars": 800,
+                "enabled": True, "keyword_model_id": "", "custom_keywords": "",
+                "min_keyword_len": 2,
                 "experimental_enabled": False, "singleflight_enabled": False,
                 "singleflight_timeout": 10, "singleflight_pending_max": 128,
-                "max_cache_chars_per_user": 50000, "debug_logging": False,
+                "debug_logging": False,
             }
+            defaults.update(dict(self._PRESETS["normal"]))
             values = {}
             for k in keys:
                 try:
@@ -1785,11 +1820,61 @@ class PrivateMemoryBridge(Star):
             return {"ok": False, "error": str(exc)}
 
     # ---------------- 事实记忆（外部大脑） ----------------
+    def _migrate_legacy_facts(self, umo):
+        """把旧版全局 history.db 的 facts 迁移到当前 UMO 库（一次性）。"""
+        if not umo:
+            return
+        try:
+            base = self._local_base_dir()
+            if not base:
+                return
+            global_db = os.path.join(base, "history.db")
+            if not os.path.isfile(global_db):
+                return
+            gc = sqlite3.connect(global_db)
+            try:
+                rows = gc.execute("SELECT fact, keywords, verified FROM facts").fetchall()
+            except Exception:
+                rows = []
+            finally:
+                gc.close()
+            if not rows:
+                return
+            conn = self._local_db(umo)
+            if conn is None:
+                return
+            try:
+                migrated = 0
+                for fact, keywords, verified in rows:
+                    exists = conn.execute("SELECT 1 FROM facts WHERE fact=?", (fact,)).fetchone()
+                    if not exists:
+                        conn.execute(
+                            "INSERT INTO facts(fact, keywords, verified, ts) VALUES(?,?,?,?)",
+                            (fact, keywords, verified, time.time()),
+                        )
+                        migrated += 1
+                conn.commit()
+                # 清空旧库事实表, 避免重复迁移
+                gc = sqlite3.connect(global_db)
+                try:
+                    gc.execute("DELETE FROM facts")
+                    gc.commit()
+                finally:
+                    gc.close()
+                logger.info("[private-memory-bridge] 已从旧库迁移 %d 条事实到当前用户", migrated)
+            finally:
+                conn.close()
+        except Exception as exc:
+            logger.warning("[private-memory-bridge] 旧事实迁移失败: %s", exc)
+
     def _fact_add(self, fact, keywords=None, verified=False, umo=""):
         """存一条事实（按 UMO 隔离）。"""
         fact = str(fact or "").strip()
         if not fact:
             return False
+        if umo and not getattr(self, "_facts_migrated", False):
+            self._migrate_legacy_facts(umo)
+            self._facts_migrated = True
         conn = self._local_db(umo)
         if conn is None:
             return False
@@ -1816,6 +1901,9 @@ class PrivateMemoryBridge(Star):
         text = str(text or "").strip()
         if not text:
             return []
+        if umo and not getattr(self, "_facts_migrated", False):
+            self._migrate_legacy_facts(umo)
+            self._facts_migrated = True
         conn = self._local_db(umo)
         if conn is None:
             return []
@@ -1846,6 +1934,9 @@ class PrivateMemoryBridge(Star):
             conn.close()
 
     def _fact_list(self, limit=20, umo=""):
+        if umo and not getattr(self, "_facts_migrated", False):
+            self._migrate_legacy_facts(umo)
+            self._facts_migrated = True
         conn = self._local_db(umo)
         if conn is None:
             return []
