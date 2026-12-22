@@ -64,10 +64,81 @@ async function loadHistory() {
 
 const MODE_LABELS = {plugin: "插件本地检索", model: "模型智能检索", hybrid: "模型+插件混合", custom: "自定义关键词"};
 
+// 推荐配置档位: 切换时填入固定值; 手动改动档位内字段自动变为自定义
+const PRESETS = {
+  low:    { label: "低配省钱（零成本）", search_mode: "plugin", max_chars: 200,  max_chars_per_entry: 100, max_entries: 4,  min_keyword_len: 2, recent_skip_count: 30, local_history_enabled: true, local_history_max: 10000,  context_snapshot_enabled: false, context_snapshot_rounds: 6,  context_snapshot_chars: 800,  max_cache_chars_per_user: 20000, max_conversations: 5 },
+  normal: { label: "普通 · 默认（零成本）", search_mode: "plugin", max_chars: 500,  max_chars_per_entry: 150, max_entries: 8,  min_keyword_len: 2, recent_skip_count: 20, local_history_enabled: true, local_history_max: 50000,  context_snapshot_enabled: false, context_snapshot_rounds: 6,  context_snapshot_chars: 800,  max_cache_chars_per_user: 50000, max_conversations: 10 },
+  full:   { label: "完整（启用模型·消耗调用）", search_mode: "hybrid", max_chars: 1500, max_chars_per_entry: 300, max_entries: 16, min_keyword_len: 2, recent_skip_count: 10, local_history_enabled: true, local_history_max: 100000, context_snapshot_enabled: true,  context_snapshot_rounds: 6,  context_snapshot_chars: 800,  max_cache_chars_per_user: 100000, max_conversations: 20 },
+  deep:   { label: "深度（启用模型·尽量记起所有）", search_mode: "hybrid", max_chars: 3000, max_chars_per_entry: 500, max_entries: 32, min_keyword_len: 2, recent_skip_count: 0,  local_history_enabled: true, local_history_max: 200000, context_snapshot_enabled: true,  context_snapshot_rounds: 20, context_snapshot_chars: 2000, max_cache_chars_per_user: 200000, max_conversations: 40 },
+  custom: { label: "自定义" }
+};
+const PRESET_KEYS = ["search_mode","max_chars","max_chars_per_entry","max_entries","min_keyword_len","recent_skip_count","local_history_enabled","local_history_max","context_snapshot_enabled","context_snapshot_rounds","context_snapshot_chars","max_cache_chars_per_user","max_conversations"];
+
+function highlightPreset(name) {
+  document.querySelectorAll(".preset-btn").forEach((b) => {
+    b.classList.toggle("on", b.dataset.preset === name);
+  });
+  const note = $("presetNote");
+  if (note) {
+    note.textContent = (name === "full" || name === "deep") ? "已启用模型关键词，会消耗模型调用" : "本地检索，零模型成本";
+  }
+}
+
+async function quickSetPreset(name) {
+  // 加载当前配置 -> 填入预设 -> 保存 -> 重新加载
+  if (!config || !Object.keys(config).length) {
+    try {
+      const d = await getBridge().apiGet("config");
+      if (d && d.ok) config = d.config || {};
+    } catch (e) {}
+  }
+  const p = PRESETS[name];
+  if (!p) return;
+  const body = {};
+  Object.keys(config).forEach((k) => { if (k !== "label") body[k] = config[k]; });
+  Object.keys(p).forEach((k) => { if (k !== "label") body[k] = p[k]; });
+  body.config_preset = name;
+  Object.assign(config, body);
+  try {
+    const d = await getBridge().apiPost("config", body);
+    if (d.ok) {
+      highlightPreset(name);
+      const note = $("presetNote");
+      if (note) note.textContent = "已切换到「" + (PRESETS[name] ? PRESETS[name].label : name) + "」";
+    }
+  } catch (e) {}
+}
+
+function applyPreset(name) {
+  const p = PRESETS[name];
+  if (!p || name === "custom") return;
+  const form = $("confForm");
+  PRESET_KEYS.forEach((k) => {
+    if (!(k in p)) return;
+    const el = form.querySelector('[data-k="' + k + '"]');
+    if (el) el.value = String(p[k]);
+  });
+}
+
+function detectPreset() {
+  const form = $("confForm");
+  const cur = form.querySelector('[data-k="config_preset"]');
+  if (!cur || cur.value === "custom") return;
+  const p = PRESETS[cur.value];
+  if (!p) return;
+  let changed = false;
+  PRESET_KEYS.forEach((k) => {
+    if (!(k in p)) return;
+    const el = form.querySelector('[data-k="' + k + '"]');
+    if (el && el.value !== String(p[k])) changed = true;
+  });
+  if (changed) cur.value = "custom";
+}
+
 function field(label, key, type, value, opts) {
   if (type === "select") {
     const options = (opts || []).map((o) => {
-      const shown = (key === "search_mode" && MODE_LABELS[o]) ? MODE_LABELS[o] : (o || "默认");
+      const shown = (key === "config_preset" && PRESETS[o]) ? PRESETS[o].label : (key === "search_mode" && MODE_LABELS[o]) ? MODE_LABELS[o] : (o || "默认");
       return `<option value="${esc(o)}" ${String(o) === String(value) ? "selected" : ""}>${esc(shown)}</option>`;
     }).join("");
     return `<div class="field"><label>${label}</label><select data-k="${key}">${options}</select></div>`;
@@ -86,6 +157,8 @@ async function loadConfig() {
     models = d.models || [];
     const form = $("confForm");
     form.innerHTML = [
+      field("推荐配置（切换自动填值）", "config_preset", "select", config.config_preset || "normal",
+            ["low", "normal", "full", "deep", "custom"], true),
       field("启用插件", "enabled", "select", config.enabled, [true, false]),
       field("历史检索模式", "search_mode", "select", config.search_mode,
             ["plugin", "model", "hybrid", "custom"]),
@@ -110,6 +183,14 @@ async function loadConfig() {
       field("Single-Flight 最大待处理 UMO 数", "singleflight_pending_max", "number", config.singleflight_pending_max),
       field("诊断日志开关（排查用，默认关）", "debug_logging", "select", config.debug_logging, [true, false]),
     ].join("");
+    // 档位切换: 填入预设值; 手改档位内任一字段: 自动变自定义
+    const presetSel = form.querySelector('[data-k="config_preset"]');
+    if (presetSel) presetSel.addEventListener("change", () => applyPreset(presetSel.value));
+    PRESET_KEYS.forEach((k) => {
+      const el = form.querySelector('[data-k="' + k + '"]');
+      if (el) el.addEventListener("change", detectPreset);
+    });
+    highlightPreset(config.config_preset || "normal");
     msg($("confMsg"), "已加载，模型 " + models.length + " 个", true);
   } catch (e) {
     msg($("confMsg"), "加载失败：" + e.message, false);
@@ -151,6 +232,7 @@ async function doImportAll() {
 }
 
 async function saveConfig() {
+  detectPreset(); // 保存前再判一次: 手改过档位内数值就自动变自定义
   const body = {};
   $("confForm").querySelectorAll("[data-k]").forEach((el) => {
     let v = el.value;
@@ -180,6 +262,9 @@ function bind() {
       t.classList.add("on");
       $(t.dataset.p).classList.add("on");
     });
+  });
+  document.querySelectorAll(".preset-btn").forEach((b) => {
+    b.addEventListener("click", () => quickSetPreset(b.dataset.preset));
   });
   $("btnRefresh").addEventListener("click", (e) =>
     doRefresh(e.target, $("histMsg"), loadHistory));

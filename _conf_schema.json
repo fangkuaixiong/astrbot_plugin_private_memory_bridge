@@ -1,4 +1,17 @@
 {
+  "config_preset": {
+    "description": "推荐配置档位",
+    "hint": "切换档位会自动填入该档的推荐参数；手动改动任一档位内数值会自动变为自定义。完整/深度档会启用模型关键词（消耗模型调用）。",
+    "type": "string",
+    "default": "normal",
+    "options": [
+      "low",
+      "normal",
+      "full",
+      "deep",
+      "custom"
+    ]
+  },
   "enabled": {
     "description": "启用私聊历史桥接",
     "type": "bool",

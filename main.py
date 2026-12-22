@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.3.1
+"""记忆心 v1.3.2
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -34,7 +34,7 @@ except Exception:
     _web_request = None
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.3.1"
+_VERSION = "1.3.2"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 
 # 中文按 2-gram 切，英文按单词切
@@ -1478,7 +1478,7 @@ class PrivateMemoryBridge(Star):
             if not self._dashboard_authenticated():
                 return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
             cfg = getattr(self, "config", None) or {}
-            keys = ["local_history_enabled", "local_history_max",
+            keys = ["config_preset", "local_history_enabled", "local_history_max",
                     "enabled", "search_mode", "keyword_model_id", "custom_keywords",
                     "max_entries", "max_conversations", "max_chars", "max_chars_per_entry", "min_keyword_len", "recent_skip_count",
                     "context_snapshot_enabled", "context_snapshot_rounds", "context_snapshot_chars",
@@ -1486,6 +1486,7 @@ class PrivateMemoryBridge(Star):
                     "singleflight_pending_max", "max_cache_chars_per_user",
                     "debug_logging"]
             defaults = {
+                "config_preset": "normal",
                 "local_history_enabled": True, "local_history_max": 50000,
                 "enabled": True, "search_mode": "plugin", "keyword_model_id": "",
                 "custom_keywords": "", "max_entries": 8, "max_conversations": 10,
@@ -1532,7 +1533,7 @@ class PrivateMemoryBridge(Star):
             cfg = getattr(self, "config", None)
             if cfg is None:
                 return {"ok": False, "error": "无配置对象"}
-            allowed = ["local_history_enabled", "local_history_max",
+            allowed = ["config_preset", "local_history_enabled", "local_history_max",
                        "enabled", "search_mode", "keyword_model_id", "custom_keywords",
                        "max_entries", "max_conversations", "max_chars", "max_chars_per_entry", "min_keyword_len", "recent_skip_count",
                        "context_snapshot_enabled", "context_snapshot_rounds", "context_snapshot_chars",

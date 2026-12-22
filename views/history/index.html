@@ -10,6 +10,12 @@
          background:var(--dsh-bg,#f5f5f5); color:var(--dsh-fg,#222); }
   h1 { font-size:20px; margin:0 0 4px; }
   .sub { opacity:.7; font-size:13px; margin-bottom:18px; }
+  .preset-bar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:14px; padding:10px 12px; border:1px solid rgba(128,128,128,.25); border-radius:10px; }
+  .preset-label { font-weight:600; }
+  .preset-btn { padding:6px 14px; border:1px solid #1a73e8; color:#1a73e8; background:transparent; border-radius:16px; cursor:pointer; font-size:13px; }
+  .preset-btn:hover { background:rgba(26,115,232,.08); }
+  .preset-btn.on { background:#1a73e8; color:#fff; }
+  .preset-note { font-size:12px; color:#888; margin-left:auto; }
   .tabs { display:flex; gap:8px; margin-bottom:16px; }
   .tab { padding:7px 16px; border:1px solid rgba(128,128,128,.3); border-radius:8px;
          cursor:pointer; font-size:14px; background:transparent; color:inherit; }
@@ -51,6 +57,14 @@
 </div>
 
 <div class="panel on" id="hist">
+  <div class="preset-bar" id="presetBar">
+    <span class="preset-label">推荐配置：</span>
+    <button class="preset-btn" data-preset="low" title="零成本，只记最近几天">低配省钱</button>
+    <button class="preset-btn" data-preset="normal" title="零成本，默认">普通</button>
+    <button class="preset-btn" data-preset="full" title="启用模型，消耗模型调用">完整</button>
+    <button class="preset-btn" data-preset="deep" title="启用模型，尽量想起所有">深度</button>
+    <span class="preset-note" id="presetNote"></span>
+  </div>
   <button class="act" id="btnRefresh">手动刷新</button>
   <button class="act gray" id="btnReloadHist">重新加载</button>
   <button class="act gray" id="btnImportAll">全部导入</button>
