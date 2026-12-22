@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.4.7
+"""记忆心 v1.4.8
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -35,7 +35,7 @@ except Exception:
     _web_request = None
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.4.7"
+_VERSION = "1.4.8"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 
 # 中文按 2-gram 切，英文按单词切
@@ -685,14 +685,34 @@ class PrivateMemoryBridge(Star):
                 continue
         return None
 
+    def _memory_key(self, umo=""):
+        """记忆库归属键。
+
+        默认 account 模式：同一平台+账号的私聊不同会话ID共享记忆库，
+        避免 qq_official 会话ID变化/多会话导致"换了会话就失忆"。
+        严格 UMO 模式(umo)则保留每个会话独立。
+        """
+        umo = str(umo or "")
+        if not umo:
+            return ""
+        scope = str(self._cfg("memory_scope", "account") or "account").strip().lower()
+        if scope == "umo":
+            return umo
+        parts = umo.split(":")
+        if len(parts) >= 3 and parts[1] in ("FriendMessage", "GroupMessage"):
+            # 私聊按 platform+account 聚合；群聊按 platform+group 聚合
+            return ":".join(parts[:3])
+        return umo
+
     def _local_db_path(self, umo=""):
-        """每个用户(UMO)一个独立库文件，文件名用 UMO 哈希。"""
+        """按记忆库归属键分库，文件名用键哈希。"""
         base = self._local_base_dir()
         if not base:
             return None
-        if not umo:
+        key_str = self._memory_key(umo)
+        if not key_str:
             return os.path.join(base, "history.db")
-        key = hashlib.md5(str(umo).encode("utf-8")).hexdigest()[:16]
+        key = hashlib.md5(key_str.encode("utf-8")).hexdigest()[:16]
         return os.path.join(base, f"history_{key}.db")
 
     def _local_db(self, umo=""):
@@ -772,7 +792,7 @@ class PrivateMemoryBridge(Star):
                 )
                 conn.commit()
                 try:
-                    self._last_write_ids[str(umo)] = int(cur.lastrowid or 0)
+                    self._last_write_ids[str(self._memory_key(umo))] = int(cur.lastrowid or 0)
                 except Exception:
                     pass
                 path = self._local_db_path(umo)
@@ -916,7 +936,7 @@ class PrivateMemoryBridge(Star):
                 (str(current_conversation_id), skip_n),
             ).fetchall()]
             # 排除本轮刚写入的当前输入（deep档 skip_n=0 时尤其重要）
-            last_id = self._last_write_ids.get(str(umo), 0) if hasattr(self, "_last_write_ids") else 0
+            last_id = self._last_write_ids.get(str(self._memory_key(umo)), 0) if hasattr(self, "_last_write_ids") else 0
             if last_id and last_id not in recent_ids:
                 recent_ids.append(last_id)
             if recent_ids:
@@ -1695,6 +1715,7 @@ class PrivateMemoryBridge(Star):
             # defaults 从 normal 预设派生，避免与档位数值不一致
             defaults = {
                 "config_preset": "normal",
+                "memory_scope": "account",
                 "enabled": True, "keyword_model_id": "", "custom_keywords": "",
                 "min_keyword_len": 2,
                 "experimental_enabled": False, "singleflight_enabled": False,

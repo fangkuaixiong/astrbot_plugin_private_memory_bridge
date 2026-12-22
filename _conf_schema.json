@@ -179,5 +179,19 @@
     "hint": "默认关闭。开启后在 AstrBot 日志里输出私聊历史桥接的详细过程（入口触发、关键词、命中数、注入条数、无匹配原因），方便排查插件是否生效。排查完建议关掉以免刷屏。",
     "type": "bool",
     "default": false
+  },
+  "memory_scope": {
+    "description": "记忆库归属范围",
+    "hint": "account=同一账号的不同会话ID共享记忆库（推荐，避免换会话ID或重连后失忆）；umo=每个会话严格独立。切换后旧库不会自动合并，请谨慎更改。",
+    "type": "string",
+    "default": "account",
+    "options": [
+      "account",
+      "umo"
+    ],
+    "labels": [
+      "同账号共享（推荐）",
+      "按会话独立"
+    ]
   }
 }
