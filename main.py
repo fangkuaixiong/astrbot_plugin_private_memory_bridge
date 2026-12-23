@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.5.6
+"""记忆心 v1.5.7
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -35,7 +35,7 @@ except Exception:
     _web_request = None
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.5.6"
+_VERSION = "1.5.7"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 
 # 无记忆注入时给模型的状态说明（说清状态 + 行为边界，不诱导编造）
@@ -260,23 +260,23 @@ def _no_recall_notice(reason):
 
 
 def _time_query_kind(text):
-    """识别时间型检索问题：返回 'first' / 'latest' / ''。
+    """识别明确的首次/最近聊天时间问题，避免把普通话题误判为时间查询。
 
-    只匹配明确问到“第一次/最早”或“上次/最近一次”的句子，
-    普通的时间词（今天/昨天/现在）不触发，避免把普通问题误判成时间查询。
+    需要同时满足：时间标记（第一次/最早/最近一次…）+ 聊天语境（聊天/聊过/对话…）。
     """
-    t = str(text or "")
-    if not t:
+    value = re.sub(r"\s+", "", str(text or ""))
+    if not value:
         return ""
-    # 第一次 / 最早 / 初次
-    if re.search(r"(第一次|最初|最早|初次).{0,6}(聊|说|对话|联系|找|发)", t) or re.search(
-        r"(第一次|最初|最早|初次)(聊天|说话|对话|联系)", t
-    ):
+
+    first_mark = bool(re.search(r"(第一次|初次|最早|首次|最初)", value))
+    last_mark = bool(re.search(r"(最近一次|上一次|上回|上次|最后一次|最近)", value))
+    chat_context = bool(re.search(
+        r"(聊天|聊过|聊了|聊起|对话|说话|联系|交流|和你聊|跟你聊|我们聊)", value
+    ))
+
+    if first_mark and chat_context:
         return "first"
-    # 上次 / 最近一次
-    if re.search(r"(上次|上一次|最近一次|最后一次).{0,6}(聊|说|对话|联系)", t) or re.search(
-        r"(上次|上一次|最近一次|最后一次)(聊天|说话|对话|联系)", t
-    ):
+    if last_mark and chat_context:
         return "latest"
     return ""
 
@@ -1675,19 +1675,38 @@ class PrivateMemoryBridge(Star):
                     if recs:
                         lines = []
                         for role, txt, ts in recs:
-                            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else "时间未知"
+                            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else "时间不可用"
                             who = "用户" if role == "user" else "助手"
-                            lines.append(f"[{when}] {who}：{txt[:min(max_per_entry, 300)]}")
+                            lines.append(f"{when}｜{who}：{txt[:min(max_per_entry, 300)]}")
+
+                        def _fmt(ts):
+                            try:
+                                return time.strftime("%Y-%m-%d %H:%M", time.localtime(float(ts)))
+                            except Exception:
+                                return "时间不可用"
+
+                        anchor = recs[0] if tq == "first" else recs[-1]
+                        anchor_date = _fmt(anchor[2])
+                        if tq == "first":
+                            heading = f"在当前本地记忆库已保存的记录中，最早一条聊天记录时间是：{anchor_date}。"
+                            scope_note = ("这只能证明它是目前已保存记录中最早的一条，不能保证就是双方现实中的第一次聊天；"
+                                          "若旧历史未导入或已删除，结果会更晚。")
+                        else:
+                            heading = f"在当前本地记忆库已保存的记录中，最近一条聊天记录时间是：{anchor_date}。"
+                            scope_note = "这是当前本地记忆库中最近的已保存记录，不代表平台上所有历史都一定完整。"
+
                         payload = json.dumps(lines, ensure_ascii=False)
                         payload = payload.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
-                        if tq == "first":
-                            notice = "【时间检索】以下是本地历史库中**已保存记录里最早**的几条，不保证就是现实中的第一次聊天。时间为主机本地时区。"
-                        else:
-                            notice = "【时间检索】以下是本地历史库中**最近**的几条记录（已排除本轮提问）。时间为主机本地时区。"
                         injection = (
                             f"\n{_INJECT_MARK}\n"
-                            f"{notice}\n"
-                            f"<private_memory_time_json>\n{payload}\n</private_memory_time_json>\n"
+                            "【时间型记忆检索】用户询问聊天时间，以下结果来自该用户 UMO 对应的本地历史库。\n"
+                            f"{heading}\n"
+                            f"{scope_note}\n"
+                            "记录按保存时间排序，时间使用运行 AstrBot 主机的本地时区。"
+                            "不得把“最早已保存记录”夸大成确定的首次聊天日期。\n"
+                            "<private_memory_time_records>\n"
+                            f"{payload}\n"
+                            "</private_memory_time_records>\n"
                             f"{_INJECT_MARK}\n"
                         )
                         _inject_temp(req, injection)
