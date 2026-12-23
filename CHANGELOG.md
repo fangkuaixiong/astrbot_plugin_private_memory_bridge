@@ -1,5 +1,13 @@
 # 更新日志
 
+## 1.5.9
+
+- 新增「清空插件聊天记录」：WebUI 的历史对话页和设置页各有一个按钮，只删除记忆心本地 `histories/*.db` 里的 `messages` 表，**不会删除 AstrBot 的聊天记录**，也不影响 AstrBot 的会话数据；`facts` 表保留，清空后可重新「导入历史」。
+- 清空接口 `POST /astrbot_plugin_private_memory_bridge/clear`，需要已登录 AstrBot WebUI；清空后自动清掉内存缓存。
+- 插件设置页与 `_conf_schema.json` 按用途重新分组排序：推荐档位 → 启用 → 检索 → 导入与注入 → 本地库 → 会话与缓存 → 上下文快照 → 自适应召回 → 实验功能 → 诊断。
+- 新增 `tests/test_clear_history.py`。
+
+
 ## 1.5.8
 
 - 修复历史消息时间被写成导入时刻的问题：导入时从 AstrBot 的 `conversation_events`（`message.appended` 的 `created_at`）读取每条消息的真实时间，按 `(会话, 角色, 正文)` 对齐后写入 `ts`。

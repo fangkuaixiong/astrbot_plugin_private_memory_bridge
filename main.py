@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.5.8
+"""记忆心 v1.5.9
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -35,7 +35,7 @@ except Exception:
     _web_request = None
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.5.8"
+_VERSION = "1.5.9"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 
 # 无记忆注入时给模型的状态说明（说清状态 + 行为边界，不诱导编造）
@@ -493,6 +493,9 @@ class PrivateMemoryBridge(Star):
                 )
                 context.register_web_api(
                     f"/{_PLUGIN_NAME}/import", self.api_import, ["POST"], "导入历史"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/clear", self.api_clear_history, ["POST"], "清空插件聊天记录"
                 )
                 logger.info("[private-memory-bridge] WebUI 已注册")
         except Exception as exc:
@@ -2126,6 +2129,91 @@ class PrivateMemoryBridge(Star):
                 })
             result.sort(key=lambda x: -x["count"])
             return {"ok": True, "conversations": result, "total": len(result)}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def _local_db_files(self):
+        """列出插件自己的全部本地历史库文件（含 WAL/SHM 不算）。"""
+        base = self._local_base_dir()
+        if not base or not os.path.isdir(base):
+            return []
+        out = []
+        for name in sorted(os.listdir(base)):
+            if not name.endswith(".db"):
+                continue
+            path = os.path.join(base, name)
+            if os.path.isfile(path):
+                out.append(path)
+        return out
+
+    def _clear_local_history_sync(self):
+        """清空插件本地历史库里的 messages 表；不碰 AstrBot 的会话数据。
+
+        返回 {files, cleared, total_before, total_after, errors}。
+        """
+        files = self._local_db_files()
+        result = {"files": len(files), "cleared": 0, "total_before": 0,
+                  "total_after": 0, "errors": []}
+        for path in files:
+            conn = None
+            try:
+                conn = sqlite3.connect(path, timeout=10)
+                conn.execute("PRAGMA busy_timeout=10000")
+                try:
+                    before = int(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] or 0)
+                except sqlite3.Error:
+                    before = 0
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    cur = conn.execute("DELETE FROM messages")
+                    conn.commit()
+                    deleted = cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else before
+                except Exception:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    raise
+                try:
+                    after = int(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] or 0)
+                except sqlite3.Error:
+                    after = 0
+                result["total_before"] += before
+                result["total_after"] += after
+                result["cleared"] += max(0, before - after)
+                if after != 0:
+                    result["errors"].append(f"{os.path.basename(path)}: 清理后仍有 {after} 条")
+            except Exception as exc:
+                result["errors"].append(f"{os.path.basename(path)}: {exc}")
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        # 清掉内存缓存，避免刚删完又读到旧内容
+        try:
+            self._cache.clear()
+            self._last_recall.clear()
+            self._last_write_ids.clear()
+            self._kw_cache.clear()
+        except Exception:
+            pass
+        return result
+
+    async def api_clear_history(self, payload=None):
+        """清空插件本地聊天记录。只删插件自己的 messages，不动 AstrBot 会话库。"""
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            result = await asyncio.get_running_loop().run_in_executor(
+                None, self._clear_local_history_sync
+            )
+            if result["errors"]:
+                return {"ok": False, "error": "；".join(result["errors"]),
+                        "cleared": result["cleared"], "files": result["files"]}
+            return {"ok": True, "cleared": result["cleared"], "files": result["files"],
+                    "message": f"已清空插件聊天记录 {result['cleared']} 条（未改动 AstrBot 会话数据）"}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 

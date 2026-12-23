@@ -165,6 +165,7 @@ async function loadConfig() {
       field("推荐配置（切换自动填值）", "config_preset", "select", config.config_preset || "normal",
             ["low", "normal", "full", "deep", "custom"]),
       field("启用插件", "enabled", "select", config.enabled, [true, false]),
+
       field("历史检索模式", "search_mode", "select", config.search_mode,
             ["plugin", "model", "hybrid", "custom"]),
       field("关键词提取模型（留空=默认）", "keyword_model_id", "select", config.keyword_model_id,
@@ -172,26 +173,33 @@ async function loadConfig() {
       field("模型关键词超时（秒，默认3）", "keyword_model_timeout", "number", config.keyword_model_timeout),
       field("模型关键词缓存有效期（秒，默认300）", "keyword_cache_ttl", "number", config.keyword_cache_ttl),
       field("自定义关键词（逗号/顿号/空格分隔）", "custom_keywords", "textarea", config.custom_keywords),
+
+      field("最多导入条数（0-1000，0=不导入）", "max_entries", "number", config.max_entries),
       field("注入最大字符数", "max_chars", "number", config.max_chars),
       field("单条记忆最大字符数", "max_chars_per_entry", "number", config.max_chars_per_entry),
-      field("最多导入条数（0-1000，0=不导入）", "max_entries", "number", config.max_entries),
       field("关键词最短长度", "min_keyword_len", "number", config.min_keyword_len),
       field("当前会话跳过最近条数", "recent_skip_count", "number", config.recent_skip_count),
+
       field("启用本地历史库（毫秒检索）", "local_history_enabled", "select", config.local_history_enabled, [true, false]),
       field("本地历史库最大条数", "local_history_max", "number", config.local_history_max),
       field("历史缓存有效期（秒，默认120）", "local_cache_ttl", "number", config.local_cache_ttl),
+
+      field("最多扫描会话数", "max_conversations", "number", config.max_conversations),
+      field("每个 UMO 的缓存字符上限", "max_cache_chars_per_user", "number", config.max_cache_chars_per_user),
+
       field("上下文快照(跨重启保留)", "context_snapshot_enabled", "select", config.context_snapshot_enabled, [true, false]),
       field("快照保留轮数", "context_snapshot_rounds", "number", config.context_snapshot_rounds),
       field("快照最大字符数", "context_snapshot_chars", "number", config.context_snapshot_chars),
+
       field("自适应召回（默认开·零成本）", "adaptive_recall_enabled", "select", config.adaptive_recall_enabled !== false, [true, false]),
       field("近因衰减系数（默认0.02）", "near_decay_rate", "number", config.near_decay_rate),
       field("事实注入条数（1-20，默认5）", "fact_max_items", "number", config.fact_max_items),
-      field("每个 UMO 的缓存字符上限", "max_cache_chars_per_user", "number", config.max_cache_chars_per_user),
-      field("最多扫描会话数", "max_conversations", "number", config.max_conversations),
+
       field("实验功能总开关（默认关闭）", "experimental_enabled", "select", config.experimental_enabled, [true, false]),
       field("实验性：相同 UMO 并发读取合并", "singleflight_enabled", "select", config.singleflight_enabled, [true, false]),
       field("Single-Flight 等待超时（秒）", "singleflight_timeout", "number", config.singleflight_timeout),
       field("Single-Flight 最大待处理 UMO 数", "singleflight_pending_max", "number", config.singleflight_pending_max),
+
       field("诊断日志开关（排查用，默认关）", "debug_logging", "select", config.debug_logging, [true, false]),
     ].join("");
     // 档位切换: 填入预设值; 手改档位内任一字段: 自动变自定义
@@ -242,6 +250,29 @@ async function doImportAll() {
   }
 }
 
+async function doClearHistory(btn, targetMsg) {
+  if (!window.confirm("确定清空记忆心自己保存的聊天记录吗？\n\n只删除插件本地 histories 里的 messages，不会删除 AstrBot 的聊天记录，也不影响 AstrBot 的会话数据。\n清空后可以重新点「导入历史」再导入。")) {
+    return;
+  }
+  btn.disabled = true;
+  msg(targetMsg, "正在清空插件聊天记录…", true);
+  try {
+    const d = await getBridge().apiPost("clear", {});
+    if (d && d.ok) {
+      msg(targetMsg, d.message || ("已清空 " + (d.cleared || 0) + " 条插件聊天记录（未改动 AstrBot 会话数据）"), true);
+      if (targetMsg === $("histMsg")) {
+        await loadHistory();
+      }
+    } else {
+      msg(targetMsg, "清空失败：" + ((d && d.error) || "未知"), false);
+    }
+  } catch (e) {
+    msg(targetMsg, "清空失败：" + e.message, false);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 async function saveConfig() {
   detectPreset(); // 保存前再判一次: 手改过档位内数值就自动变自定义
   const body = {};
@@ -284,6 +315,10 @@ function bind() {
   $("btnRefresh2").addEventListener("click", (e) =>
     doRefresh(e.target, $("confMsg"), () => loadConfig()));
   $("btnSave").addEventListener("click", saveConfig);
+  const clearBtn = $("btnClearHist");
+  if (clearBtn) clearBtn.addEventListener("click", (e) => doClearHistory(e.target, $("histMsg")));
+  const clearBtn2 = $("btnClearHist2");
+  if (clearBtn2) clearBtn2.addEventListener("click", (e) => doClearHistory(e.target, $("clearMsg")));
 }
 
 (async function init() {
