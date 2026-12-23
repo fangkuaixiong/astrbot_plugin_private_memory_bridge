@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.5.7
+"""记忆心 v1.5.8
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -17,7 +17,7 @@ import os
 import hashlib
 import asyncio
 import threading
-from datetime import datetime
+from datetime import datetime, timezone
 from collections import OrderedDict
 from collections.abc import Mapping
 
@@ -35,7 +35,7 @@ except Exception:
     _web_request = None
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.5.7"
+_VERSION = "1.5.8"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 
 # 无记忆注入时给模型的状态说明（说清状态 + 行为边界，不诱导编造）
@@ -221,6 +221,40 @@ def _custom_keywords(raw):
         seen.add(kw)
         result.append((kw, 2.0))  # 自定义词权重最高
     return result[:60]
+
+
+def _event_ts(value):
+    """把 conversation_events.created_at 转成 Unix 秒；无法解析返回 0。"""
+    if value is None:
+        return 0.0
+    if isinstance(value, datetime):
+        dt = value
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return float(dt.timestamp())
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return 0.0
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except Exception:
+            try:
+                number = float(text)
+            except (TypeError, ValueError):
+                return 0.0
+        else:
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return float(parsed.timestamp())
+    else:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+    if number > 1e12:
+        number /= 1000.0
+    return number if number > 0 else 0.0
 
 
 def _plain_text(value):
@@ -942,6 +976,7 @@ class PrivateMemoryBridge(Star):
         if conn is None:
             return 0
         inserted = 0
+        repaired = 0
         try:
             conn.execute("BEGIN IMMEDIATE")
             for role, text, ts in records:
@@ -949,14 +984,23 @@ class PrivateMemoryBridge(Star):
                 if not clean:
                     continue
                 exists = conn.execute(
-                    "SELECT 1 FROM messages WHERE conversation_id=? AND role=? AND text=? LIMIT 1",
+                    "SELECT id, ts FROM messages WHERE conversation_id=? AND role=? AND text=? LIMIT 1",
                     (str(conversation_id), str(role), clean[:2000]),
                 ).fetchone()
                 if exists:
+                    # 已有记录：如果这次拿到了可信时间而库里的时间不对，顺手纠正。
+                    old_id, old_ts = exists[0], float(exists[1] or 0)
+                    new_ts = float(ts or 0)
+                    if new_ts > 0 and abs(new_ts - old_ts) > 1.0:
+                        conn.execute(
+                            "UPDATE messages SET ts=? WHERE id=?",
+                            (new_ts, old_id),
+                        )
+                        repaired += 1
                     continue
                 conn.execute(
                     "INSERT INTO messages(conversation_id,role,text,ts) VALUES(?,?,?,?)",
-                    (str(conversation_id), str(role), clean[:2000], float(ts or time.time())),
+                    (str(conversation_id), str(role), clean[:2000], float(ts or 0)),
                 )
                 inserted += 1
             max_rows = max(100, min(500000, int(self._cfg("local_history_max", 50000))))
@@ -971,6 +1015,12 @@ class PrivateMemoryBridge(Star):
             inserted = 0
         finally:
             conn.close()
+        if repaired:
+            logger.info("[private-memory-bridge] 导入时纠正了 %d 条已有记录的时间", repaired)
+        try:
+            self._last_repaired = repaired
+        except Exception:
+            pass
         return inserted
 
     def _local_time_records(self, umo, kind, limit=8, exclude_last_id=0):
@@ -987,7 +1037,7 @@ class PrivateMemoryBridge(Star):
             sql = (
                 "SELECT role, text, ts FROM messages "
                 "WHERE conversation_id IS NOT NULL AND conversation_id != '' "
-                "AND role IN ('user','assistant')"
+                "AND role IN ('user','assistant') AND ts > 0"
             )
             params = []
             if exclude_last_id:
@@ -1140,8 +1190,8 @@ class PrivateMemoryBridge(Star):
                         score += float(weight)
                 if score > 0:
                     # 近因加权只乘关键词分, 事实分不衰减(保住"第4次报到"这类稀有旧事实)
-                    if adaptive:
-                        age_days = max(0.0, (now_ts - float(ts or now_ts)) / 86400.0)
+                    if adaptive and ts and float(ts) > 0:
+                        age_days = max(0.0, (now_ts - float(ts)) / 86400.0)
                         try:
                             decay = float(self._cfg("near_decay_rate", 0.02))
                         except (TypeError, ValueError):
@@ -1159,8 +1209,8 @@ class PrivateMemoryBridge(Star):
 
     @staticmethod
     def _record_timestamp(record, fallback=None):
-        """尽可能保留历史记录自带时间；没有时间字段时使用导入时间。"""
-        fallback = float(fallback or time.time())
+        """尽可能保留历史记录自带时间；没有时间字段时返回 fallback（可为 None）。"""
+        fallback = float(fallback) if fallback else None
         for key in ("timestamp", "ts", "created_at", "time", "createdAt"):
             value = _field(record, key)
             if value is None:
@@ -1179,9 +1229,101 @@ class PrivateMemoryBridge(Star):
                     pass
         return fallback
 
+    async def _conversation_event_times(self, manager, conv_id):
+        """从 AstrBot 的 conversation_events 读取每条消息的真实时间。
+
+        返回 [(role, text, ts)]，按事件顺序排列。宿主没有该 API 时返回 []。
+        """
+        try:
+            db = getattr(manager, "db", None)
+            store = getattr(db, "conversation_store", None)
+            events = getattr(store, "events", None)
+            if not callable(events):
+                return []
+            out = []
+            after = 0
+            for _page in range(50):
+                rows = await events(
+                    str(conv_id),
+                    event_type="message.appended",
+                    after_seq=after,
+                    limit=1000,
+                )
+                if not rows:
+                    break
+                for ev in rows:
+                    try:
+                        after = max(after, int(getattr(ev, "seq", 0) or 0))
+                    except (TypeError, ValueError):
+                        pass
+                    payload = getattr(ev, "payload", None) or {}
+                    if isinstance(payload, str):
+                        try:
+                            payload = json.loads(payload)
+                        except Exception:
+                            payload = {}
+                    msg = payload.get("message", {}) if isinstance(payload, dict) else {}
+                    role = str(msg.get("role", "") or "").lower()
+                    if role not in ("user", "assistant"):
+                        continue
+                    text = "".join(
+                        str(c.get("text", "") or "")
+                        for c in (msg.get("content") or [])
+                        if isinstance(c, dict) and c.get("type") == "text"
+                    )
+                    if not text:
+                        continue
+                    out.append((role, text, _event_ts(getattr(ev, "created_at", None))))
+                if len(rows) < 1000:
+                    break
+            return out
+        except Exception as exc:
+            logger.debug("[private-memory-bridge] 读取会话事件时间失败: %s", exc)
+            return []
+
+    @staticmethod
+    def _norm_for_time(text):
+        """去 reminder 段与空白，用于把历史记录对齐到原始事件。"""
+        t = re.sub(r"<system_reminder>.*?</system_reminder>", "", str(text or ""), flags=re.S)
+        t = t.split("<system_reminder>", 1)[0]
+        return re.sub(r"\s+", "", t)
+
+    @classmethod
+    def _match_event_times(cls, records, event_rows):
+        """按 (role, 正文) 顺序把真实时间对齐到历史记录上。
+
+        历史记录可能被插件截断（text[:2000]），因此允许一方是另一方的前缀；
+        对不上的记录 ts 置 0（时间未知），不再拿导入时间冒充。
+        """
+        if not event_rows:
+            return [(role, text, 0.0) for role, text, _ts in records]
+
+        normalized = [
+            (role, cls._norm_for_time(text), float(ts or 0.0))
+            for role, text, ts in event_rows
+        ]
+        used = [False] * len(normalized)
+        aligned = []
+        for role, text, _old in records:
+            key = cls._norm_for_time(text)
+            ts = 0.0
+            for i, (e_role, e_key, e_ts) in enumerate(normalized):
+                if used[i] or e_role != role or not e_key or not key:
+                    continue
+                if e_key == key or e_key.startswith(key) or key.startswith(e_key):
+                    used[i] = True
+                    ts = e_ts
+                    break
+            aligned.append((role, text, ts))
+        return aligned
+
     async def _conversation_records(self, manager, umo, conv_id):
-        """优先从官方 Conversation 对象提取原始 role/content；否则分页读取可读上下文。"""
-        imported_at = time.time()
+        """优先从官方 Conversation 对象提取原始 role/content；否则分页读取可读上下文。
+
+        时间优先取 conversation_events 的真实 created_at；取不到时 ts 置 0，
+        不再用导入时间冒充消息时间。
+        """
+        event_rows = await self._conversation_event_times(manager, conv_id)
         try:
             getter = getattr(manager, "get_conversation", None)
             if callable(getter):
@@ -1197,8 +1339,8 @@ class PrivateMemoryBridge(Star):
                             continue
                         content = _plain_text(_field(item, "content", ""))
                         if content:
-                            records.append((role, content, self._record_timestamp(item, imported_at)))
-                    return records
+                            records.append((role, content, self._record_timestamp(item, 0)))
+                    return self._match_event_times(records, event_rows)
         except Exception as exc:
             logger.debug("[private-memory-bridge] 原始会话读取失败，回退分页 API: %s", exc)
 
@@ -1225,12 +1367,12 @@ class PrivateMemoryBridge(Star):
                     else:
                         continue
                     if content:
-                        records.append((role, content, imported_at))
+                        records.append((role, content, 0.0))
                 page += 1
         except Exception as exc:
             logger.debug("[private-memory-bridge] 分页读取会话失败: %s", exc)
             return []
-        return records
+        return self._match_event_times(records, event_rows)
 
     async def _import_history(self, umo, mode="umo", conversation_id=None):
         """从 AstrBot 会话库导入历史；每条会话都必须验证其 UMO 归属。"""
@@ -1283,6 +1425,7 @@ class PrivateMemoryBridge(Star):
             return {"ok": False, "error": "目标会话不存在或 UMO 不匹配，已拒绝导入"}
 
         total = 0
+        repaired_total = 0
         imported_conversations = 0
         imported_users = set()
         for target_umo, cid in selected:
@@ -1293,12 +1436,14 @@ class PrivateMemoryBridge(Star):
                 None, self._local_import_records, target_umo, cid, records
             )
             total += wrote
+            repaired_total += int(getattr(self, "_last_repaired", 0) or 0)
             if wrote:
                 imported_conversations += 1
                 imported_users.add(target_umo)
         return {
             "ok": True,
             "imported": total,
+            "repaired": repaired_total,
             "conversations": imported_conversations,
             "users": len(imported_users),
             "scanned_conversations": len(selected),
