@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.5.5
+"""记忆心 v1.5.6
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -35,7 +35,7 @@ except Exception:
     _web_request = None
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.5.5"
+_VERSION = "1.5.6"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 
 # 无记忆注入时给模型的状态说明（说清状态 + 行为边界，不诱导编造）
@@ -257,6 +257,28 @@ def _no_recall_notice(reason):
         "【记忆检索状态】" + text + "\n"
         f"{_INJECT_MARK}\n"
     )
+
+
+def _time_query_kind(text):
+    """识别时间型检索问题：返回 'first' / 'latest' / ''。
+
+    只匹配明确问到“第一次/最早”或“上次/最近一次”的句子，
+    普通的时间词（今天/昨天/现在）不触发，避免把普通问题误判成时间查询。
+    """
+    t = str(text or "")
+    if not t:
+        return ""
+    # 第一次 / 最早 / 初次
+    if re.search(r"(第一次|最初|最早|初次).{0,6}(聊|说|对话|联系|找|发)", t) or re.search(
+        r"(第一次|最初|最早|初次)(聊天|说话|对话|联系)", t
+    ):
+        return "first"
+    # 上次 / 最近一次
+    if re.search(r"(上次|上一次|最近一次|最后一次).{0,6}(聊|说|对话|联系)", t) or re.search(
+        r"(上次|上一次|最近一次|最后一次)(聊天|说话|对话|联系)", t
+    ):
+        return "latest"
+    return ""
 
 
 def _inject_temp(req, injection):
@@ -951,6 +973,44 @@ class PrivateMemoryBridge(Star):
             conn.close()
         return inserted
 
+    def _local_time_records(self, umo, kind, limit=8, exclude_last_id=0):
+        """时间型检索：按时间取最早/最近的记录（不走关键词匹配）。
+
+        返回 [(role, text, ts)]，first=按时间正序(最早在前)，latest=按时间倒序(最近在前)。
+        排除本轮刚写入的提问（exclude_last_id）。
+        """
+        conn = self._local_db(umo)
+        if conn is None:
+            return []
+        try:
+            order = "ASC" if kind == "first" else "DESC"
+            sql = (
+                "SELECT role, text, ts FROM messages "
+                "WHERE conversation_id IS NOT NULL AND conversation_id != '' "
+                "AND role IN ('user','assistant')"
+            )
+            params = []
+            if exclude_last_id:
+                sql += " AND id != ?"
+                params.append(int(exclude_last_id))
+            sql += f" ORDER BY ts {order}, id {order} LIMIT ?"
+            params.append(max(1, min(50, int(limit))))
+            rows = conn.execute(sql, params).fetchall()
+            out = []
+            for role, text, ts in rows:
+                if not text:
+                    continue
+                # 只保留有实质内容的消息，跳过纯指令标记
+                if str(role) == "assistant" and _is_noise(text):
+                    continue
+                out.append((str(role), str(text), float(ts or 0)))
+            return out
+        except Exception as exc:
+            logger.debug("[private-memory-bridge] 时间型检索失败: %s", exc)
+            return []
+        finally:
+            conn.close()
+
     def _local_recent(self, umo, current_conversation_id, rounds=6, max_chars=800):
         """读取当前会话最近的 N 轮对话原文，作为跨重启的上下文快照。
 
@@ -1603,6 +1663,44 @@ class PrivateMemoryBridge(Star):
             if diag:
                 logger.info("[pmb-diag] 搜索模式=%s 模型=%s 自定义词=%d 关键词数=%d 会话待查",
                             search_mode, used_model, len(custom_kw), len(keywords))
+
+            # 时间型检索：问「第一次/最早」「上次/最近」时直接按时间查，不走关键词
+            tq = _time_query_kind(text)
+            if tq:
+                try:
+                    last_id = self._last_write_ids.get(str(umo), 0) if hasattr(self, "_last_write_ids") else 0
+                    recs = await asyncio.get_running_loop().run_in_executor(
+                        None, self._local_time_records, str(umo), tq, max_entries, last_id
+                    )
+                    if recs:
+                        lines = []
+                        for role, txt, ts in recs:
+                            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else "时间未知"
+                            who = "用户" if role == "user" else "助手"
+                            lines.append(f"[{when}] {who}：{txt[:min(max_per_entry, 300)]}")
+                        payload = json.dumps(lines, ensure_ascii=False)
+                        payload = payload.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+                        if tq == "first":
+                            notice = "【时间检索】以下是本地历史库中**已保存记录里最早**的几条，不保证就是现实中的第一次聊天。时间为主机本地时区。"
+                        else:
+                            notice = "【时间检索】以下是本地历史库中**最近**的几条记录（已排除本轮提问）。时间为主机本地时区。"
+                        injection = (
+                            f"\n{_INJECT_MARK}\n"
+                            f"{notice}\n"
+                            f"<private_memory_time_json>\n{payload}\n</private_memory_time_json>\n"
+                            f"{_INJECT_MARK}\n"
+                        )
+                        _inject_temp(req, injection)
+                        if diag:
+                            logger.info("[pmb-diag] 时间型检索(%s)注入 %d 条 (earliest=%s)", tq, len(lines), tq == "first")
+                        return
+                    else:
+                        _inject_temp(req, _no_recall_notice("empty"))
+                        if diag:
+                            logger.info("[pmb-diag] 时间型检索(%s)无记录，注入状态说明", tq)
+                        return
+                except Exception as tq_exc:
+                    logger.debug("[private-memory-bridge] 时间型检索失败: %s", tq_exc)
 
             # 优先查事实库(外部大脑): 命中就作为独立临时 part 注入
             try:
