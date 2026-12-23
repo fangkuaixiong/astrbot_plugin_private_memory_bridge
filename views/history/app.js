@@ -250,8 +250,37 @@ async function doImportAll() {
   }
 }
 
+function askClearConfirm() {
+  return new Promise((resolve) => {
+    const mask = $("confirmModal");
+    if (!mask) { resolve(false); return; }
+    const ok = $("confirmDelete");
+    const cancel = $("confirmCancel");
+    const close = (val) => {
+      mask.classList.remove("open");
+      ok.removeEventListener("click", onOk);
+      cancel.removeEventListener("click", onCancel);
+      mask.removeEventListener("click", onMask);
+      document.removeEventListener("keydown", onKey);
+      resolve(val);
+    };
+    const onOk = () => close(true);
+    const onCancel = () => close(false);
+    const onMask = (e) => { if (e.target === mask) close(false); };
+    const onKey = (e) => { if (e.key === "Escape") close(false); };
+    ok.addEventListener("click", onOk);
+    cancel.addEventListener("click", onCancel);
+    mask.addEventListener("click", onMask);
+    document.addEventListener("keydown", onKey);
+    mask.classList.add("open");
+    ok.focus();
+  });
+}
+
 async function doClearHistory(btn, targetMsg) {
-  if (!window.confirm("确定清空记忆心自己保存的聊天记录吗？\n\n只删除插件本地 histories 里的 messages，不会删除 AstrBot 的聊天记录，也不影响 AstrBot 的会话数据。\n清空后可以重新点「导入历史」再导入。")) {
+  const confirmed = await askClearConfirm();
+  if (!confirmed) {
+    msg(targetMsg, "已取消，插件聊天记录没有改动。", true);
     return;
   }
   btn.disabled = true;

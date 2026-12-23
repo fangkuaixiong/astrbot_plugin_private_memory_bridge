@@ -50,6 +50,20 @@
   .danger-note { font-size:12px; color:#c62828; opacity:.85; margin:-4px 0 14px; line-height:1.6; }
   .msg { font-size:13px; margin:10px 0; min-height:20px; }
   .msg.ok { color:#2e7d32; } .msg.err { color:#c62828; }
+  .modal-mask { position:fixed; inset:0; background:rgba(0,0,0,.45); display:none;
+                align-items:center; justify-content:center; z-index:1000; padding:20px; }
+  .modal-mask.open { display:flex; }
+  .modal { max-width:420px; width:100%; border-radius:14px; padding:20px 22px;
+           background:var(--dsh-card,#fff); color:var(--dsh-fg,#222);
+           box-shadow:0 8px 32px rgba(0,0,0,.28); }
+  .modal-title { font-size:16px; font-weight:700; margin-bottom:10px; color:#c62828; }
+  .modal-text { font-size:14px; line-height:1.7; margin-bottom:8px; }
+  .modal-sub { font-size:12px; opacity:.75; line-height:1.6; margin-bottom:18px; }
+  .modal-actions { display:flex; gap:10px; justify-content:flex-end; }
+  .modal-actions button { padding:9px 20px; border:0; border-radius:8px; cursor:pointer; font-size:14px; }
+  .modal-actions .cancel { background:rgba(128,128,128,.25); color:inherit; }
+  .modal-actions .ok { background:#c62828; color:#fff; }
+  .modal-actions .ok:hover { background:#b71c1c; }
 </style>
 </head>
 <body>
@@ -87,6 +101,18 @@
   <div class="danger-note" style="margin-top:18px;">数据维护：「清空插件聊天记录」只删除记忆心自己保存的本地历史（histories 目录里的 messages），不会删除 AstrBot 的聊天记录，也不影响 AstrBot 的会话数据。</div>
   <button class="btn-danger" id="btnClearHist2">清空插件聊天记录</button>
   <div class="msg" id="clearMsg"></div>
+</div>
+
+<div class="modal-mask" id="confirmModal" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
+  <div class="modal">
+    <div class="modal-title" id="confirmTitle">删除插件聊天记录</div>
+    <div class="modal-text">是否删除插件自带的聊天记录？（平常使用不建议删除，除非出现时间错误或者记忆错乱）</div>
+    <div class="modal-sub">只会删除记忆心自己保存的本地历史（histories 目录里的 messages），不会删除 AstrBot 的聊天记录，也不影响 AstrBot 的会话数据。清空后可以重新「导入历史」。</div>
+    <div class="modal-actions">
+      <button class="cancel" id="confirmCancel" type="button">取消</button>
+      <button class="ok" id="confirmDelete" type="button">确定删除</button>
+    </div>
+  </div>
 </div>
 
 <script type="module" src="./app.js"></script>

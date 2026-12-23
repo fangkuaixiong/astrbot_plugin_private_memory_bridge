@@ -102,5 +102,24 @@ finally:
     import shutil
     shutil.rmtree(root, ignore_errors=True)
 
+
+
+# --- 二级确认弹窗文案检查 ---
+html_path = os.path.join(os.path.dirname(__file__), "..", "views", "history", "index.html")
+js_path = os.path.join(os.path.dirname(__file__), "..", "views", "history", "app.js")
+html = open(html_path, encoding="utf-8").read()
+js = open(js_path, encoding="utf-8").read()
+checks = {
+    "prompt text": "是否删除插件自带的聊天记录？（平常使用不建议删除，除非出现时间错误或者记忆错乱）" in html,
+    "confirm button": ">确定删除<" in html,
+    "cancel button": ">取消<" in html,
+    "modal wired": "askClearConfirm" in js and "confirmModal" in js,
+    "no native confirm": "window.confirm" not in js,
+    "cancel message": "已取消，插件聊天记录没有改动" in js,
+}
+for name, ok in checks.items():
+    print(f"[{'PASS' if ok else 'FAIL'}] {name}")
+    fails += not ok
+
 print(f"SUMMARY fails={fails}")
 sys.exit(1 if fails else 0)
