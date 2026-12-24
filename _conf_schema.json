@@ -32,7 +32,7 @@
   },
   "self_wake_mode": {
     "description": "自我唤醒方式",
-    "hint": "plugin=插件按自定义间隔定时唤醒；model=由模型自己判断何时开口、隔多久再开口；both=定时触发但由模型决定要不要开口和下次时间。",
+    "hint": "plugin=插件定时触发，模型决定本次是否开口及内容；model=模型决定是否开口、内容和下次间隔；both=插件定时触发，模型决定是否开口、内容和下次间隔。三种模式都允许模型选择不发送。",
     "type": "string",
     "default": "plugin",
     "options": [
@@ -48,7 +48,7 @@
   },
   "self_wake_interval_min": {
     "description": "自定义唤醒间隔（分钟）",
-    "hint": "plugin 模式按这个间隔唤醒；model 模式作为最长兜底间隔，避免模型一直不唤醒。范围 1-1440，默认 60。",
+    "hint": "作为默认/兜底唤醒间隔；模型也可通过 next_minutes 或 self_wake 工具调整下次唤醒。范围 1-1440，默认 60。",
     "type": "int",
     "default": 60,
     "minimum": 1,
@@ -68,9 +68,15 @@
     "type": "string",
     "default": ""
   },
+  "self_wake_tools_enabled": {
+    "description": "自我唤醒时允许使用记忆心工具",
+    "hint": "默认开启。仅在自我唤醒流程调用模型时生效；自定义唤醒词仅作为模型参考，不会绕过模型决策直接发送。开启后向唤醒 Agent 提供记忆心自身注册的 LLM 工具（当前只有 self_wake，用于自主安排下一次唤醒）；不会开放其他插件工具。关闭后仍可生成主动消息，但不能在唤醒过程中调用工具。工具调用需要目标私聊最近产生过消息，以建立 AstrBot Agent 执行上下文。",
+    "type": "bool",
+    "default": true
+  },
   "self_wake_model_id": {
     "description": "自我唤醒用模型（留空=跟随当前会话）",
-    "hint": "只在 model/both 模式或唤醒词留空时调用。留空用最近活跃的私聊模型；也可以从模型列表里指定。",
+    "hint": "三种自我唤醒模式都会调用模型判断是否开口。留空用最近活跃的私聊模型；也可以从模型列表里指定。",
     "type": "string",
     "default": ""
   },

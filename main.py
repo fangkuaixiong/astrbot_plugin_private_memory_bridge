@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.5.14
+"""记忆心 v1.5.16
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -17,6 +17,7 @@ import os
 import hashlib
 import asyncio
 import inspect
+import math
 import threading
 from datetime import datetime, timezone
 from collections import OrderedDict
@@ -47,7 +48,7 @@ if _WAKE_TOOL_DECORATOR is None:
         return lambda f: f
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.5.14"
+_VERSION = "1.5.16"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 _WAKE_NOTICE_MARK = "<!--private-memory-bridge-wake-->"
 
@@ -515,6 +516,10 @@ class PrivateMemoryBridge(Star):
         # 自我唤醒：状态持久化到插件数据目录，循环任务与模型刷新任务同生命周期
         self._wake_cache = None
         self._wake_task = None
+        # 工具 Agent 需要 AstrMessageEvent 作为执行上下文；只缓存目标私聊最近一次事件。
+        # 不持久化事件对象，重启后须等目标私聊再次发言才能启用工具循环。
+        self._wake_last_event = None
+        self._wake_last_event_umo = ""
         # 跨轮关键词复用: umo -> (keywords, timestamp); 仅缓存关键词, 不缓存注入文本
         self._last_recall = {}
         self._local_state_lock = threading.RLock()
@@ -1756,11 +1761,103 @@ class PrivateMemoryBridge(Star):
             pass
         return None
 
+    def _wake_tool_event(self, umo):
+        event = getattr(self, "_wake_last_event", None)
+        event_umo = str(getattr(self, "_wake_last_event_umo", "") or "")
+        target = str(self._cfg("self_wake_umo", "") or "").strip()
+        if (event is None or not target or target != str(umo or "")
+                or event_umo != target or not self._wake_is_private_umo(target)):
+            return None
+        return event
+
+    def _wake_toolset(self):
+        """构造仅包含记忆心自身已注册工具的工具集，不暴露其他插件工具。"""
+        if not bool(self._cfg("self_wake_tools_enabled", True)):
+            return None
+        try:
+            manager_getter = getattr(self.context, "get_llm_tool_manager", None)
+            if not callable(manager_getter):
+                return None
+            manager = manager_getter()
+            get_func = getattr(manager, "get_func", None)
+            tool = get_func("self_wake") if callable(get_func) else None
+            if tool is None or getattr(tool, "active", True) is False:
+                return None
+            try:
+                from astrbot.api import ToolSet
+            except Exception:
+                from astrbot.core.agent.tool import ToolSet
+            toolset = ToolSet()
+            toolset.add_tool(tool)
+            return toolset
+        except Exception as exc:
+            logger.debug("[private-memory-bridge] 自我唤醒工具集不可用: %s", exc)
+            return None
+
+    async def _wake_tool_loop(self, prompt, umo, provider, timeout):
+        """返回 (是否尝试工具 Agent, 文本, 原因)。未具备调用条件时不尝试。"""
+        event = self._wake_tool_event(umo)
+        tool_loop = getattr(self.context, "tool_loop_agent", None)
+        toolset = self._wake_toolset()
+        if event is None:
+            return False, "", "等待目标私聊产生新消息以建立工具执行上下文"
+        if not callable(tool_loop):
+            return False, "", "AstrBot tool_loop_agent API 不可用"
+        if toolset is None:
+            return False, "", "记忆心 self_wake 工具未注册或不可用"
+
+        provider_id = str(self._cfg("self_wake_model_id", "") or "").strip()
+        if not provider_id:
+            try:
+                meta_fn = getattr(provider, "meta", None)
+                meta = meta_fn() if callable(meta_fn) else None
+                provider_id = str(getattr(meta, "id", "") or "").strip()
+            except Exception:
+                provider_id = ""
+        if not provider_id:
+            getter = getattr(self.context, "get_current_chat_provider_id", None)
+            if callable(getter):
+                try:
+                    value = getter(umo)
+                    provider_id = str(await value if inspect.isawaitable(value) else value or "").strip()
+                except Exception:
+                    provider_id = ""
+        if not provider_id:
+            return False, "", "无法确定自我唤醒模型 Provider ID"
+
+        try:
+            resp = await asyncio.wait_for(
+                tool_loop(
+                    event=event,
+                    chat_provider_id=provider_id,
+                    prompt=prompt,
+                    tools=toolset,
+                    contexts=[],
+                    max_steps=4,
+                    tool_call_timeout=max(1, int(timeout)),
+                    stream=False,
+                ),
+                timeout=timeout,
+            )
+            return True, str(getattr(resp, "completion_text", "") or "").strip(), ""
+        except Exception as exc:
+            # 已经进入 Agent 循环后不再发起第二次普通模型请求，避免工具执行后重试造成重复操作。
+            logger.debug("[private-memory-bridge] 自我唤醒工具 Agent 失败: %s", exc)
+            return True, "", str(exc)
+
     async def _wake_model(self, prompt, umo):
         provider = await self._wake_provider(umo)
         if provider is None:
             return ""
         timeout = self._wake_num("self_wake_timeout", 8, 1, 60)
+        tools_enabled = bool(self._cfg("self_wake_tools_enabled", True))
+        if tools_enabled:
+            attempted, text, reason = await self._wake_tool_loop(prompt, umo, provider, timeout)
+            if attempted:
+                return text
+            # 工具环境暂不可用时允许普通文本唤醒，但明确告知模型本轮不能执行工具。
+            prompt += ("\n\n【本轮工具状态】记忆心工具暂不可调用（" + reason + "）。"
+                       "请勿声称已经调用工具或修改唤醒计划；只生成本次决策所需的 JSON。")
         try:
             resp = await asyncio.wait_for(provider.text_chat(prompt=prompt), timeout=timeout)
             return str(getattr(resp, "completion_text", "") or resp or "").strip()
@@ -1780,7 +1877,11 @@ class PrivateMemoryBridge(Star):
             return {}
 
     async def _wake_compose(self, umo, conv, force=False):
-        """生成开场白；返回 (文本, 模型建议的下次分钟数, 是否开口)。"""
+        """生成开场白；返回 (文本, 模型建议的下次分钟数, 是否开口)。
+
+        所有模式都让模型决定是否发送。plugin/model/both 只影响唤醒调度策略，
+        自定义唤醒词只是提示参考，不再绕过模型直接发送。
+        """
         mode = str(self._cfg("self_wake_mode", "plugin") or "plugin").strip().lower()
         words = self._wake_words()
         detail = bool(self._cfg("self_wake_detail", False))
@@ -1791,77 +1892,95 @@ class PrivateMemoryBridge(Star):
         if words:
             idx = int(state.get("word_index", 0) or 0) % len(words)
             word = words[idx]
-        # 留空自定义唤醒词：启用默认唤醒提示，并留给下一轮 LLM 请求临时注入。
-        notice = "" if words else _DEFAULT_WAKE_NOTICE
+
+        # 定时工具预先安排的文本作为本轮参考内容交给模型复核，不再绕过
+        # should_wake 决策；手动立即唤醒则由 force 保证本轮一定发送。
         pending = str(state.get("pending_text") or "").strip()
         if pending:
             state["pending_text"] = ""
-            return pending[:max_chars], interval, True
-        # 旧版 pending_umo 不再参与路由；目标始终由固定配置决定。
         state["pending_umo"] = ""
 
-        if mode == "plugin" and word:
-            return word[:max_chars], interval, True
-        if mode == "plugin":
-            # 没填自定义唤醒词：使用默认唤醒提示，让模型自主决定说什么，
-            # 并可自己定下次唤醒时间（不给则插件按定时唤醒）。
-            prompt = (
-                "你现在想主动找一直陪你聊天的人说一句话。严格只输出一个 JSON 对象："
-                '{"text": "不超过40字的口语化中文开场白", "next_minutes": 1到1440的数字或null}。\n'
-                "text 不要解释、不要引号、不要用括号写动作；"
-                "next_minutes 是你自己定的下次唤醒间隔分钟数，不填或 null 表示交给插件定时。\n"
-            )
-            if notice:
-                prompt += ("\n下面是给你的背景说明，不是要你复述的内容，用来决定做什么、"
-                           "说什么、要不要自己定下次唤醒时间：\n" + notice + "\n")
-            if detail:
-                ctx = self._wake_detail_text(umo, conv)
-                if ctx:
-                    prompt += "\n最近的聊天和记住的事：\n" + ctx + "\n开场白要接得上这些事。"
-            raw = await self._wake_model(prompt, umo)
-            obj = self._wake_json(raw)
-            text = str(obj.get("text") or "").strip()
-            try:
-                nxt = float(obj.get("next_minutes") or interval)
-            except (TypeError, ValueError):
-                nxt = interval
-            nxt = max(1.0, min(1440.0, nxt))
-            return (text or "在吗，想跟你说句话")[:max_chars], nxt, True
-
-        # model / both：由模型决定要不要开口、说什么、隔多久再来
+        notice = "" if words else _DEFAULT_WAKE_NOTICE
         prompt = (
-            "你是陪伴角色，现在可以主动找对方说一句话。请判断此刻是否适合开口，"
-            "并严格只输出一个 JSON 对象："
+            "你是记忆心中的陪伴角色。记忆心插件现在唤醒了你。是否主动联系主人由你自己决定，"
+            "不要因为插件唤醒了你就认为必须发送消息。请结合当前状态、记忆和下面的提示，"
+            "决定现在是否想开口。严格只输出一个 JSON 对象："
             '{"should_wake": true或false, "text": "不超过40字的口语化中文开场白", '
-            '"next_minutes": 1到1440的数字}。\n'
-            "规则：没有话想说就 should_wake=false；text 不要解释、不要引号、不要括号动作；"
-            "next_minutes 是下次再考虑开口的间隔分钟数。\n"
+            '"next_minutes": 1到1440的数字或null}。\n'
+            "规则：should_wake 必须明确填写 true 或 false；不想说话时填写 false，text 留空；"
+            "想说话时填写 true，并给出自然的开场白。不要解释 JSON，不要使用 Markdown 代码块。\n"
+            "next_minutes 是你希望距离下一次唤醒的分钟数；若不特别安排可填 null，由插件使用配置间隔。\n"
         )
+
+        if mode == "plugin":
+            prompt += "本轮由插件的定时策略触发，但是否开口仍完全由你决定。\n"
+        elif mode == "both":
+            prompt += "本轮由插件定时触发，你可以决定是否开口，也可以建议下一次唤醒间隔。\n"
+        else:
+            prompt += "本轮由模型自主唤醒策略触发，请自行决定是否开口和下次唤醒间隔。\n"
+
         if word:
-            prompt += "优先使用这句唤醒词（可自然改写）：" + word + "\n"
+            prompt += (
+                "主人设置的自定义唤醒词仅供你参考灵感，不是必须发送的固定消息，"
+                "你可以自然改写，也可以决定不发送：" + word + "\n"
+            )
+        if pending:
+            prompt += (
+                "你此前曾为本次唤醒安排过这段内容，供你重新判断是否发送；"
+                "它不是强制发送指令：" + pending[:200] + "\n"
+            )
         if notice:
-            prompt += ("\n背景说明（不要复述，只用来决定要不要开口、说什么、隔多久再来）：\n"
-                       + notice + "\n"
-                       "如果需要，可在这一轮用记忆心插件的 self_wake 工具自己安排下次唤醒；"
-                       "不安排则插件按定时让你醒来。\n")
+            prompt += (
+                "下面是唤醒背景说明，不要原样复述；它只是帮助你自主决定做什么、"
+                "是否联系主人以及何时再次唤醒：\n" + notice + "\n"
+            )
+        if bool(self._cfg("self_wake_tools_enabled", True)):
+            prompt += (
+                "如果你想安排下一次唤醒，可以调用记忆心的 self_wake 工具；"
+                "工具调用完成后仍须输出最终 JSON。工具权限只包含记忆心自身提供的工具。"
+                "不要声称完成了未实际调用的操作。\n"
+            )
+        else:
+            prompt += (
+                "本轮未开放记忆心工具权限；你仍可决定是否开口和 next_minutes，"
+                "但不能调用工具或声称已执行工具操作。\n"
+            )
         if detail:
             ctx = self._wake_detail_text(umo, conv)
             if ctx:
-                prompt += "最近的聊天和记住的事：\n" + ctx + "\n开场白要接得上这些事。\n"
+                prompt += "最近的聊天和记住的事：\n" + ctx + "\n开场白要接得上这些事，但不要为了接话而强行发送。\n"
         if force:
-            prompt += "这一次是用户手动要求立即唤醒，should_wake 必须为 true。\n"
+            prompt += "这一次是主人手动要求立即唤醒；本次必须发送（should_wake=true），但内容仍由你决定。\n"
+
         raw = await self._wake_model(prompt, umo)
         obj = self._wake_json(raw)
-        should = bool(obj.get("should_wake", True)) or force
-        text = str(obj.get("text") or "").strip() or word
+
+        raw_should = obj.get("should_wake")
+        if isinstance(raw_should, bool):
+            should = raw_should
+        elif isinstance(raw_should, str) and raw_should.strip().lower() in ("true", "false"):
+            should = raw_should.strip().lower() == "true"
+        else:
+            # 自动唤醒时缺少明确决策或 JSON 不完整，采取不发送的安全默认值。
+            # 手动唤醒 force=True 则仍然保证发送。
+            should = False
+        if force:
+            should = True
+
         try:
             nxt = float(obj.get("next_minutes") or interval)
         except (TypeError, ValueError):
             nxt = interval
+        if not math.isfinite(nxt):
+            nxt = interval
         nxt = max(1.0, min(1440.0, nxt))
+
         if not should:
             return "", nxt, False
-        return (text or "在吗，想跟你说句话")[:max_chars], nxt, True
+        text = str(obj.get("text") or "").strip() or word
+        if not text and force:
+            text = "在吗，想跟你说句话"
+        return text[:max_chars], nxt, bool(text)
 
     async def _wake_send(self, text, umo):
         if MessageChain is None or Plain is None:
@@ -1927,9 +2046,20 @@ class PrivateMemoryBridge(Star):
             self._wake_state_save()
             return {"ok": False, "skipped": "warmup"}
 
+        schedule_revision_before = int(state.get("schedule_revision", 0) or 0)
         text, nxt, speak = await self._wake_compose(umo, conv, force=force)
         state["pending_umo"] = ""
-        state["next_wake_ts"] = now + nxt * 60
+        # 若模型在工具循环中调用 self_wake 安排了下一次唤醒，尊重工具排程，不被 JSON 的 next_minutes 覆盖。
+        schedule_changed = int(state.get("schedule_revision", 0) or 0) != schedule_revision_before
+        if schedule_changed:
+            scheduled_ts = float(state.get("next_wake_ts", 0) or 0)
+            if scheduled_ts > now:
+                nxt = max(1.0, min(1440.0, (scheduled_ts - now) / 60.0))
+            else:
+                state["next_wake_ts"] = now + interval * 60
+                nxt = interval
+        else:
+            state["next_wake_ts"] = now + nxt * 60
         if not speak:
             self._wake_state_save()
             self._wake_record(state, umo, "", mode, False, "model_declined", nxt)
@@ -1986,6 +2116,7 @@ class PrivateMemoryBridge(Star):
             minutes = 60.0
         state = self._wake_state()
         state["pending_umo"] = ""
+        state["schedule_revision"] = int(state.get("schedule_revision", 0) or 0) + 1
         state["next_wake_ts"] = time.time() + minutes * 60
         if text:
             state["pending_text"] = str(text)[:200]
@@ -1998,7 +2129,7 @@ class PrivateMemoryBridge(Star):
         state = self._wake_state()
         now = time.time()
         cfg_keys = ["self_wake_enabled", "self_wake_mode", "self_wake_interval_min",
-                    "self_wake_idle_min", "self_wake_words", "self_wake_model_id",
+                    "self_wake_idle_min", "self_wake_words", "self_wake_tools_enabled", "self_wake_model_id",
                     "self_wake_umo", "self_wake_quiet_hours", "self_wake_max_chars",
                     "self_wake_timeout", "self_wake_detail"]
         cfg = {k: self._cfg(k, None) for k in cfg_keys}
@@ -2018,6 +2149,11 @@ class PrivateMemoryBridge(Star):
             "quiet_hours_now": quiet, "quiet_left_seconds": quiet_wait,
             "wake_words": self._wake_words(),
             "default_wake_notice": "" if self._wake_words() else _DEFAULT_WAKE_NOTICE,
+            "tool_agent_ready": bool(
+                target and self._wake_tool_event(target)
+                and callable(getattr(self.context, "tool_loop_agent", None))
+                and self._wake_toolset() is not None
+            ),
             "word_index": int(state.get("word_index", 0) or 0),
             "history": list(state.get("history", []))[-20:],
             "task_alive": bool(self._wake_task and not self._wake_task.done()),
@@ -2375,8 +2511,6 @@ class PrivateMemoryBridge(Star):
             except Exception:
                 return
 
-            if _already_injected(req):
-                return
             umo = getattr(event, "unified_msg_origin", "")
             if callable(umo):
                 try:
@@ -2384,6 +2518,13 @@ class PrivateMemoryBridge(Star):
                 except Exception:
                     umo = ""
             if not umo:
+                return
+            # 保存目标私聊的最近事件，供后台自我唤醒 Agent 执行工具时提供安全上下文。
+            wake_target = str(self._cfg("self_wake_umo", "") or "").strip()
+            if str(umo) == wake_target and self._wake_is_private_umo(wake_target):
+                self._wake_last_event = event
+                self._wake_last_event_umo = str(umo)
+            if _already_injected(req):
                 return
 
             text = _current_text(event)
@@ -3061,7 +3202,7 @@ class PrivateMemoryBridge(Star):
             cfg = getattr(self, "config", None) or {}
             keys = ["config_preset", "enabled",
                     "self_wake_enabled", "self_wake_mode", "self_wake_interval_min",
-                    "self_wake_idle_min", "self_wake_words", "self_wake_model_id",
+                    "self_wake_idle_min", "self_wake_words", "self_wake_tools_enabled", "self_wake_model_id",
                     "self_wake_umo", "self_wake_quiet_hours", "self_wake_max_chars",
                     "self_wake_timeout", "self_wake_detail",
                     "search_mode", "keyword_model_id", "keyword_model_timeout", "keyword_cache_ttl", "custom_keywords",
@@ -3084,7 +3225,8 @@ class PrivateMemoryBridge(Star):
                 "import_text_only": True,
                 "self_wake_enabled": False, "self_wake_mode": "plugin",
                 "self_wake_interval_min": 60, "self_wake_idle_min": 20,
-                "self_wake_words": "", "self_wake_model_id": "", "self_wake_umo": "",
+                "self_wake_words": "", "self_wake_tools_enabled": True,
+                "self_wake_model_id": "", "self_wake_umo": "",
                 "self_wake_quiet_hours": "", "self_wake_max_chars": 200,
                 "self_wake_timeout": 8, "self_wake_detail": False,
             }
@@ -3126,9 +3268,13 @@ class PrivateMemoryBridge(Star):
             cfg = getattr(self, "config", None)
             if cfg is None:
                 return {"ok": False, "error": "无配置对象"}
+            try:
+                old_wake_target = str(cfg.get("self_wake_umo", "") or "").strip()
+            except Exception:
+                old_wake_target = str(self._cfg("self_wake_umo", "") or "").strip()
             allowed = ["config_preset", "enabled",
                        "self_wake_enabled", "self_wake_mode", "self_wake_interval_min",
-                       "self_wake_idle_min", "self_wake_words", "self_wake_model_id",
+                       "self_wake_idle_min", "self_wake_words", "self_wake_tools_enabled", "self_wake_model_id",
                        "self_wake_umo", "self_wake_quiet_hours", "self_wake_max_chars",
                        "self_wake_timeout", "self_wake_detail",
                        "search_mode", "keyword_model_id", "keyword_model_timeout", "keyword_cache_ttl", "custom_keywords",
@@ -3141,7 +3287,7 @@ class PrivateMemoryBridge(Star):
                        "debug_logging"]
             bool_keys = {"local_history_enabled", "enabled", "experimental_enabled", "adaptive_recall_enabled",
                          "singleflight_enabled", "debug_logging", "context_snapshot_enabled",
-                         "import_text_only", "self_wake_enabled", "self_wake_detail"}
+                         "import_text_only", "self_wake_enabled", "self_wake_detail", "self_wake_tools_enabled"}
             for k in allowed:
                 if k in body:
                     try:
@@ -3161,6 +3307,15 @@ class PrivateMemoryBridge(Star):
             # 若直接 POST config_preset，也要触发档位联动
             if "config_preset" in body:
                 self._apply_preset_to_config()
+            # 只有目标 UMO 真正改变时才清除事件上下文。
+            # WebUI 保存整份配置时通常也会带上 self_wake_umo，不能因此误清空工具上下文。
+            try:
+                new_wake_target = str(cfg.get("self_wake_umo", "") or "").strip()
+            except Exception:
+                new_wake_target = str(self._cfg("self_wake_umo", "") or "").strip()
+            if new_wake_target != old_wake_target:
+                self._wake_last_event = None
+                self._wake_last_event_umo = ""
             # 自我唤醒配置改了：重算下次唤醒时间并唤醒循环状态
             if any(k.startswith("self_wake_") for k in body):
                 state = self._wake_state()

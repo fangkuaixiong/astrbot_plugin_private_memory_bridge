@@ -152,6 +152,13 @@ function field(label, key, type, value, opts) {
   if (type === "textarea") {
     return `<div class="field"><label>${label}</label><textarea data-k="${key}">${esc(value || "")}</textarea></div>`;
   }
+  if (type === "switch") {
+    const checked = value === true || value === 1 || value === "1" || value === "true";
+    return `<div class="field switch-field"><label for="switch-${key}">${label}</label>` +
+      `<label class="switch-control" aria-label="${label}"><input id="switch-${key}" data-k="${key}" type="checkbox" ${checked ? "checked" : ""}>` +
+      `<span class="switch-slider" aria-hidden="true"></span><span class="switch-state">${checked ? "开" : "关"}</span></label>` +
+      `<div class="field-hint">唤醒时由模型决定是否开口；自定义唤醒词仅供参考，不会绕过模型直接发送。</div></div>`;
+  }
   return `<div class="field"><label>${label}</label><input data-k="${key}" type="${type}" value="${esc(value == null ? "" : value)}"></div>`;
 }
 
@@ -173,6 +180,7 @@ async function loadConfig() {
       field("自定义唤醒间隔（分钟）", "self_wake_interval_min", "number", config.self_wake_interval_min),
       field("沉默多久才允许唤醒（分钟）", "self_wake_idle_min", "number", config.self_wake_idle_min),
       field("自定义唤醒词（逗号/换行分隔）", "self_wake_words", "textarea", config.self_wake_words),
+      field("自我唤醒时允许使用记忆心工具（默认开）", "self_wake_tools_enabled", "switch", config.self_wake_tools_enabled !== false),
       field("自我唤醒用模型（留空=当前会话）", "self_wake_model_id", "text", config.self_wake_model_id),
       field("唯一唤醒目标 UMO（必填）", "self_wake_umo", "text", config.self_wake_umo),
       field("免打扰时段（如 23:00-08:00）", "self_wake_quiet_hours", "text", config.self_wake_quiet_hours),
@@ -220,6 +228,13 @@ async function loadConfig() {
     // 档位切换: 填入预设值; 手改档位内任一字段: 自动变自定义
     const presetSel = form.querySelector('[data-k="config_preset"]');
     if (presetSel) presetSel.addEventListener("change", () => applyPreset(presetSel.value));
+    const wakeToolsSwitch = form.querySelector('[data-k="self_wake_tools_enabled"]');
+    if (wakeToolsSwitch) {
+      wakeToolsSwitch.addEventListener("change", () => {
+        const state = wakeToolsSwitch.parentElement.querySelector(".switch-state");
+        if (state) state.textContent = wakeToolsSwitch.checked ? "开" : "关";
+      });
+    }
     PRESET_KEYS.forEach((k) => {
       const el = form.querySelector('[data-k="' + k + '"]');
       if (el) el.addEventListener("change", detectPreset);
@@ -321,15 +336,15 @@ async function saveConfig() {
   detectPreset(); // 保存前再判一次: 手改过档位内数值就自动变自定义
   const body = {};
   $("confForm").querySelectorAll("[data-k]").forEach((el) => {
-    let v = el.value;
+    let v = el.type === "checkbox" ? el.checked : el.value;
     if (["max_entries", "max_conversations", "max_chars", "min_keyword_len",
          "singleflight_timeout", "singleflight_pending_max", "max_cache_chars_per_user",
          "recent_skip_count", "local_history_max", "context_snapshot_rounds", "context_snapshot_chars", "max_chars_per_entry",
          "self_wake_interval_min", "self_wake_idle_min", "self_wake_max_chars", "self_wake_timeout"].includes(el.dataset.k)) {
       v = Number(v);
     }
-    if (["local_history_enabled", "debug_logging", "enabled", "experimental_enabled", "singleflight_enabled", "adaptive_recall_enabled", "context_snapshot_enabled", "import_text_only", "self_wake_enabled", "self_wake_detail"].includes(el.dataset.k)) {
-      v = v === "true" || v === "1";
+    if (["local_history_enabled", "debug_logging", "enabled", "experimental_enabled", "singleflight_enabled", "adaptive_recall_enabled", "context_snapshot_enabled", "import_text_only", "self_wake_enabled", "self_wake_detail", "self_wake_tools_enabled"].includes(el.dataset.k)) {
+      v = el.type === "checkbox" ? el.checked : (v === true || v === "true" || v === "1");
     }
     body[el.dataset.k] = v;
   });
@@ -369,6 +384,7 @@ async function loadWakeStatus() {
       ["沉默门槛", (c.self_wake_idle_min ?? 20) + " 分钟"],
       ["免打扰", c.self_wake_quiet_hours || "不限", d.quiet_hours_now ? "现在处于免打扰，剩 " + fmtDur(d.quiet_left_seconds) : ""],
       ["详细唤醒", c.self_wake_detail ? "开（带最近记忆）" : "关"],
+      ["记忆心工具权限", c.self_wake_tools_enabled !== false ? (d.tool_agent_ready ? "已开启（工具上下文就绪）" : "已开启（等待目标私聊消息建立上下文）") : "已关闭"],
       ["循环任务", d.task_alive ? "运行中" : "未运行"],
       ["目标私聊", d.target_umo || "未确定"],
       ["唤醒词", (d.wake_words || []).length ? (d.wake_words.length + " 条，下一词序 #" + (d.word_index || 0)) : "留空＝使用默认唤醒提示"],

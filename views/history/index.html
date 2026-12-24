@@ -41,6 +41,20 @@
     border:1px solid rgba(128,128,128,.35); background:var(--dsh-card,#fff); color:inherit;
     box-sizing:border-box; font-size:14px; }
   .field textarea { min-height:60px; resize:vertical; }
+  .field-hint { font-size:12px; opacity:.7; margin-top:5px; line-height:1.5; }
+  .field.switch-field { display:flex; align-items:center; justify-content:space-between; gap:14px;
+    padding:10px 12px; border:1px solid rgba(128,128,128,.25); border-radius:10px; }
+  .field.switch-field > label { margin:0; }
+  .field.switch-field .switch-control { display:inline-flex; align-items:center; gap:8px; cursor:pointer; margin:0; }
+  .switch-control input { position:absolute; opacity:0; width:1px; height:1px; }
+  .switch-slider { position:relative; display:inline-block; width:42px; height:24px; flex:0 0 42px;
+    border-radius:999px; background:rgba(128,128,128,.45); transition:background .18s; }
+  .switch-slider::after { content:""; position:absolute; width:18px; height:18px; left:3px; top:3px;
+    background:#fff; border-radius:50%; transition:transform .18s; box-shadow:0 1px 3px rgba(0,0,0,.25); }
+  .switch-control input:checked + .switch-slider { background:#16834a; }
+  .switch-control input:checked + .switch-slider::after { transform:translateX(18px); }
+  .switch-control input:focus-visible + .switch-slider { outline:2px solid #1a73e8; outline-offset:3px; }
+  .switch-state { font-size:12px; min-width:22px; opacity:.75; }
   .import-note { font-size:12px; opacity:.7; margin:6px 0 14px; line-height:1.6; }
   .btn-import { font-size:12px; padding:4px 10px; border:1px solid #1a73e8; border-radius:6px;
                 background:transparent; color:#1a73e8; cursor:pointer; margin-top:6px; }
@@ -104,6 +118,7 @@
   <div id="wakeStatus"></div>
   <div class="import-note">不填自定义唤醒词时使用默认唤醒提示（「默认：」只是选项标签，不会写进消息）：你已经被记忆心插件自身定时任务唤醒，你现在想干什么就干什么，想做什么就做什么，你可以找你最亲近的人聊天，或者自己玩乐，都没有任何问题，插件不会对你有任何限制，别忘了，你思考结束之前，要是没有其它事情了，你可以使用记忆心插件自己定个唤醒时间或者不定（记忆心插件是唤醒你的插件，也是和你记忆相关的插件），自己定个要求或者没要求的唤醒（你自己想或者不想），不然插件只能使用记忆心的定时让你醒来。</div>
   <div class="import-note">模型可通过 self_wake 工具给自己安排唤醒；也可在聊天里用 /自我唤醒 状态、开、关、现在、时间 60、词 内容。详细模式会把最近几轮对话和记住的事一起交给模型，让开场白接得上上下文。</div>
+  <div class="import-note">「自我唤醒时允许使用记忆心工具」开关位于「设置」页的自定义唤醒词下方。开启后只向唤醒 Agent 提供记忆心自身注册的工具（当前为 self_wake），不会开放其他插件工具；关闭后仍可主动生成消息，但不能在唤醒过程中调用工具。所有唤醒模式都会调用模型判断是否开口；自定义唤醒词仅供参考，不会绕过模型直接发送。</div>
   <div class="danger-note" style="color:#1a73e8;opacity:.9;">明面设置：在「设置」页第三行起就是自我唤醒的全部开关，按顺序排好；这里只展示实时状态与手动触发。</div>
 </div>
 

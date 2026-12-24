@@ -110,6 +110,8 @@ check("webui wake panel tab", 'data-p="wake"' in index_html and 'id="wake"' in i
 check("webui wake status api", "apiGet(\"wake_status\")" in app_js and "apiPost(\"wake_now\"" in app_js)
 check("webui immediate button", "btnWakeNow" in index_html and "btnWakeRefresh" in index_html)
 check("webui detail label", "详细唤醒（带上最近记忆）" in app_js)
+check("WebUI no longer says custom words bypass the model",
+      "直接发送词句，不调用模型" not in app_js and "直接发送词句，不调用模型" not in index_html)
 
 # 3. 唤醒词解析与轮换
 p = make_plugin({"self_wake_enabled": True, "self_wake_mode": "plugin",
@@ -117,11 +119,17 @@ p = make_plugin({"self_wake_enabled": True, "self_wake_mode": "plugin",
                  "self_wake_idle_min": 0, "self_wake_quiet_hours": "",
                  "self_wake_max_chars": 200, "self_wake_detail": False})
 check("wake words parse", p._wake_words() == ["在吗", "想你了", "出来聊聊"], str(p._wake_words()))
+seen_words = []
+async def plugin_word_model(prompt, umo):
+    seen_words.append(prompt)
+    return '{"should_wake": true, "text": "我想找你聊聊", "next_minutes": 30}'
+p._wake_model = plugin_word_model
 r = run(p._wake_tick(force=True))
-check("plugin mode sends custom word", r.get("ok") and r.get("text") == "在吗", str(r))
+check("plugin mode uses model with custom wake word", r.get("ok") and r.get("text") == "我想找你聊聊", str(r))
+check("custom wake word is prompt reference", "在吗" in seen_words[0] and "不是必须发送的固定消息" in seen_words[0])
 r2 = run(p._wake_tick(force=True))
-check("plugin mode rotates word", r2.get("text") == "想你了", str(r2))
-check("plugin mode uses custom interval", abs(r.get("next_in") - 30 * 60) < 1)
+check("plugin mode rotates custom-word reference", "想你了" in seen_words[1], repr(seen_words))
+check("plugin mode uses configured interval as fallback", abs(r.get("next_in") - 30 * 60) < 1)
 
 # 4. 模型自己定时间 + 是否开口
 p = make_plugin({"self_wake_enabled": True, "self_wake_mode": "model",
@@ -181,8 +189,13 @@ p = make_plugin({"self_wake_enabled": True, "self_wake_mode": "model",
 out = run(p._wake_schedule(25, "半小时后见", "default:FriendMessage:1"))
 check("tool schedules", json.loads(out).get("ok") is True and p._wake_state().get("pending_text") == "半小时后见", out)
 p._wake_target_umo = lambda: _coro("default:FriendMessage:1")
+prompt_seen = {}
+async def pending_text_model(prompt, umo):
+    prompt_seen["value"] = prompt
+    return '{"should_wake": true, "text": "半小时后见", "next_minutes": 45}'
+p._wake_model = pending_text_model
 r = run(p._wake_tick(force=True))
-check("pending text used", r.get("text") == "半小时后见", str(r))
+check("scheduled pending text is offered to model for review", "半小时后见" in prompt_seen.get("value", "") and r.get("text") == "半小时后见", str(r))
 check("pending cleared", p._wake_state().get("pending_text", "") == "")
 
 # 8. 命令与工具存在
@@ -215,7 +228,7 @@ seen = {}
 
 async def fake_notice_model(prompt, umo):
     seen["prompt"] = prompt
-    return '{"text": "我出来啦", "next_minutes": 45}'
+    return '{"should_wake": true, "text": "我出来啦", "next_minutes": 45}'
 
 
 p._wake_model = fake_notice_model
@@ -245,9 +258,51 @@ p = make_plugin({"self_wake_enabled": True, "self_wake_mode": "plugin",
                  "self_wake_words": "在吗", "self_wake_interval_min": 60,
                  "self_wake_idle_min": 0, "self_wake_quiet_hours": "",
                  "self_wake_max_chars": 200, "self_wake_detail": False})
-p._wake_model = lambda prompt, umo: _coro("")
+custom_prompt = {}
+async def custom_decline(prompt, umo):
+    custom_prompt["value"] = prompt
+    return '{"should_wake": false, "text": "", "next_minutes": 90}'
+p._wake_model = custom_decline
+r = run(p._wake_tick())
+check("plugin mode can decline even with custom words",
+      r.get("skipped") == "model_declined" and not r.get("ok"), str(r))
+check("custom words no longer bypass the model",
+      "不是必须发送的固定消息" in custom_prompt.get("value", ""))
+check("plugin mode decline schedules another wake", abs(r.get("next_in") - 90 * 60) < 1, str(r))
+
+# All three modes respect explicit should_wake=false.
+for mode in ("plugin", "model", "both"):
+    p = make_plugin({"self_wake_enabled": True, "self_wake_mode": mode,
+                     "self_wake_words": "", "self_wake_interval_min": 60,
+                     "self_wake_idle_min": 0, "self_wake_quiet_hours": "",
+                     "self_wake_max_chars": 200, "self_wake_detail": False})
+    p._wake_model = lambda prompt, umo: _coro('{"should_wake": false, "text": "", "next_minutes": 75}')
+    r = run(p._wake_tick())
+    check(f"{mode} mode respects model silence", r.get("skipped") == "model_declined" and not r.get("ok"), str(r))
+
+# Missing/invalid should_wake fails closed for automatic wakes.
+p = make_plugin({"self_wake_enabled": True, "self_wake_mode": "plugin",
+                 "self_wake_words": "在吗", "self_wake_interval_min": 60,
+                 "self_wake_idle_min": 0, "self_wake_quiet_hours": "",
+                 "self_wake_max_chars": 200, "self_wake_detail": False})
+p._wake_model = lambda prompt, umo: _coro('{"text": "模型没有明确决定", "next_minutes": 30}')
+r = run(p._wake_tick())
+check("missing should_wake defaults to silence", r.get("skipped") == "model_declined" and not r.get("ok"), str(r))
+
+# Manual wake overrides a model decline.
+p = make_plugin({"self_wake_enabled": True, "self_wake_mode": "plugin",
+                 "self_wake_words": "在吗", "self_wake_interval_min": 60,
+                 "self_wake_idle_min": 0, "self_wake_quiet_hours": "",
+                 "self_wake_max_chars": 200, "self_wake_detail": False})
+manual_prompt = {}
+async def manual_decline(prompt, umo):
+    manual_prompt["value"] = prompt
+    return '{"should_wake": false, "text": "", "next_minutes": 30}'
+p._wake_model = manual_decline
 r = run(p._wake_tick(force=True))
-check("custom words skip notice", r.get("text") == "在吗", str(r.get("text")))
+check("manual wake forces sending despite model decline", r.get("ok") and bool(r.get("text")), str(r))
+check("manual wake prompt explicitly requires sending", "should_wake=true" in manual_prompt.get("value", ""))
 
 check("status exposes default notice", True)  # _wake_status_data 已含 default_wake_notice 字段
 print(f"SUMMARY fails={fails}")
+sys.exit(1 if fails else 0)
