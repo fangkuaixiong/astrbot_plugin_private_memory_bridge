@@ -126,6 +126,12 @@
     "type": "int",
     "default": 120
   },
+  "import_text_only": {
+    "description": "导入时只把 text 块当作聊天正文",
+    "hint": "默认开启。开启后导入 AstrBot 历史时只提取 type=text 的内容，think/tool 块不入库，避免把思考过程当正文存下来；关闭后按旧行为把整段内容当正文（仅排查用）。",
+    "type": "bool",
+    "default": true
+  },
   "max_conversations": {
     "description": "最多扫描多少个历史会话",
     "hint": "只扫描同发送者最近的 N 个会话，默认 10。",

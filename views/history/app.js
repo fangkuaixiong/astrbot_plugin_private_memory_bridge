@@ -183,6 +183,7 @@ async function loadConfig() {
       field("启用本地历史库（毫秒检索）", "local_history_enabled", "select", config.local_history_enabled, [true, false]),
       field("本地历史库最大条数", "local_history_max", "number", config.local_history_max),
       field("历史缓存有效期（秒，默认120）", "local_cache_ttl", "number", config.local_cache_ttl),
+      field("导入时只把 text 块当作聊天正文", "import_text_only", "select", config.import_text_only !== false, [true, false]),
 
       field("最多扫描会话数", "max_conversations", "number", config.max_conversations),
       field("每个 UMO 的缓存字符上限", "max_cache_chars_per_user", "number", config.max_cache_chars_per_user),
@@ -234,7 +235,7 @@ async function doImport(umo, conversationId, name) {
   msg($("histMsg"), "正在导入「" + name + "」…", true);
   try {
     const d = await getBridge().apiPost("import", {mode: "conversation", umo: umo, conversation_id: conversationId});
-    msg($("histMsg"), d.ok ? ("该会话新增导入 " + d.imported + " 条记录") : ("导入失败：" + d.error), !!d.ok);
+    msg($("histMsg"), d.ok ? ("该会话新增导入 " + d.imported + " 条，纠正时间 " + (d.repaired || 0) + " 条，跳过空文本 " + (d.skipped_empty || 0) + " 条、重复 " + (d.skipped_duplicate || 0) + " 条，时间未知 " + (d.unmatched_time || 0) + " 条") : ("导入失败：" + d.error), !!d.ok);
   } catch (e) {
     msg($("histMsg"), "导入失败：" + e.message, false);
   }
@@ -244,7 +245,7 @@ async function doImportAll() {
   msg($("histMsg"), "正在导入全部私聊历史，可能需要几十秒…", true);
   try {
     const d = await getBridge().apiPost("import", {mode: "all"});
-    msg($("histMsg"), d.ok ? ("已导入 " + d.imported + " 条（" + d.users + " 个用户，" + d.conversations + " 个会话）") : ("导入失败：" + d.error), !!d.ok);
+    msg($("histMsg"), d.ok ? ("已导入 " + d.imported + " 条（" + d.users + " 个用户，" + d.conversations + " 个会话）；纠正时间 " + (d.repaired || 0) + " 条，跳过空文本 " + (d.skipped_empty || 0) + " 条、重复 " + (d.skipped_duplicate || 0) + " 条，时间未知 " + (d.unmatched_time || 0) + " 条") : ("导入失败：" + d.error), !!d.ok);
   } catch (e) {
     msg($("histMsg"), "导入失败：" + e.message, false);
   }
@@ -312,7 +313,7 @@ async function saveConfig() {
          "recent_skip_count", "local_history_max", "context_snapshot_rounds", "context_snapshot_chars", "max_chars_per_entry"].includes(el.dataset.k)) {
       v = Number(v);
     }
-    if (["local_history_enabled", "debug_logging", "enabled", "experimental_enabled", "singleflight_enabled", "adaptive_recall_enabled", "context_snapshot_enabled"].includes(el.dataset.k)) {
+    if (["local_history_enabled", "debug_logging", "enabled", "experimental_enabled", "singleflight_enabled", "adaptive_recall_enabled", "context_snapshot_enabled", "import_text_only"].includes(el.dataset.k)) {
       v = v === "true" || v === "1";
     }
     body[el.dataset.k] = v;

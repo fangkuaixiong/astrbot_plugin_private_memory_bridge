@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.5.10
+"""记忆心 v1.5.11
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -35,7 +35,7 @@ except Exception:
     _web_request = None
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.5.10"
+_VERSION = "1.5.11"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 
 # 无记忆注入时给模型的状态说明（说清状态 + 行为边界，不诱导编造）
@@ -257,30 +257,60 @@ def _event_ts(value):
     return number if number > 0 else 0.0
 
 
-def _plain_text(value):
-    """把 [{'type':'text','text':'..'}] 这类结构提取成纯文本。"""
+def _plain_text(value, skip_non_text=True):
+    """从消息 content 提取聊天正文，只取 type == "text" 的块。
+
+    - 纯字符串消息原样返回。
+    - content 列表（Python 列表或 JSON 字符串）逐块解析；think/tool 等非文本块忽略。
+    - 只有非文本块时返回空字符串，避免把整个列表的 repr 当成正文写进历史库。
+    - skip_non_text=False 时退回旧行为（把整个内容当正文），仅供排查用。
+    """
     if not value:
         return ""
-    text = str(value).strip()
-    # 形如 [{'type': ...}] 的列表字符串
-    if text.startswith("[") and "text" in text:
-        try:
-            import ast as _ast
-            parts = _ast.literal_eval(text)
-            if isinstance(parts, list):
-                out = []
-                for item in parts:
-                    if isinstance(item, dict):
-                        for key in ("text", "content"):
-                            if item.get(key):
-                                out.append(str(item[key]))
-                    elif isinstance(item, str):
-                        out.append(item)
-                if out:
-                    return " ".join(out)
-        except Exception:
-            pass
-    return text
+    if not skip_non_text:
+        return str(value).strip()
+    items = None
+    if isinstance(value, (list, tuple)):
+        items = list(value)
+    else:
+        text = str(value).strip()
+        if not text:
+            return ""
+        parsed = None
+        if text.startswith("[") and ("," in text or text.endswith("]")):
+            try:
+                import ast as _ast
+                parsed = _ast.literal_eval(text)
+            except Exception:
+                parsed = None
+            if not isinstance(parsed, list):
+                try:
+                    parsed = json.loads(text)
+                except Exception:
+                    parsed = None
+        if isinstance(parsed, list):
+            items = parsed
+        else:
+            return text
+
+    out = []
+    for item in items:
+        if isinstance(item, str):
+            s = item.strip()
+            if s:
+                out.append(s)
+            continue
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("type")
+        if kind is not None and str(kind).lower() != "text":
+            continue
+        val = item.get("text")
+        if val is None:
+            val = item.get("content")
+        if isinstance(val, str) and val.strip():
+            out.append(val.strip())
+    return " ".join(out).strip()
 
 
 def _no_recall_notice(reason):
@@ -457,6 +487,8 @@ class PrivateMemoryBridge(Star):
         self._local_db_ready = set()
         self._local_write_ops = {}
         self._last_write_ids = {}
+        self._last_repaired = 0
+        self._last_import_stats = {}
         # 跨轮关键词复用: umo -> (keywords, timestamp); 仅缓存关键词, 不缓存注入文本
         self._last_recall = {}
         self._local_state_lock = threading.RLock()
@@ -496,6 +528,9 @@ class PrivateMemoryBridge(Star):
                 )
                 context.register_web_api(
                     f"/{_PLUGIN_NAME}/clear", self.api_clear_history, ["POST"], "清空插件聊天记录"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/cleanup_nonthink", self.api_cleanup_nonthink, ["POST"], "清理纯思考块脏记录"
                 )
                 logger.info("[private-memory-bridge] WebUI 已注册")
         except Exception as exc:
@@ -934,11 +969,15 @@ class PrivateMemoryBridge(Star):
                 (count - max_rows,),
             )
 
+    def _import_text_only(self):
+        """导入时是否只取 text 块（跳过 think/tool）。默认开，可用开关关闭。"""
+        return bool(self._cfg("import_text_only", True))
+
     def _local_write(self, umo, conversation_id, role, text):
         """实时记录消息；每 100 次写入才检查一次容量，避免每条消息全表 COUNT。"""
         if not self._cfg("local_history_enabled", True):
             return
-        text = _plain_text(text)
+        text = _plain_text(text, skip_non_text=True)
         if not text or not umo or not conversation_id:
             # 没有可靠会话 ID 时不写入，避免无法排除当前会话的孤儿记录。
             return
@@ -972,7 +1011,10 @@ class PrivateMemoryBridge(Star):
             logger.debug("[private-memory-bridge] 本地库写入失败: %s", exc)
 
     def _local_import_records(self, umo, conversation_id, records):
-        """批量导入一个会话，按会话+角色+文本去重。"""
+        """批量导入一个会话，按会话+角色+文本去重。
+
+        返回 (inserted, repaired)；同时把本次统计写入 self._last_import_stats。
+        """
         if not records:
             return 0
         conn = self._local_db(umo)
@@ -980,11 +1022,16 @@ class PrivateMemoryBridge(Star):
             return 0
         inserted = 0
         repaired = 0
+        scanned = 0
+        skipped_empty = 0
+        skipped_duplicate = 0
         try:
             conn.execute("BEGIN IMMEDIATE")
             for role, text, ts in records:
-                clean = _plain_text(text)
+                scanned += 1
+                clean = _plain_text(text, skip_non_text=self._import_text_only())
                 if not clean:
+                    skipped_empty += 1
                     continue
                 exists = conn.execute(
                     "SELECT id, ts FROM messages WHERE conversation_id=? AND role=? AND text=? LIMIT 1",
@@ -1000,6 +1047,7 @@ class PrivateMemoryBridge(Star):
                             (new_ts, old_id),
                         )
                         repaired += 1
+                    skipped_duplicate += 1
                     continue
                 conn.execute(
                     "INSERT INTO messages(conversation_id,role,text,ts) VALUES(?,?,?,?)",
@@ -1018,10 +1066,20 @@ class PrivateMemoryBridge(Star):
             inserted = 0
         finally:
             conn.close()
+        unmatched = sum(1 for _r, _t, _ts in records if not (_ts and float(_ts) > 0))
+        stats = {
+            "scanned": scanned,
+            "skipped_empty": skipped_empty,
+            "skipped_duplicate": skipped_duplicate,
+            "inserted": inserted,
+            "repaired": repaired,
+            "unmatched_time": unmatched,
+        }
         if repaired:
             logger.info("[private-memory-bridge] 导入时纠正了 %d 条已有记录的时间", repaired)
         try:
             self._last_repaired = repaired
+            self._last_import_stats = stats
         except Exception:
             pass
         return inserted
@@ -1295,28 +1353,43 @@ class PrivateMemoryBridge(Star):
     def _match_event_times(cls, records, event_rows):
         """按 (role, 正文) 顺序把真实时间对齐到历史记录上。
 
-        历史记录可能被插件截断（text[:2000]），因此允许一方是另一方的前缀；
-        对不上的记录 ts 置 0（时间未知），不再拿导入时间冒充。
+        规则：
+        - 全等优先，其次前缀匹配（历史记录可能被 text[:2000] 截断）。
+        - 前缀匹配要求短的一侧去空白后 >= 20 字，避免「没事」「今天累不累」这类短句误配到别的事件。
+        - 对不上的记录保留原始记录自带的时间（若 > 0），否则 ts = 0（时间未知）。
+        - 不使用导入时刻冒充消息时间。
         """
-        if not event_rows:
-            return [(role, text, 0.0) for role, text, _ts in records]
-
         normalized = [
             (role, cls._norm_for_time(text), float(ts or 0.0))
-            for role, text, ts in event_rows
+            for role, text, ts in (event_rows or [])
         ]
         used = [False] * len(normalized)
         aligned = []
-        for role, text, _old in records:
+        for role, text, old in records:
             key = cls._norm_for_time(text)
             ts = 0.0
-            for i, (e_role, e_key, e_ts) in enumerate(normalized):
-                if used[i] or e_role != role or not e_key or not key:
-                    continue
-                if e_key == key or e_key.startswith(key) or key.startswith(e_key):
+            if key:
+                # 1) 全等
+                for i, (e_role, e_key, e_ts) in enumerate(normalized):
+                    if used[i] or e_role != role or e_key != key:
+                        continue
                     used[i] = True
                     ts = e_ts
                     break
+                # 2) 前缀（长度门槛）
+                if ts == 0.0:
+                    for i, (e_role, e_key, e_ts) in enumerate(normalized):
+                        if used[i] or e_role != role or not e_key:
+                            continue
+                        short = key if len(key) <= len(e_key) else e_key
+                        if len(short) < 20:
+                            continue
+                        if e_key.startswith(key) or key.startswith(e_key):
+                            used[i] = True
+                            ts = e_ts
+                            break
+            if ts == 0.0 and old and float(old) > 0:
+                ts = float(old)
             aligned.append((role, text, ts))
         return aligned
 
@@ -1340,7 +1413,8 @@ class PrivateMemoryBridge(Star):
                         role = str(_field(item, "role", "") or "").lower()
                         if role not in ("user", "assistant"):
                             continue
-                        content = _plain_text(_field(item, "content", ""))
+                        content = _plain_text(_field(item, "content", ""),
+                                              skip_non_text=self._import_text_only())
                         if content:
                             records.append((role, content, self._record_timestamp(item, 0)))
                     return self._match_event_times(records, event_rows)
@@ -1429,6 +1503,10 @@ class PrivateMemoryBridge(Star):
 
         total = 0
         repaired_total = 0
+        scanned_total = 0
+        skipped_empty_total = 0
+        skipped_duplicate_total = 0
+        unmatched_time_total = 0
         imported_conversations = 0
         imported_users = set()
         for target_umo, cid in selected:
@@ -1438,8 +1516,13 @@ class PrivateMemoryBridge(Star):
             wrote = await asyncio.get_running_loop().run_in_executor(
                 None, self._local_import_records, target_umo, cid, records
             )
+            stats = getattr(self, "_last_import_stats", None) or {}
             total += wrote
             repaired_total += int(getattr(self, "_last_repaired", 0) or 0)
+            scanned_total += int(stats.get("scanned", 0) or 0)
+            skipped_empty_total += int(stats.get("skipped_empty", 0) or 0)
+            skipped_duplicate_total += int(stats.get("skipped_duplicate", 0) or 0)
+            unmatched_time_total += int(stats.get("unmatched_time", 0) or 0)
             if wrote:
                 imported_conversations += 1
                 imported_users.add(target_umo)
@@ -1447,6 +1530,10 @@ class PrivateMemoryBridge(Star):
             "ok": True,
             "imported": total,
             "repaired": repaired_total,
+            "scanned": scanned_total,
+            "skipped_empty": skipped_empty_total,
+            "skipped_duplicate": skipped_duplicate_total,
+            "unmatched_time": unmatched_time_total,
             "conversations": imported_conversations,
             "users": len(imported_users),
             "scanned_conversations": len(selected),
@@ -2201,6 +2288,133 @@ class PrivateMemoryBridge(Star):
             pass
         return result
 
+    @staticmethod
+    def _nontext_row_ids(conn):
+        """找出正文是「纯非 text 块列表」的脏记录 id（旧版 _plain_text 的遗留产物）。"""
+        ids = []
+        for row_id, text in conn.execute(
+                "SELECT id, text FROM messages WHERE text LIKE '[%'"):
+            raw = str(text or "").strip()
+            if not (raw.startswith("[") and raw.endswith("]")):
+                continue
+            try:
+                import ast as _ast
+                parsed = _ast.literal_eval(raw)
+            except Exception:
+                try:
+                    parsed = json.loads(raw)
+                except Exception:
+                    continue
+            if not isinstance(parsed, list) or not parsed:
+                continue
+            has_text = False
+            for item in parsed:
+                if isinstance(item, str):
+                    if item.strip():
+                        has_text = True
+                        break
+                    continue
+                if not isinstance(item, dict):
+                    continue
+                kind = item.get("type")
+                if kind is not None and str(kind).lower() != "text":
+                    continue
+                if str(item.get("text") or item.get("content") or "").strip():
+                    has_text = True
+                    break
+            if not has_text:
+                ids.append(row_id)
+        return ids
+
+    def _cleanup_nonthink_sync(self, apply=False):
+        """清理纯 think/tool 块脏记录：先预览，apply=True 时备份后删除并校验。"""
+        base = self._local_base_dir()
+        result = {"apply": bool(apply), "files": 0, "found": 0,
+                  "samples": [], "deleted": 0, "backup": None, "errors": []}
+        if not base or not os.path.isdir(base):
+            result["errors"].append("本地历史库目录不存在")
+            return result
+        for name in sorted(os.listdir(base)):
+            if not name.endswith(".db"):
+                continue
+            path = os.path.join(base, name)
+            conn = None
+            try:
+                conn = sqlite3.connect(path, timeout=10)
+                conn.execute("PRAGMA busy_timeout=10000")
+                ids = self._nontext_row_ids(conn)
+                if not ids:
+                    continue
+                result["files"] += 1
+                result["found"] += len(ids)
+                if len(result["samples"]) < 5:
+                    marks = ",".join("?" for _ in ids[:5])
+                    for row_id, role, preview in conn.execute(
+                            f"SELECT id, role, substr(text,1,80) FROM messages WHERE id IN ({marks})",
+                            ids[:5]):
+                        result["samples"].append(
+                            {"id": row_id, "role": role, "preview": str(preview or "")})
+                if not apply:
+                    continue
+                bak = path + ".bak_nonthink_" + time.strftime("%Y%m%dT%H%M%S")
+                dst = sqlite3.connect(bak)
+                try:
+                    conn.backup(dst)
+                    dst.execute("PRAGMA quick_check").fetchone()
+                finally:
+                    dst.close()
+                result["backup"] = bak
+                conn.execute("BEGIN IMMEDIATE")
+                conn.executemany("DELETE FROM messages WHERE id=?", [(i,) for i in ids])
+                conn.commit()
+                left = self._nontext_row_ids(conn)
+                if left:
+                    result["errors"].append(f"{name}: 清理后仍有 {len(left)} 条")
+                else:
+                    result["deleted"] += len(ids)
+            except Exception as exc:
+                result["errors"].append(f"{name}: {exc}")
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        if apply:
+            try:
+                self._cache.clear()
+                self._last_recall.clear()
+                self._kw_cache.clear()
+            except Exception:
+                pass
+        return result
+
+    async def api_cleanup_nonthink(self, payload=None):
+        """清理历史库里的纯 think/tool 块脏记录；apply=false 时只预览。"""
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            body = payload or {}
+            if _web_request is not None and isinstance(body, dict) and not body:
+                try:
+                    body = await _web_request.json(default={})
+                except Exception:
+                    try:
+                        body = await _web_request.get_json(silent=True) or {}
+                    except Exception:
+                        body = {}
+            apply = bool(body.get("apply")) if isinstance(body, dict) else False
+            result = await asyncio.get_running_loop().run_in_executor(
+                None, self._cleanup_nonthink_sync, apply
+            )
+            if result["errors"]:
+                return {"ok": False, "error": "；".join(result["errors"]), **result}
+            msg = (f"已清理 {result['deleted']} 条脏记录" if apply
+                   else f"发现 {result['found']} 条脏记录（未删除）")
+            return {"ok": True, "message": msg, **result}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
     async def api_clear_history(self, payload=None):
         """清空插件本地聊天记录。只删插件自己的 messages，不动 AstrBot 会话库。"""
         try:
@@ -2223,14 +2437,15 @@ class PrivateMemoryBridge(Star):
             if not self._dashboard_authenticated():
                 return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
             cfg = getattr(self, "config", None) or {}
-            keys = ["config_preset", "local_history_enabled", "local_history_max",
-                    "enabled", "search_mode", "keyword_model_id", "custom_keywords",
-                    "max_entries", "max_conversations", "max_chars", "max_chars_per_entry", "min_keyword_len", "recent_skip_count",
+            keys = ["config_preset", "enabled",
+                    "search_mode", "keyword_model_id", "keyword_model_timeout", "keyword_cache_ttl", "custom_keywords",
+                    "max_entries", "max_chars", "max_chars_per_entry", "min_keyword_len", "recent_skip_count",
+                    "local_history_enabled", "local_history_max", "local_cache_ttl", "import_text_only",
+                    "max_conversations", "max_cache_chars_per_user",
                     "context_snapshot_enabled", "context_snapshot_rounds", "context_snapshot_chars",
-                    "experimental_enabled", "singleflight_enabled", "singleflight_timeout",
-                    "singleflight_pending_max", "max_cache_chars_per_user",
-                    "adaptive_recall_enabled", "keyword_model_timeout", "keyword_cache_ttl",
-                    "local_cache_ttl", "near_decay_rate", "fact_max_items", "debug_logging"]
+                    "adaptive_recall_enabled", "near_decay_rate", "fact_max_items",
+                    "experimental_enabled", "singleflight_enabled", "singleflight_timeout", "singleflight_pending_max",
+                    "debug_logging"]
             # defaults 从 normal 预设派生，避免与档位数值不一致
             defaults = {
                 "config_preset": "normal",
@@ -2240,6 +2455,7 @@ class PrivateMemoryBridge(Star):
                 "singleflight_timeout": 10, "singleflight_pending_max": 128,
                 "adaptive_recall_enabled": True, "keyword_model_timeout": 3, "keyword_cache_ttl": 300,
                 "local_cache_ttl": 120, "near_decay_rate": 0.02, "fact_max_items": 5, "debug_logging": False,
+                "import_text_only": True,
             }
             defaults.update(dict(self._PRESETS["normal"]))
             values = {}
@@ -2279,16 +2495,17 @@ class PrivateMemoryBridge(Star):
             cfg = getattr(self, "config", None)
             if cfg is None:
                 return {"ok": False, "error": "无配置对象"}
-            allowed = ["config_preset", "local_history_enabled", "local_history_max",
-                       "enabled", "search_mode", "keyword_model_id", "custom_keywords",
-                       "max_entries", "max_conversations", "max_chars", "max_chars_per_entry", "min_keyword_len", "recent_skip_count",
+            allowed = ["config_preset", "enabled",
+                       "search_mode", "keyword_model_id", "keyword_model_timeout", "keyword_cache_ttl", "custom_keywords",
+                       "max_entries", "max_chars", "max_chars_per_entry", "min_keyword_len", "recent_skip_count",
+                       "local_history_enabled", "local_history_max", "local_cache_ttl", "import_text_only",
+                       "max_conversations", "max_cache_chars_per_user",
                        "context_snapshot_enabled", "context_snapshot_rounds", "context_snapshot_chars",
-                       "experimental_enabled", "singleflight_enabled", "singleflight_timeout",
-                       "singleflight_pending_max", "max_cache_chars_per_user", "adaptive_recall_enabled",
-                       "keyword_model_timeout", "keyword_cache_ttl", "local_cache_ttl", "near_decay_rate",
-                       "fact_max_items", "debug_logging"]
+                       "adaptive_recall_enabled", "near_decay_rate", "fact_max_items",
+                       "experimental_enabled", "singleflight_enabled", "singleflight_timeout", "singleflight_pending_max",
+                       "debug_logging"]
             bool_keys = {"local_history_enabled", "enabled", "experimental_enabled", "adaptive_recall_enabled",
-                         "singleflight_enabled", "debug_logging", "context_snapshot_enabled"}
+                         "singleflight_enabled", "debug_logging", "context_snapshot_enabled", "import_text_only"}
             for k in allowed:
                 if k in body:
                     try:

@@ -175,5 +175,81 @@ finally:
     except OSError:
         pass
 
+
+# --- 7. think-only 文本不写入 ---
+ok = mod._plain_text([{"type": "think", "think": "内部思考"}]) == ""
+print(f"[{'PASS' if ok else 'FAIL'}] think-only -> empty")
+fails += not ok
+
+# --- 8. tool-only 文本不写入 ---
+ok = mod._plain_text([{"type": "tool_use", "id": "t1", "name": "x"}]) == ""
+print(f"[{'PASS' if ok else 'FAIL'}] tool-only -> empty")
+fails += not ok
+
+# --- 9. text+think 只取 text ---
+ok = mod._plain_text([{"type": "think", "think": "x"},
+                      {"type": "text", "text": "正文"}]) == "正文"
+print(f"[{'PASS' if ok else 'FAIL'}] text+think -> text only")
+fails += not ok
+
+# --- 10. 普通字符串照旧 ---
+ok = mod._plain_text("普通消息") == "普通消息"
+print(f"[{'PASS' if ok else 'FAIL'}] plain string kept")
+fails += not ok
+
+# --- 11. 主动消息无事件时保留原时间 ---
+aligned = mod.PrivateMemoryBridge._match_event_times(
+    [("assistant", "主动发的消息", 1700000000.0)],
+    [("user", "别的消息", 1700001000.0)])
+ok = aligned[0][2] == 1700000000.0
+print(f"[{'PASS' if ok else 'FAIL'}] unmatched keeps original ts: {aligned}")
+fails += not ok
+
+# --- 12. 短文本不做前缀误配 ---
+aligned = mod.PrivateMemoryBridge._match_event_times(
+    [("assistant", "没事", 0.0)],
+    [("assistant", "没事的话那就先这样吧咱们明天再聊这件事", 1700002000.0)])
+ok = aligned[0][2] == 0.0
+print(f"[{'PASS' if ok else 'FAIL'}] short text no prefix match: {aligned}")
+fails += not ok
+
+# --- 13. 长文本前缀仍可匹配 ---
+long_base = "这是一段相当长的消息正文，用来验证截断前缀匹配在长度足够时仍然生效，"
+aligned = mod.PrivateMemoryBridge._match_event_times(
+    [("user", long_base + "后面还有更多内容", 0.0)],
+    [("user", long_base + "后面还有更多内容以及原始事件里更长的尾巴", 1700003000.0)])
+ok = aligned[0][2] == 1700003000.0
+print(f"[{'PASS' if ok else 'FAIL'}] long text prefix matches: {aligned}")
+fails += not ok
+
+# --- 14. think 块在实时写入时被跳过 ---
+fd, db_path = tempfile.mkstemp(suffix=".db")
+os.close(fd)
+try:
+    import sqlite3
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT, role TEXT NOT NULL, text TEXT NOT NULL, ts REAL NOT NULL)")
+    conn.commit()
+    conn.close()
+    plugin = mod.PrivateMemoryBridge.__new__(mod.PrivateMemoryBridge)
+    plugin.config = {}
+    plugin._local_db = lambda umo: sqlite3.connect(db_path)
+    plugin._last_write_ids = {}
+    plugin._local_state_lock = __import__("threading").RLock()
+    plugin._local_write_ops = {}
+    plugin._local_db_path = lambda umo: db_path
+    plugin._local_write("umo-a", "cid-a", "assistant", [{"type": "think", "think": "x"}])
+    conn = sqlite3.connect(db_path)
+    n = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+    conn.close()
+    ok = n == 0
+    print(f"[{'PASS' if ok else 'FAIL'}] live write skips think-only: rows={n}")
+    fails += not ok
+finally:
+    try:
+        os.remove(db_path)
+    except OSError:
+        pass
+
 print(f"SUMMARY fails={fails}")
 sys.exit(1 if fails else 0)
