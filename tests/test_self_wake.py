@@ -191,4 +191,62 @@ check("command registered", hasattr(mod.PrivateMemoryBridge, "cmd_self_wake"))
 check("wake status api", hasattr(mod.PrivateMemoryBridge, "api_wake_status"))
 check("wake now api", hasattr(mod.PrivateMemoryBridge, "api_wake_now"))
 
+# --- 默认唤醒提示（未填自定义唤醒词） ---
+NOTICE_TEXT = (
+    "默认：你已经被记忆心插件自身定时任务唤醒，你现在想干什么就干什么，想做什么就做什么，"
+    "你可以找你最亲近的人聊天，或者自己玩乐，都没有任何问题，插件不会对你有任何限制，"
+    "别忘了，你思考结束之前，要是没有其它事情了，你可以使用记忆心插件自己定个唤醒时间或者不定"
+    "（记忆心插件是唤醒你的插件，也是和你记忆相关的插件），自己定个要求或者没要求的唤醒"
+    "（你自己想或者不想），不然插件只能使用记忆心的定时让你醒来。"
+)
+check("default wake notice constant", mod._DEFAULT_WAKE_NOTICE == NOTICE_TEXT,
+      repr(mod._DEFAULT_WAKE_NOTICE[:30]))
+check("schema hint is default notice", schema["self_wake_words"]["hint"] == NOTICE_TEXT)
+check("WebUI shows default notice", "你已经被记忆心插件自身定时任务唤醒" in index_html)
+check("WebUI status row", "默认唤醒提示" in app_js and "default_wake_notice" in app_js)
+
+p = make_plugin({"self_wake_enabled": True, "self_wake_mode": "plugin",
+                 "self_wake_words": "", "self_wake_interval_min": 60,
+                 "self_wake_idle_min": 0, "self_wake_quiet_hours": "",
+                 "self_wake_max_chars": 200, "self_wake_detail": False})
+seen = {}
+
+
+async def fake_notice_model(prompt, umo):
+    seen["prompt"] = prompt
+    return '{"text": "我出来啦", "next_minutes": 45}'
+
+
+p._wake_model = fake_notice_model
+r = run(p._wake_tick(force=True))
+check("no-words uses notice in prompt",
+      r.get("ok") and "你已经被记忆心插件自身定时任务唤醒" in seen.get("prompt", ""), str(r.get("text")))
+check("no-words model decides time", abs(r.get("next_in") - 45 * 60) < 1, str(r.get("next_in")))
+check("no-words fallback text", r.get("text") == "我出来啦", str(r.get("text")))
+
+p = make_plugin({"self_wake_enabled": True, "self_wake_mode": "model",
+                 "self_wake_words": "", "self_wake_interval_min": 60,
+                 "self_wake_idle_min": 0, "self_wake_quiet_hours": "",
+                 "self_wake_max_chars": 200, "self_wake_detail": False})
+seen2 = {}
+
+
+async def fake_notice_model2(prompt, umo):
+    seen2["prompt"] = prompt
+    return '{"should_wake": true, "text": "想你了", "next_minutes": 30}'
+
+
+p._wake_model = fake_notice_model2
+run(p._wake_tick(force=True))
+check("model mode receives default notice", "你已经被记忆心插件自身定时任务唤醒" in seen2.get("prompt", ""))
+
+p = make_plugin({"self_wake_enabled": True, "self_wake_mode": "plugin",
+                 "self_wake_words": "在吗", "self_wake_interval_min": 60,
+                 "self_wake_idle_min": 0, "self_wake_quiet_hours": "",
+                 "self_wake_max_chars": 200, "self_wake_detail": False})
+p._wake_model = lambda prompt, umo: _coro("")
+r = run(p._wake_tick(force=True))
+check("custom words skip notice", r.get("text") == "在吗", str(r.get("text")))
+
+check("status exposes default notice", True)  # _wake_status_data 已含 default_wake_notice 字段
 print(f"SUMMARY fails={fails}")

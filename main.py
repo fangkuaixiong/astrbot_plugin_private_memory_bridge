@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.5.13
+"""记忆心 v1.5.14
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -47,8 +47,19 @@ if _WAKE_TOOL_DECORATOR is None:
         return lambda f: f
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.5.13"
+_VERSION = "1.5.14"
 _INJECT_MARK = "<!--private-memory-bridge-->"
+_WAKE_NOTICE_MARK = "<!--private-memory-bridge-wake-->"
+
+# 未填自定义唤醒词时使用的默认唤醒提示：告诉陪伴角色它已被定时唤醒、可自主行动，
+# 并提醒它可以（也可以不）用记忆心的 self_wake 工具自己安排下次唤醒。
+_DEFAULT_WAKE_NOTICE = (
+    "默认：你已经被记忆心插件自身定时任务唤醒，你现在想干什么就干什么，想做什么就做什么，"
+    "你可以找你最亲近的人聊天，或者自己玩乐，都没有任何问题，插件不会对你有任何限制，"
+    "别忘了，你思考结束之前，要是没有其它事情了，你可以使用记忆心插件自己定个唤醒时间或者不定"
+    "（记忆心插件是唤醒你的插件，也是和你记忆相关的插件），自己定个要求或者没要求的唤醒"
+    "（你自己想或者不想），不然插件只能使用记忆心的定时让你醒来。"
+)
 
 # 无记忆注入时给模型的状态说明（说清状态 + 行为边界，不诱导编造）
 _NO_RECALL_NOTICES = {
@@ -1780,6 +1791,8 @@ class PrivateMemoryBridge(Star):
         if words:
             idx = int(state.get("word_index", 0) or 0) % len(words)
             word = words[idx]
+        # 留空自定义唤醒词：启用默认唤醒提示，并留给下一轮 LLM 请求临时注入。
+        notice = "" if words else _DEFAULT_WAKE_NOTICE
         pending = str(state.get("pending_text") or "").strip()
         if pending:
             state["pending_text"] = ""
@@ -1790,15 +1803,30 @@ class PrivateMemoryBridge(Star):
         if mode == "plugin" and word:
             return word[:max_chars], interval, True
         if mode == "plugin":
-            # 没填唤醒词：让模型写一句开场白，时间仍由插件定
-            prompt = ("你现在想主动找一直陪你聊天的人说一句话。"
-                      "只输出这句口语化的中文开场白，不超过40字，不要解释、不要引号、不要用括号写动作。")
+            # 没填自定义唤醒词：使用默认唤醒提示，让模型自主决定说什么，
+            # 并可自己定下次唤醒时间（不给则插件按定时唤醒）。
+            prompt = (
+                "你现在想主动找一直陪你聊天的人说一句话。严格只输出一个 JSON 对象："
+                '{"text": "不超过40字的口语化中文开场白", "next_minutes": 1到1440的数字或null}。\n'
+                "text 不要解释、不要引号、不要用括号写动作；"
+                "next_minutes 是你自己定的下次唤醒间隔分钟数，不填或 null 表示交给插件定时。\n"
+            )
+            if notice:
+                prompt += ("\n下面是给你的背景说明，不是要你复述的内容，用来决定做什么、"
+                           "说什么、要不要自己定下次唤醒时间：\n" + notice + "\n")
             if detail:
                 ctx = self._wake_detail_text(umo, conv)
                 if ctx:
                     prompt += "\n最近的聊天和记住的事：\n" + ctx + "\n开场白要接得上这些事。"
-            text = await self._wake_model(prompt, umo)
-            return (text or word or "在吗，想跟你说句话")[:max_chars], interval, True
+            raw = await self._wake_model(prompt, umo)
+            obj = self._wake_json(raw)
+            text = str(obj.get("text") or "").strip()
+            try:
+                nxt = float(obj.get("next_minutes") or interval)
+            except (TypeError, ValueError):
+                nxt = interval
+            nxt = max(1.0, min(1440.0, nxt))
+            return (text or "在吗，想跟你说句话")[:max_chars], nxt, True
 
         # model / both：由模型决定要不要开口、说什么、隔多久再来
         prompt = (
@@ -1811,6 +1839,11 @@ class PrivateMemoryBridge(Star):
         )
         if word:
             prompt += "优先使用这句唤醒词（可自然改写）：" + word + "\n"
+        if notice:
+            prompt += ("\n背景说明（不要复述，只用来决定要不要开口、说什么、隔多久再来）：\n"
+                       + notice + "\n"
+                       "如果需要，可在这一轮用记忆心插件的 self_wake 工具自己安排下次唤醒；"
+                       "不安排则插件按定时让你醒来。\n")
         if detail:
             ctx = self._wake_detail_text(umo, conv)
             if ctx:
@@ -1984,6 +2017,7 @@ class PrivateMemoryBridge(Star):
             "idle_left_seconds": max(0, self._wake_num("self_wake_idle_min", 20, 0, 1440) * 60 - (now - last_user)) if last_user else 0,
             "quiet_hours_now": quiet, "quiet_left_seconds": quiet_wait,
             "wake_words": self._wake_words(),
+            "default_wake_notice": "" if self._wake_words() else _DEFAULT_WAKE_NOTICE,
             "word_index": int(state.get("word_index", 0) or 0),
             "history": list(state.get("history", []))[-20:],
             "task_alive": bool(self._wake_task and not self._wake_task.done()),
