@@ -2295,7 +2295,14 @@ class PrivateMemoryBridge(Star):
         for row_id, text in conn.execute(
                 "SELECT id, text FROM messages WHERE text LIKE '[%'"):
             raw = str(text or "").strip()
-            if not (raw.startswith("[") and raw.endswith("]")):
+            if not raw.startswith("["):
+                continue
+            if not raw.endswith("]"):
+                # 被 text[:2000] 截断的纯 think 列表：只在能确认没有 text 块时算脏记录。
+                if ("think" in raw
+                        and "'type': 'text'" not in raw
+                        and '"type": "text"' not in raw):
+                    ids.append(row_id)
                 continue
             try:
                 import ast as _ast
@@ -2304,6 +2311,12 @@ class PrivateMemoryBridge(Star):
                 try:
                     parsed = json.loads(raw)
                 except Exception:
+                    # 被 text[:2000] 截断的 think 列表：字面量不完整无法解析。
+                    # 只在能确认是纯 think（没有 text 块标记）时按脏记录处理。
+                    if (raw.startswith("[") and "think" in raw
+                            and "'type': 'text'" not in raw
+                            and '"type": "text"' not in raw):
+                        ids.append(row_id)
                     continue
             if not isinstance(parsed, list) or not parsed:
                 continue
