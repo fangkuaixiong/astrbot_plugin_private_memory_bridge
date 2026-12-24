@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.5.12
+"""记忆心 v1.5.13
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -16,6 +16,7 @@ import sqlite3
 import os
 import hashlib
 import asyncio
+import inspect
 import threading
 from datetime import datetime, timezone
 from collections import OrderedDict
@@ -46,7 +47,7 @@ if _WAKE_TOOL_DECORATOR is None:
         return lambda f: f
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.5.12"
+_VERSION = "1.5.13"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 
 # 无记忆注入时给模型的状态说明（说清状态 + 行为边界，不诱导编造）
@@ -1575,7 +1576,7 @@ class PrivateMemoryBridge(Star):
             return self._wake_cache
         path = self._wake_state_path()
         state = {"last_wake_ts": 0.0, "next_wake_ts": 0.0, "word_index": 0,
-                 "history": [], "last_user_ts": 0.0}
+                 "history": [], "last_user_ts": 0.0, "last_user_ts_by_umo": {}}
         if path:
             try:
                 with open(path, encoding="utf-8") as f:
@@ -1633,39 +1634,60 @@ class PrivateMemoryBridge(Star):
         wait = ((target - cur) % (24 * 60)) * 60
         return True, max(60, wait)
 
+    @staticmethod
+    def _wake_is_private_umo(umo):
+        """识别 AstrBot 常见的私聊 UMO 类型，兼容 FriendMessage 与 friend。"""
+        parts = str(umo or "").split(":", 2)
+        if len(parts) != 3 or not all(part.strip() for part in parts):
+            return False
+        message_type = parts[1].strip().lower()
+        return message_type in {
+            "friendmessage", "friend", "privatemessage", "private",
+            "directmessage", "direct",
+        }
+
     async def _wake_target_umo(self):
+        """只返回明确配置的私聊目标；不再扫描所有会话，避免跨用户误发。"""
         fixed = str(self._cfg("self_wake_umo", "") or "").strip()
-        if fixed:
-            return fixed
-        manager = self._conversation_manager()
-        if manager is None:
+        if not self._wake_is_private_umo(fixed):
             return ""
-        try:
+        return fixed
+
+    def _wake_event_authorized(self, event):
+        """聊天命令和 LLM 工具仅允许在配置的目标私聊中操作。"""
+        target = str(self._cfg("self_wake_umo", "") or "").strip()
+        if not self._wake_is_private_umo(target):
+            return False, "请先在记忆心设置中填写唯一的私聊目标 UMO", ""
+        umo = getattr(event, "unified_msg_origin", "")
+        if callable(umo):
             try:
-                convs = await manager.get_conversations()
-            except TypeError:
-                convs = await manager.get_conversations()
-            best, best_ts = "", 0.0
-            for conv in convs or []:
-                umo = str(_field(conv, "unified_msg_origin")
-                          or _field(conv, "umo") or _field(conv, "user_id") or "")
-                if not umo or "GroupMessage" in umo:
-                    continue
-                ts = _event_ts(_field(conv, "updated_at") or _field(conv, "create_time") or 0)
-                if ts > best_ts:
-                    best, best_ts = umo, ts
-            if best:
-                return best
-            return str(self._wake_state().get("last_user_umo") or "")
-        except Exception as exc:
-            logger.debug("[private-memory-bridge] 自我唤醒目标读取失败: %s", exc)
-        return ""
+                umo = umo()
+            except Exception:
+                umo = ""
+        current = str(umo or "").strip()
+        if not current or not self._wake_is_private_umo(current) or current != target:
+            return False, "无权操作自我唤醒：只能在配置的目标私聊中使用", current
+        try:
+            get_group_id = getattr(event, "get_group_id", None)
+            if callable(get_group_id) and get_group_id():
+                return False, "自我唤醒仅允许在私聊中操作", current
+        except Exception:
+            return False, "无法确认当前消息是否为私聊，已拒绝操作", current
+        return True, "", current
 
     def _wake_last_user_ts(self, umo, conv=""):
-        state_ts = float(self._wake_state().get("last_user_ts", 0) or 0)
+        state = self._wake_state()
+        by_umo = state.get("last_user_ts_by_umo")
+        if not isinstance(by_umo, dict):
+            by_umo = {}
+            state["last_user_ts_by_umo"] = by_umo
+        state_ts = float(by_umo.get(str(umo), 0) or 0)
+        # 兼容旧版状态文件，但只把旧全局时间归还给它原来记录的 UMO。
+        if str(state.get("last_user_umo") or "") == str(umo):
+            state_ts = max(state_ts, float(state.get("last_user_ts", 0) or 0))
         conn = self._local_db(umo)
         if conn is None:
-            return 0.0
+            return state_ts
         try:
             if conv:
                 row = conn.execute(
@@ -1707,7 +1729,10 @@ class PrivateMemoryBridge(Star):
                                    "get_provider_by_id", None)):
                 if callable(getter):
                     try:
-                        prov = await getter(custom)
+                        # AstrBot 4.30.5 的 Context.get_provider_by_id 是同步接口；
+                        # 兼容部分版本/管理器提供的异步接口。
+                        candidate = getter(custom)
+                        prov = await candidate if inspect.isawaitable(candidate) else candidate
                         if prov is not None:
                             return prov
                     except Exception:
@@ -1759,9 +1784,8 @@ class PrivateMemoryBridge(Star):
         if pending:
             state["pending_text"] = ""
             return pending[:max_chars], interval, True
-        pending_umo = str(state.get("pending_umo") or "").strip()
-        if pending_umo:
-            state["pending_umo"] = ""
+        # 旧版 pending_umo 不再参与路由；目标始终由固定配置决定。
+        state["pending_umo"] = ""
 
         if mode == "plugin" and word:
             return word[:max_chars], interval, True
@@ -1813,7 +1837,7 @@ class PrivateMemoryBridge(Star):
             ok = await asyncio.wait_for(
                 self.context.send_message(umo, MessageChain([Plain(text)])), timeout=15
             )
-            return bool(ok), ""
+            return (True, "") if ok else (False, "未找到目标私聊对应的平台适配器")
         except Exception as exc:
             return False, str(exc)
 
@@ -1842,11 +1866,13 @@ class PrivateMemoryBridge(Star):
             self._wake_state_save()
             return {"ok": False, "skipped": "quiet_hours", "next_in": quiet_wait}
 
-        umo = str(state.get("pending_umo") or "").strip() or await self._wake_target_umo()
+        # 目标只能来自插件配置，不能由旧状态文件或模型工具参数覆盖。
+        umo = await self._wake_target_umo()
         if not umo:
+            state["pending_umo"] = ""
             state["next_wake_ts"] = now + 60
             self._wake_state_save()
-            return {"ok": False, "skipped": "no_target"}
+            return {"ok": False, "skipped": "target_not_configured"}
 
         conv = ""
         try:
@@ -1913,56 +1939,62 @@ class PrivateMemoryBridge(Star):
                 await asyncio.sleep(30)
 
     async def _wake_schedule(self, minutes=60, text="", umo=""):
-        """模型给自己安排下一次唤醒；返回给工具看的 JSON 字符串。"""
+        """给已绑定的唯一私聊目标安排下一次唤醒。"""
         if not self._cfg("self_wake_enabled", False):
             return json.dumps({"ok": False, "error": "自我唤醒未开启"}, ensure_ascii=False)
+        target = await self._wake_target_umo()
+        if not target:
+            return json.dumps({"ok": False, "error": "请先配置有效的私聊目标 UMO"}, ensure_ascii=False)
+        if umo and str(umo).strip() != target:
+            return json.dumps({"ok": False, "error": "不能为其他会话安排唤醒"}, ensure_ascii=False)
         try:
             minutes = max(1.0, min(1440.0, float(minutes or 60)))
         except (TypeError, ValueError):
             minutes = 60.0
         state = self._wake_state()
+        state["pending_umo"] = ""
         state["next_wake_ts"] = time.time() + minutes * 60
         if text:
             state["pending_text"] = str(text)[:200]
-        if umo:
-            state["pending_umo"] = str(umo)
         self._wake_state_save()
         return json.dumps({"ok": True, "next_minutes": minutes,
                            "message": f"已安排 {minutes:.0f} 分钟后唤醒"}, ensure_ascii=False)
 
+    async def _wake_status_data(self):
+        """内部状态读取，不依赖 WebUI 登录上下文，供已授权的聊天命令使用。"""
+        state = self._wake_state()
+        now = time.time()
+        cfg_keys = ["self_wake_enabled", "self_wake_mode", "self_wake_interval_min",
+                    "self_wake_idle_min", "self_wake_words", "self_wake_model_id",
+                    "self_wake_umo", "self_wake_quiet_hours", "self_wake_max_chars",
+                    "self_wake_timeout", "self_wake_detail"]
+        cfg = {k: self._cfg(k, None) for k in cfg_keys}
+        target = await self._wake_target_umo()
+        conv = await self._current_conversation_id(target) if target else ""
+        last_user = self._wake_last_user_ts(target, conv) if target else 0.0
+        quiet, quiet_wait = self._wake_quiet(now)
+        return {
+            "ok": True, "version": _VERSION,
+            "now": now, "enabled": bool(self._cfg("self_wake_enabled", False)),
+            "config": cfg, "target_umo": target, "conversation_id": conv,
+            "last_wake_ts": float(state.get("last_wake_ts", 0) or 0),
+            "next_wake_ts": float(state.get("next_wake_ts", 0) or 0),
+            "next_in_seconds": max(0, float(state.get("next_wake_ts", 0) or 0) - now),
+            "last_user_ts": last_user,
+            "idle_left_seconds": max(0, self._wake_num("self_wake_idle_min", 20, 0, 1440) * 60 - (now - last_user)) if last_user else 0,
+            "quiet_hours_now": quiet, "quiet_left_seconds": quiet_wait,
+            "wake_words": self._wake_words(),
+            "word_index": int(state.get("word_index", 0) or 0),
+            "history": list(state.get("history", []))[-20:],
+            "task_alive": bool(self._wake_task and not self._wake_task.done()),
+        }
+
     async def api_wake_status(self, umo: str = ""):
-        """自我唤醒详细状态：配置、时间、最近记录。"""
+        """WebUI 状态 API：仅允许已登录 Dashboard 访问。"""
         try:
             if not self._dashboard_authenticated():
                 return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
-            state = self._wake_state()
-            now = time.time()
-            cfg_keys = ["self_wake_enabled", "self_wake_mode", "self_wake_interval_min",
-                        "self_wake_idle_min", "self_wake_words", "self_wake_model_id",
-                        "self_wake_umo", "self_wake_quiet_hours", "self_wake_max_chars",
-                        "self_wake_timeout", "self_wake_detail"]
-            cfg = {k: self._cfg(k, None) for k in cfg_keys}
-            target = str(self._cfg("self_wake_umo", "") or "")
-            if not target:
-                target = await self._wake_target_umo()
-            conv = await self._current_conversation_id(target) if target else ""
-            last_user = self._wake_last_user_ts(target, conv) if target else 0.0
-            quiet, quiet_wait = self._wake_quiet(now)
-            return {
-                "ok": True, "version": _VERSION,
-                "now": now, "enabled": bool(self._cfg("self_wake_enabled", False)),
-                "config": cfg, "target_umo": target, "conversation_id": conv,
-                "last_wake_ts": float(state.get("last_wake_ts", 0) or 0),
-                "next_wake_ts": float(state.get("next_wake_ts", 0) or 0),
-                "next_in_seconds": max(0, float(state.get("next_wake_ts", 0) or 0) - now),
-                "last_user_ts": last_user,
-                "idle_left_seconds": max(0, self._wake_num("self_wake_idle_min", 20, 0, 1440) * 60 - (now - last_user)) if last_user else 0,
-                "quiet_hours_now": quiet, "quiet_left_seconds": quiet_wait,
-                "wake_words": self._wake_words(),
-                "word_index": int(state.get("word_index", 0) or 0),
-                "history": list(state.get("history", []))[-20:],
-                "task_alive": bool(self._wake_task and not self._wake_task.done()),
-            }
+            return await self._wake_status_data()
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -1978,18 +2010,22 @@ class PrivateMemoryBridge(Star):
 
     @_WAKE_TOOL_DECORATOR(name="self_wake")
     async def self_wake_tool(self, event: AstrMessageEvent, **kwargs):
-        """给自己安排一次主动唤醒，或立刻说一句话。
-
-        只在自我唤醒开启时有效；可以只定时间，也可以同时带上想说的话。
+        """只在配置的目标私聊中给自己安排主动唤醒，不能指定其他用户。
 
         Args:
             minutes(number): 隔多少分钟后再来找我，1-1440，默认 60。
-            text(string): 到时候想说的话，可选；留空由我自己决定。
-            umo(string): 要唤醒的私聊会话 UMO，可选；留空用最近活跃的私聊。
+            text(string): 到时候想说的话，可选；留空由模型自己决定。
         """
+        allowed, reason, target = self._wake_event_authorized(event)
+        if not allowed:
+            return json.dumps({"ok": False, "error": reason}, ensure_ascii=False)
+        if not self._cfg("self_wake_enabled", False):
+            return json.dumps({"ok": False, "error": "自我唤醒未开启"}, ensure_ascii=False)
+        requested_umo = str(kwargs.get("umo") or "").strip()
+        if requested_umo and requested_umo != target:
+            return json.dumps({"ok": False, "error": "模型工具不能指定其他会话"}, ensure_ascii=False)
         minutes = kwargs.get("minutes", 60)
         text = str(kwargs.get("text") or "").strip()
-        umo = str(kwargs.get("umo") or "").strip()
         if text and str(kwargs.get("now") or "").lower() in ("1", "true", "yes", "on"):
             state = self._wake_state()
             state["pending_text"] = text[:200]
@@ -1997,11 +2033,15 @@ class PrivateMemoryBridge(Star):
             res = await self._wake_tick(force=True)
             return json.dumps({"ok": bool(res.get("ok")), "sent": text[:80],
                                "detail": res}, ensure_ascii=False)
-        return await self._wake_schedule(minutes, text, umo)
+        return await self._wake_schedule(minutes, text, target)
 
     @filter.command("自我唤醒")
     async def cmd_self_wake(self, event: AstrMessageEvent):
-        """查看/管理自我唤醒：/自我唤醒 [状态|开|关|现在|时间 分钟|词 内容]"""
+        """查看/管理自我唤醒：仅目标私聊可操作。"""
+        allowed, reason, _target = self._wake_event_authorized(event)
+        if not allowed:
+            yield event.plain_result(reason)
+            return
         raw = str(getattr(event, "message_str", "") or "").strip()
         parts = raw.split(maxsplit=1)
         arg = parts[1].strip() if len(parts) >= 2 else ""
@@ -2011,6 +2051,9 @@ class PrivateMemoryBridge(Star):
         cmd, rest = cmd.strip(), rest.strip()
         cfg = getattr(self, "config", None)
         if cmd in ("开", "on", "开启"):
+            if not await self._wake_target_umo():
+                yield event.plain_result("自我唤醒目标 UMO 无效；请在设置中填写目标私聊的完整 UMO")
+                return
             if cfg is None:
                 yield event.plain_result("配置对象不可用")
                 return
@@ -2056,7 +2099,7 @@ class PrivateMemoryBridge(Star):
             self._persist_config(cfg)
             yield event.plain_result("唤醒词已更新：" + (rest[:80] or "（留空=模型自己想）"))
             return
-        st = await self.api_wake_status()
+        st = await self._wake_status_data()
         if not st.get("ok"):
             yield event.plain_result("状态读取失败：" + str(st.get("error")))
             return
@@ -2312,7 +2355,18 @@ class PrivateMemoryBridge(Star):
             text = _current_text(event)
             try:
                 st = self._wake_state()
-                st["last_user_ts"] = time.time()
+                activity = st.get("last_user_ts_by_umo")
+                if not isinstance(activity, dict):
+                    activity = {}
+                    st["last_user_ts_by_umo"] = activity
+                activity[str(umo)] = time.time()
+                # 只保留最近 128 个 UMO，避免长期运行状态文件无限增长。
+                if len(activity) > 128:
+                    for old_umo, _ts in sorted(
+                            activity.items(), key=lambda item: float(item[1] or 0))[:len(activity) - 128]:
+                        activity.pop(old_umo, None)
+                # 旧字段仅用于向后兼容；读取时必须匹配 last_user_umo 才会采用。
+                st["last_user_ts"] = activity[str(umo)]
                 st["last_user_umo"] = str(umo)
                 self._wake_state_save()
             except Exception:
@@ -2829,52 +2883,34 @@ class PrivateMemoryBridge(Star):
 
     @staticmethod
     def _nontext_row_ids(conn):
-        """找出正文是「纯非 text 块列表」的脏记录 id（旧版 _plain_text 的遗留产物）。"""
+        """只识别可完整解析、且全部由 think/tool 块组成的旧版脏记录。
+
+        图片、音频、视频、未知类型、混合正文以及截断后无法完整解析的列表一律保留。
+        """
+        import ast as _ast
+
+        allowed_types = {"think", "tool", "tool_use", "tool_call", "function_call"}
         ids = []
-        for row_id, text in conn.execute(
-                "SELECT id, text FROM messages WHERE text LIKE '[%'"):
+        rows = conn.execute("SELECT id, text FROM messages WHERE text LIKE '[%'")
+        for row_id, text in rows:
             raw = str(text or "").strip()
-            if not raw.startswith("["):
-                continue
-            if not raw.endswith("]"):
-                # 被 text[:2000] 截断的纯 think 列表：只在能确认没有 text 块时算脏记录。
-                if ("think" in raw
-                        and "'type': 'text'" not in raw
-                        and '"type": "text"' not in raw):
-                    ids.append(row_id)
+            if not raw.startswith("[") or not raw.endswith("]"):
                 continue
             try:
-                import ast as _ast
                 parsed = _ast.literal_eval(raw)
             except Exception:
                 try:
                     parsed = json.loads(raw)
                 except Exception:
-                    # 被 text[:2000] 截断的 think 列表：字面量不完整无法解析。
-                    # 只在能确认是纯 think（没有 text 块标记）时按脏记录处理。
-                    if (raw.startswith("[") and "think" in raw
-                            and "'type': 'text'" not in raw
-                            and '"type": "text"' not in raw):
-                        ids.append(row_id)
+                    # 不删除被 text[:2000] 截断的列表：无法证明后半段没有正文。
                     continue
             if not isinstance(parsed, list) or not parsed:
                 continue
-            has_text = False
-            for item in parsed:
-                if isinstance(item, str):
-                    if item.strip():
-                        has_text = True
-                        break
-                    continue
-                if not isinstance(item, dict):
-                    continue
-                kind = item.get("type")
-                if kind is not None and str(kind).lower() != "text":
-                    continue
-                if str(item.get("text") or item.get("content") or "").strip():
-                    has_text = True
-                    break
-            if not has_text:
+            if all(
+                isinstance(item, dict)
+                and str(item.get("type") or "").strip().lower() in allowed_types
+                for item in parsed
+            ):
                 ids.append(row_id)
         return ids
 

@@ -58,7 +58,7 @@ def check(name, ok, extra=""):
 
 def make_plugin(cfg):
     p = mod.PrivateMemoryBridge.__new__(mod.PrivateMemoryBridge)
-    p.config = dict(cfg)
+    p.config = {"self_wake_umo": "default:FriendMessage:1", **dict(cfg)}
     p._wake_cache = None
     p._wake_task = None
     p._local_state_lock = __import__("threading").RLock()
@@ -178,9 +178,9 @@ p = make_plugin({"self_wake_enabled": True, "self_wake_mode": "model",
                  "self_wake_words": "", "self_wake_interval_min": 60,
                  "self_wake_idle_min": 0, "self_wake_quiet_hours": "",
                  "self_wake_max_chars": 200, "self_wake_detail": False})
-out = run(p._wake_schedule(25, "半小时后见", "umo-x"))
+out = run(p._wake_schedule(25, "半小时后见", "default:FriendMessage:1"))
 check("tool schedules", json.loads(out).get("ok") is True and p._wake_state().get("pending_text") == "半小时后见", out)
-p._wake_target_umo = lambda: _coro("umo-y")
+p._wake_target_umo = lambda: _coro("default:FriendMessage:1")
 r = run(p._wake_tick(force=True))
 check("pending text used", r.get("text") == "半小时后见", str(r))
 check("pending cleared", p._wake_state().get("pending_text", "") == "")

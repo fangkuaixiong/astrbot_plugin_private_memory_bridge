@@ -251,5 +251,35 @@ finally:
     except OSError:
         pass
 
+
+# --- 15. 清理只识别可确认的 think/tool 列表，不误删多媒体/未知/混合内容 ---
+fd, db_path = tempfile.mkstemp(suffix=".db")
+os.close(fd)
+try:
+    import sqlite3
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, text TEXT)")
+    conn.executemany("INSERT INTO messages(id,text) VALUES(?,?)", [
+        (1, "[{'type': 'think', 'think': '内部思考'}]"),
+        (2, "[{'type': 'tool_use', 'name': 'lookup'}]"),
+        (3, "[{'type': 'think', 'think': 'x'}, {'type': 'text', 'text': '正文'}]"),
+        (4, "[{'type': 'image', 'url': 'local://image'}]"),
+        (5, "[{'type': 'audio', 'url': 'local://audio'}]"),
+        (6, "[{'type': 'custom_block', 'content': 'unknown'}]"),
+        (7, "[{'type': 'think', 'think': 'truncated'}"),
+        (8, "['plain item']"),
+    ])
+    conn.commit()
+    got = mod.PrivateMemoryBridge._nontext_row_ids(conn)
+    conn.close()
+    ok = got == [1, 2]
+    print(f"[{'PASS' if ok else 'FAIL'}] cleanup only exact think/tool lists: {got}")
+    fails += not ok
+finally:
+    try:
+        os.remove(db_path)
+    except OSError:
+        pass
+
 print(f"SUMMARY fails={fails}")
 sys.exit(1 if fails else 0)
