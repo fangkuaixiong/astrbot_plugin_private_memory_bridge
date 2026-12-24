@@ -97,6 +97,7 @@ def run(coro):
 # 1. 配置位置：第三行起是自我唤醒
 keys = list(schema.keys())
 check("config order starts with preset/enabled", keys[:2] == ["config_preset", "enabled"], str(keys[:4]))
+check("force-send switch defaults off", schema.get("self_wake_force_send", {}).get("default") is False)
 wake_keys = [k for k in keys if k.startswith("self_wake_")]
 check("self_wake fields right after enabled", keys[2:2 + len(wake_keys)] == wake_keys, str(keys[2:2 + len(wake_keys)]))
 check("self_wake field count >= 10", len(wake_keys) >= 10, str(len(wake_keys)))
@@ -110,6 +111,14 @@ check("webui wake panel tab", 'data-p="wake"' in index_html and 'id="wake"' in i
 check("webui wake status api", "apiGet(\"wake_status\")" in app_js and "apiPost(\"wake_now\"" in app_js)
 check("webui immediate button", "btnWakeNow" in index_html and "btnWakeRefresh" in index_html)
 check("webui detail label", "详细唤醒（带上最近记忆）" in app_js)
+pos_idle = app_js.find('field("沉默多久才允许唤醒（分钟）"')
+pos_force_send = app_js.find('field("唤醒时强制发送消息（默认关）"')
+pos_words = app_js.find('field("自定义唤醒词（逗号/换行分隔）"')
+check("WebUI force-send switch is below idle threshold and above wake words",
+      0 < pos_idle < pos_force_send < pos_words)
+check("WebUI force-send switch is saved as boolean",
+      '"self_wake_force_send"].includes(el.dataset.k)' in app_js)
+check("WebUI status exposes send policy", '"发送策略"' in app_js)
 check("WebUI no longer says custom words bypass the model",
       "直接发送词句，不调用模型" not in app_js and "直接发送词句，不调用模型" not in index_html)
 
@@ -288,6 +297,59 @@ p = make_plugin({"self_wake_enabled": True, "self_wake_mode": "plugin",
 p._wake_model = lambda prompt, umo: _coro('{"text": "模型没有明确决定", "next_minutes": 30}')
 r = run(p._wake_tick())
 check("missing should_wake defaults to silence", r.get("skipped") == "model_declined" and not r.get("ok"), str(r))
+
+# Force-send setting defaults off and, when enabled, overrides model silence for automatic wakes.
+p = make_plugin({"self_wake_enabled": True, "self_wake_mode": "plugin",
+                 "self_wake_words": "在吗", "self_wake_interval_min": 60,
+                 "self_wake_idle_min": 0, "self_wake_quiet_hours": "",
+                 "self_wake_max_chars": 200, "self_wake_detail": False})
+p._wake_model = lambda prompt, umo: _coro('{"should_wake": false, "text": "", "next_minutes": 50}')
+r = run(p._wake_tick())
+check("force-send default off respects model silence", r.get("skipped") == "model_declined" and not r.get("ok"), str(r))
+
+for mode in ("plugin", "model", "both"):
+    p = make_plugin({"self_wake_enabled": True, "self_wake_mode": mode,
+                     "self_wake_force_send": True, "self_wake_words": "在吗",
+                     "self_wake_interval_min": 60, "self_wake_idle_min": 0,
+                     "self_wake_quiet_hours": "", "self_wake_max_chars": 200,
+                     "self_wake_detail": False})
+    prompt_seen = {}
+    async def forced_decline(prompt, umo):
+        prompt_seen["prompt"] = prompt
+        return '{"should_wake": false, "text": "", "next_minutes": 50}'
+    p._wake_model = forced_decline
+    sent = []
+    async def capture_send(text, umo):
+        sent.append((text, umo))
+        return True, ""
+    p._wake_send = capture_send
+    r = run(p._wake_tick())
+    check(f"{mode} force-send overrides model silence", r.get("ok") and bool(sent), str(r))
+    check(f"{mode} force-send prompt tells model to send", "必须向主人发送一条消息" in prompt_seen.get("prompt", ""))
+
+# Forced-send still guarantees a message when the model output is empty or invalid.
+p = make_plugin({"self_wake_enabled": True, "self_wake_mode": "plugin",
+                 "self_wake_force_send": True, "self_wake_words": "",
+                 "self_wake_interval_min": 60, "self_wake_idle_min": 0,
+                 "self_wake_quiet_hours": "", "self_wake_max_chars": 200,
+                 "self_wake_detail": False})
+p._wake_model = lambda prompt, umo: _coro("")
+sent = []
+async def capture_fallback(text, umo):
+    sent.append((text, umo))
+    return True, ""
+p._wake_send = capture_fallback
+r = run(p._wake_tick())
+check("force-send falls back when model output is invalid", r.get("ok") and bool(sent) and sent[0][0], str(r))
+check("force-send fallback text is natural", sent[0][0] == "我来找你聊聊天。" if sent else False, repr(sent))
+
+# Force-send does not bypass idle/quiet/due safety gates.
+p = make_plugin({"self_wake_enabled": True, "self_wake_mode": "plugin",
+                 "self_wake_force_send": True, "self_wake_idle_min": 20,
+                 "self_wake_quiet_hours": "", "self_wake_interval_min": 60})
+p._wake_last_user_ts = lambda umo, conv="": time.time()
+r = run(p._wake_tick())
+check("force-send does not bypass silence threshold", r.get("skipped") == "idle", str(r))
 
 # Manual wake overrides a model decline.
 p = make_plugin({"self_wake_enabled": True, "self_wake_mode": "plugin",

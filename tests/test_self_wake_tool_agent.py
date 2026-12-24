@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""v1.5.16 自我唤醒工具授权/Agent 循环测试。"""
+"""v1.5.17 自我唤醒工具授权/Agent 循环测试。"""
 import asyncio
 import importlib.util
 import json

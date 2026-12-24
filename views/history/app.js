@@ -140,7 +140,7 @@ function detectPreset() {
   if (changed) cur.value = "custom";
 }
 
-function field(label, key, type, value, opts) {
+function field(label, key, type, value, opts, hint) {
   if (type === "select") {
     const options = (opts || []).map((o) => {
       const boolLabel = (o === true || o === "true" || o === "1") ? "开" : (o === false || o === "false" || o === "0") ? "关" : "";
@@ -157,7 +157,7 @@ function field(label, key, type, value, opts) {
     return `<div class="field switch-field"><label for="switch-${key}">${label}</label>` +
       `<label class="switch-control" aria-label="${label}"><input id="switch-${key}" data-k="${key}" type="checkbox" ${checked ? "checked" : ""}>` +
       `<span class="switch-slider" aria-hidden="true"></span><span class="switch-state">${checked ? "开" : "关"}</span></label>` +
-      `<div class="field-hint">唤醒时由模型决定是否开口；自定义唤醒词仅供参考，不会绕过模型直接发送。</div></div>`;
+      `<div class="field-hint">${esc(hint || (key === "self_wake_tools_enabled" ? "开启后允许唤醒 Agent 调用记忆心自身工具；不会开放其他插件工具。" : "唤醒设置开关。"))}</div></div>`;
   }
   return `<div class="field"><label>${label}</label><input data-k="${key}" type="${type}" value="${esc(value == null ? "" : value)}"></div>`;
 }
@@ -179,6 +179,7 @@ async function loadConfig() {
             ["plugin", "model", "both"]),
       field("自定义唤醒间隔（分钟）", "self_wake_interval_min", "number", config.self_wake_interval_min),
       field("沉默多久才允许唤醒（分钟）", "self_wake_idle_min", "number", config.self_wake_idle_min),
+      field("唤醒时强制发送消息（默认关）", "self_wake_force_send", "switch", config.self_wake_force_send === true, null, "关闭：由模型自主决定是否给你发消息；开启：只要唤醒条件满足，就必须给目标用户发送一条消息。模型负责生成内容；模型无有效输出时会使用唤醒词或简短兜底消息。手动立即唤醒始终强制发送。"),
       field("自定义唤醒词（逗号/换行分隔）", "self_wake_words", "textarea", config.self_wake_words),
       field("自我唤醒时允许使用记忆心工具（默认开）", "self_wake_tools_enabled", "switch", config.self_wake_tools_enabled !== false),
       field("自我唤醒用模型（留空=当前会话）", "self_wake_model_id", "text", config.self_wake_model_id),
@@ -228,13 +229,13 @@ async function loadConfig() {
     // 档位切换: 填入预设值; 手改档位内任一字段: 自动变自定义
     const presetSel = form.querySelector('[data-k="config_preset"]');
     if (presetSel) presetSel.addEventListener("change", () => applyPreset(presetSel.value));
-    const wakeToolsSwitch = form.querySelector('[data-k="self_wake_tools_enabled"]');
-    if (wakeToolsSwitch) {
-      wakeToolsSwitch.addEventListener("change", () => {
-        const state = wakeToolsSwitch.parentElement.querySelector(".switch-state");
-        if (state) state.textContent = wakeToolsSwitch.checked ? "开" : "关";
+    ["self_wake_tools_enabled", "self_wake_force_send"].forEach((key) => {
+      const sw = form.querySelector('[data-k="' + key + '"]');
+      if (sw) sw.addEventListener("change", () => {
+        const state = sw.parentElement.querySelector(".switch-state");
+        if (state) state.textContent = sw.checked ? "开" : "关";
       });
-    }
+    });
     PRESET_KEYS.forEach((k) => {
       const el = form.querySelector('[data-k="' + k + '"]');
       if (el) el.addEventListener("change", detectPreset);
@@ -343,7 +344,7 @@ async function saveConfig() {
          "self_wake_interval_min", "self_wake_idle_min", "self_wake_max_chars", "self_wake_timeout"].includes(el.dataset.k)) {
       v = Number(v);
     }
-    if (["local_history_enabled", "debug_logging", "enabled", "experimental_enabled", "singleflight_enabled", "adaptive_recall_enabled", "context_snapshot_enabled", "import_text_only", "self_wake_enabled", "self_wake_detail", "self_wake_tools_enabled"].includes(el.dataset.k)) {
+    if (["local_history_enabled", "debug_logging", "enabled", "experimental_enabled", "singleflight_enabled", "adaptive_recall_enabled", "context_snapshot_enabled", "import_text_only", "self_wake_enabled", "self_wake_detail", "self_wake_tools_enabled", "self_wake_force_send"].includes(el.dataset.k)) {
       v = el.type === "checkbox" ? el.checked : (v === true || v === "true" || v === "1");
     }
     body[el.dataset.k] = v;
@@ -382,6 +383,7 @@ async function loadWakeStatus() {
       ["模型建议间隔", (d.history && d.history.length && d.history[d.history.length - 1].planned_minutes)
         ? d.history[d.history.length - 1].planned_minutes + " 分钟（上次模型决定）" : "暂无"],
       ["沉默门槛", (c.self_wake_idle_min ?? 20) + " 分钟"],
+      ["发送策略", c.self_wake_force_send ? "强制发送（唤醒条件满足后必须发送）" : "模型自主决定是否发送"],
       ["免打扰", c.self_wake_quiet_hours || "不限", d.quiet_hours_now ? "现在处于免打扰，剩 " + fmtDur(d.quiet_left_seconds) : ""],
       ["详细唤醒", c.self_wake_detail ? "开（带最近记忆）" : "关"],
       ["记忆心工具权限", c.self_wake_tools_enabled !== false ? (d.tool_agent_ready ? "已开启（工具上下文就绪）" : "已开启（等待目标私聊消息建立上下文）") : "已关闭"],
