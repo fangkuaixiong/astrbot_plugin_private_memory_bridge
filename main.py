@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.5.11
+"""记忆心 v1.5.12
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -33,9 +33,20 @@ try:
     from astrbot.api.web import request as _web_request
 except Exception:
     _web_request = None
+try:
+    from astrbot.api.event import MessageChain
+    from astrbot.api.message_components import Plain
+except Exception:
+    MessageChain = None
+    Plain = None
+
+_WAKE_TOOL_DECORATOR = getattr(filter, "llm_tool", None)
+if _WAKE_TOOL_DECORATOR is None:
+    def _WAKE_TOOL_DECORATOR(*args, **kwargs):
+        return lambda f: f
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.5.11"
+_VERSION = "1.5.12"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 
 # 无记忆注入时给模型的状态说明（说清状态 + 行为边界，不诱导编造）
@@ -489,6 +500,9 @@ class PrivateMemoryBridge(Star):
         self._last_write_ids = {}
         self._last_repaired = 0
         self._last_import_stats = {}
+        # 自我唤醒：状态持久化到插件数据目录，循环任务与模型刷新任务同生命周期
+        self._wake_cache = None
+        self._wake_task = None
         # 跨轮关键词复用: umo -> (keywords, timestamp); 仅缓存关键词, 不缓存注入文本
         self._last_recall = {}
         self._local_state_lock = threading.RLock()
@@ -506,6 +520,10 @@ class PrivateMemoryBridge(Star):
         self._model_refresh_task = None
         try:
             self._model_refresh_task = asyncio.create_task(self._auto_refresh_models())
+        except Exception:
+            pass
+        try:
+            self._wake_task = asyncio.create_task(self._wake_loop())
         except Exception:
             pass
         # 注册 WebUI API
@@ -531,6 +549,12 @@ class PrivateMemoryBridge(Star):
                 )
                 context.register_web_api(
                     f"/{_PLUGIN_NAME}/cleanup_nonthink", self.api_cleanup_nonthink, ["POST"], "清理纯思考块脏记录"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/wake_status", self.api_wake_status, ["GET"], "自我唤醒状态"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/wake_now", self.api_wake_now, ["POST"], "立即自我唤醒"
                 )
                 logger.info("[private-memory-bridge] WebUI 已注册")
         except Exception as exc:
@@ -1539,6 +1563,514 @@ class PrivateMemoryBridge(Star):
             "scanned_conversations": len(selected),
         }
 
+    # ---------------- 自我唤醒 ----------------
+    def _wake_state_path(self):
+        base = self._local_base_dir()
+        if not base:
+            return None
+        return os.path.join(os.path.dirname(base), "self_wake_state.json")
+
+    def _wake_state(self):
+        if self._wake_cache is not None:
+            return self._wake_cache
+        path = self._wake_state_path()
+        state = {"last_wake_ts": 0.0, "next_wake_ts": 0.0, "word_index": 0,
+                 "history": [], "last_user_ts": 0.0}
+        if path:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    loaded = json.load(f) or {}
+                if isinstance(loaded, dict):
+                    state.update(loaded)
+            except Exception:
+                pass
+        if not isinstance(state.get("history"), list):
+            state["history"] = []
+        self._wake_cache = state
+        return state
+
+    def _wake_state_save(self):
+        path = self._wake_state_path()
+        if not path:
+            return
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self._wake_state(), f, ensure_ascii=False)
+            os.replace(tmp, path)
+        except Exception as exc:
+            logger.debug("[private-memory-bridge] 自我唤醒状态保存失败: %s", exc)
+
+    def _wake_num(self, key, default, lo, hi):
+        try:
+            return max(lo, min(hi, float(self._cfg(key, default))))
+        except (TypeError, ValueError):
+            return float(default)
+
+    def _wake_words(self):
+        raw = str(self._cfg("self_wake_words", "") or "")
+        return [x.strip() for x in re.split(r"[,，、\n]+", raw) if x.strip()]
+
+    def _wake_quiet(self, now):
+        """返回 (是否在免打扰, 距离结束秒数)。"""
+        raw = str(self._cfg("self_wake_quiet_hours", "") or "").strip()
+        if not raw or "-" not in raw:
+            return False, 0
+        try:
+            a, b = raw.split("-", 1)
+            ha, ma = (int(x) for x in a.strip().split(":"))
+            hb, mb = (int(x) for x in b.strip().split(":"))
+            start, end = ha * 60 + ma, hb * 60 + mb
+        except Exception:
+            return False, 0
+        lt = time.localtime(now)
+        cur = lt.tm_hour * 60 + lt.tm_min
+        in_quiet = (start <= cur < end) if start < end else (cur >= start or cur < end)
+        if not in_quiet:
+            return False, 0
+        target = end if start < end or cur >= start else start
+        wait = ((target - cur) % (24 * 60)) * 60
+        return True, max(60, wait)
+
+    async def _wake_target_umo(self):
+        fixed = str(self._cfg("self_wake_umo", "") or "").strip()
+        if fixed:
+            return fixed
+        manager = self._conversation_manager()
+        if manager is None:
+            return ""
+        try:
+            try:
+                convs = await manager.get_conversations()
+            except TypeError:
+                convs = await manager.get_conversations()
+            best, best_ts = "", 0.0
+            for conv in convs or []:
+                umo = str(_field(conv, "unified_msg_origin")
+                          or _field(conv, "umo") or _field(conv, "user_id") or "")
+                if not umo or "GroupMessage" in umo:
+                    continue
+                ts = _event_ts(_field(conv, "updated_at") or _field(conv, "create_time") or 0)
+                if ts > best_ts:
+                    best, best_ts = umo, ts
+            if best:
+                return best
+            return str(self._wake_state().get("last_user_umo") or "")
+        except Exception as exc:
+            logger.debug("[private-memory-bridge] 自我唤醒目标读取失败: %s", exc)
+        return ""
+
+    def _wake_last_user_ts(self, umo, conv=""):
+        state_ts = float(self._wake_state().get("last_user_ts", 0) or 0)
+        conn = self._local_db(umo)
+        if conn is None:
+            return 0.0
+        try:
+            if conv:
+                row = conn.execute(
+                    "SELECT max(ts) FROM messages WHERE role='user' AND ts>0 AND conversation_id=?",
+                    (str(conv),),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT max(ts) FROM messages WHERE role='user' AND ts>0"
+                ).fetchone()
+            return max(state_ts, float(row[0] or 0))
+        except Exception:
+            return state_ts
+        finally:
+            conn.close()
+
+    def _wake_detail_text(self, umo, conv):
+        """详细模式：最近几轮对话 + 最近记住的事实。"""
+        lines = []
+        try:
+            recent = self._local_recent(umo, conv, rounds=6, max_chars=600)
+            for role, text in recent:
+                lines.append(("用户：" if role == "user" else "助手：") + str(text)[:120])
+        except Exception:
+            pass
+        try:
+            facts = self._fact_list(5, umo)
+            for f, _v in facts:
+                lines.append("记着的事：" + str(f)[:120])
+        except Exception:
+            pass
+        return "\n".join(lines[-12:])[:1200]
+
+    async def _wake_provider(self, umo):
+        custom = str(self._cfg("self_wake_model_id", "") or "").strip()
+        if custom:
+            for getter in (getattr(self.context, "get_provider_by_id", None),
+                           getattr(getattr(self.context, "provider_manager", None),
+                                   "get_provider_by_id", None)):
+                if callable(getter):
+                    try:
+                        prov = await getter(custom)
+                        if prov is not None:
+                            return prov
+                    except Exception:
+                        pass
+        try:
+            getter = getattr(self.context, "get_using_provider_async", None)
+            if callable(getter):
+                return await getter(umo or None)
+        except Exception:
+            pass
+        return None
+
+    async def _wake_model(self, prompt, umo):
+        provider = await self._wake_provider(umo)
+        if provider is None:
+            return ""
+        timeout = self._wake_num("self_wake_timeout", 8, 1, 60)
+        try:
+            resp = await asyncio.wait_for(provider.text_chat(prompt=prompt), timeout=timeout)
+            return str(getattr(resp, "completion_text", "") or resp or "").strip()
+        except Exception as exc:
+            logger.debug("[private-memory-bridge] 自我唤醒模型调用失败: %s", exc)
+            return ""
+
+    @staticmethod
+    def _wake_json(raw):
+        start = raw.find("{")
+        if start < 0:
+            return {}
+        try:
+            obj, _ = json.JSONDecoder().raw_decode(raw[start:])
+            return obj if isinstance(obj, dict) else {}
+        except Exception:
+            return {}
+
+    async def _wake_compose(self, umo, conv, force=False):
+        """生成开场白；返回 (文本, 模型建议的下次分钟数, 是否开口)。"""
+        mode = str(self._cfg("self_wake_mode", "plugin") or "plugin").strip().lower()
+        words = self._wake_words()
+        detail = bool(self._cfg("self_wake_detail", False))
+        interval = self._wake_num("self_wake_interval_min", 60, 1, 1440)
+        max_chars = int(self._wake_num("self_wake_max_chars", 200, 20, 2000))
+        state = self._wake_state()
+        word = ""
+        if words:
+            idx = int(state.get("word_index", 0) or 0) % len(words)
+            word = words[idx]
+        pending = str(state.get("pending_text") or "").strip()
+        if pending:
+            state["pending_text"] = ""
+            return pending[:max_chars], interval, True
+        pending_umo = str(state.get("pending_umo") or "").strip()
+        if pending_umo:
+            state["pending_umo"] = ""
+
+        if mode == "plugin" and word:
+            return word[:max_chars], interval, True
+        if mode == "plugin":
+            # 没填唤醒词：让模型写一句开场白，时间仍由插件定
+            prompt = ("你现在想主动找一直陪你聊天的人说一句话。"
+                      "只输出这句口语化的中文开场白，不超过40字，不要解释、不要引号、不要用括号写动作。")
+            if detail:
+                ctx = self._wake_detail_text(umo, conv)
+                if ctx:
+                    prompt += "\n最近的聊天和记住的事：\n" + ctx + "\n开场白要接得上这些事。"
+            text = await self._wake_model(prompt, umo)
+            return (text or word or "在吗，想跟你说句话")[:max_chars], interval, True
+
+        # model / both：由模型决定要不要开口、说什么、隔多久再来
+        prompt = (
+            "你是陪伴角色，现在可以主动找对方说一句话。请判断此刻是否适合开口，"
+            "并严格只输出一个 JSON 对象："
+            '{"should_wake": true或false, "text": "不超过40字的口语化中文开场白", '
+            '"next_minutes": 1到1440的数字}。\n'
+            "规则：没有话想说就 should_wake=false；text 不要解释、不要引号、不要括号动作；"
+            "next_minutes 是下次再考虑开口的间隔分钟数。\n"
+        )
+        if word:
+            prompt += "优先使用这句唤醒词（可自然改写）：" + word + "\n"
+        if detail:
+            ctx = self._wake_detail_text(umo, conv)
+            if ctx:
+                prompt += "最近的聊天和记住的事：\n" + ctx + "\n开场白要接得上这些事。\n"
+        if force:
+            prompt += "这一次是用户手动要求立即唤醒，should_wake 必须为 true。\n"
+        raw = await self._wake_model(prompt, umo)
+        obj = self._wake_json(raw)
+        should = bool(obj.get("should_wake", True)) or force
+        text = str(obj.get("text") or "").strip() or word
+        try:
+            nxt = float(obj.get("next_minutes") or interval)
+        except (TypeError, ValueError):
+            nxt = interval
+        nxt = max(1.0, min(1440.0, nxt))
+        if not should:
+            return "", nxt, False
+        return (text or "在吗，想跟你说句话")[:max_chars], nxt, True
+
+    async def _wake_send(self, text, umo):
+        if MessageChain is None or Plain is None:
+            return False, "MessageChain/Plain 不可用"
+        try:
+            ok = await asyncio.wait_for(
+                self.context.send_message(umo, MessageChain([Plain(text)])), timeout=15
+            )
+            return bool(ok), ""
+        except Exception as exc:
+            return False, str(exc)
+
+    def _wake_record(self, state, umo, text, mode, ok, err="", planned=0.0):
+        state["history"].append({
+            "ts": time.time(), "umo": umo, "text": text[:120], "mode": mode,
+            "ok": bool(ok), "error": err[:120], "planned_minutes": planned,
+        })
+        state["history"] = state["history"][-30:]
+        self._wake_state_save()
+
+    async def _wake_tick(self, force=False):
+        if not self._cfg("self_wake_enabled", False):
+            return {"ok": False, "skipped": "disabled"}
+        if MessageChain is None or Plain is None:
+            return {"ok": False, "skipped": "send_api_unavailable"}
+        now = time.time()
+        state = self._wake_state()
+        mode = str(self._cfg("self_wake_mode", "plugin") or "plugin").strip().lower()
+        interval = self._wake_num("self_wake_interval_min", 60, 1, 1440)
+        idle_min = self._wake_num("self_wake_idle_min", 20, 0, 1440)
+
+        quiet, quiet_wait = self._wake_quiet(now)
+        if quiet and not force:
+            state["next_wake_ts"] = now + quiet_wait
+            self._wake_state_save()
+            return {"ok": False, "skipped": "quiet_hours", "next_in": quiet_wait}
+
+        umo = str(state.get("pending_umo") or "").strip() or await self._wake_target_umo()
+        if not umo:
+            state["next_wake_ts"] = now + 60
+            self._wake_state_save()
+            return {"ok": False, "skipped": "no_target"}
+
+        conv = ""
+        try:
+            conv = await self._current_conversation_id(umo)
+        except Exception:
+            pass
+        last_user = self._wake_last_user_ts(umo, conv)
+        if not force and idle_min > 0 and last_user > 0 and now - last_user < idle_min * 60:
+            state["next_wake_ts"] = last_user + idle_min * 60
+            self._wake_state_save()
+            return {"ok": False, "skipped": "idle"}
+
+        due = float(state.get("next_wake_ts", 0) or 0)
+        if not force and due > now:
+            return {"ok": False, "skipped": "not_due", "next_in": due - now}
+        # 状态为空（首次开启）时给一个最小观察期，避免插件刚加载就发消息
+        if not force and not due and last_user > 0 and now - last_user < min(60, idle_min * 60):
+            state["next_wake_ts"] = now + 60
+            self._wake_state_save()
+            return {"ok": False, "skipped": "warmup"}
+
+        text, nxt, speak = await self._wake_compose(umo, conv, force=force)
+        state["pending_umo"] = ""
+        state["next_wake_ts"] = now + nxt * 60
+        if not speak:
+            self._wake_state_save()
+            self._wake_record(state, umo, "", mode, False, "model_declined", nxt)
+            return {"ok": False, "skipped": "model_declined", "next_in": nxt * 60}
+        if not text:
+            state["next_wake_ts"] = now + min(60, interval * 60)
+            self._wake_state_save()
+            return {"ok": False, "skipped": "empty_text"}
+
+        ok, err = await self._wake_send(text, umo)
+        state["last_wake_ts"] = now if ok else float(state.get("last_wake_ts", 0) or 0)
+        words = self._wake_words()
+        if words:
+            state["word_index"] = (int(state.get("word_index", 0) or 0) + 1) % len(words)
+        self._wake_record(state, umo, text, mode, ok, err, nxt)
+        if ok and conv:
+            try:
+                await asyncio.get_running_loop().run_in_executor(
+                    None, self._local_write, umo, conv, "assistant", text
+                )
+            except Exception:
+                pass
+        if self._diag():
+            logger.info("[pmb-diag] 自我唤醒 mode=%s ok=%s text=%r next=%.1fmin",
+                        mode, ok, text[:40], nxt)
+        return {"ok": ok, "umo": umo, "text": text, "mode": mode,
+                "next_in": nxt * 60, "error": err}
+
+    async def _wake_loop(self):
+        """轻量轮询：20 秒看一次是否到点，配置关闭时也保持低成本空转。"""
+        while True:
+            try:
+                await asyncio.sleep(20)
+                if self._cfg("self_wake_enabled", False):
+                    await self._wake_tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("[private-memory-bridge] 自我唤醒循环异常: %s", exc)
+                await asyncio.sleep(30)
+
+    async def _wake_schedule(self, minutes=60, text="", umo=""):
+        """模型给自己安排下一次唤醒；返回给工具看的 JSON 字符串。"""
+        if not self._cfg("self_wake_enabled", False):
+            return json.dumps({"ok": False, "error": "自我唤醒未开启"}, ensure_ascii=False)
+        try:
+            minutes = max(1.0, min(1440.0, float(minutes or 60)))
+        except (TypeError, ValueError):
+            minutes = 60.0
+        state = self._wake_state()
+        state["next_wake_ts"] = time.time() + minutes * 60
+        if text:
+            state["pending_text"] = str(text)[:200]
+        if umo:
+            state["pending_umo"] = str(umo)
+        self._wake_state_save()
+        return json.dumps({"ok": True, "next_minutes": minutes,
+                           "message": f"已安排 {minutes:.0f} 分钟后唤醒"}, ensure_ascii=False)
+
+    async def api_wake_status(self, umo: str = ""):
+        """自我唤醒详细状态：配置、时间、最近记录。"""
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            state = self._wake_state()
+            now = time.time()
+            cfg_keys = ["self_wake_enabled", "self_wake_mode", "self_wake_interval_min",
+                        "self_wake_idle_min", "self_wake_words", "self_wake_model_id",
+                        "self_wake_umo", "self_wake_quiet_hours", "self_wake_max_chars",
+                        "self_wake_timeout", "self_wake_detail"]
+            cfg = {k: self._cfg(k, None) for k in cfg_keys}
+            target = str(self._cfg("self_wake_umo", "") or "")
+            if not target:
+                target = await self._wake_target_umo()
+            conv = await self._current_conversation_id(target) if target else ""
+            last_user = self._wake_last_user_ts(target, conv) if target else 0.0
+            quiet, quiet_wait = self._wake_quiet(now)
+            return {
+                "ok": True, "version": _VERSION,
+                "now": now, "enabled": bool(self._cfg("self_wake_enabled", False)),
+                "config": cfg, "target_umo": target, "conversation_id": conv,
+                "last_wake_ts": float(state.get("last_wake_ts", 0) or 0),
+                "next_wake_ts": float(state.get("next_wake_ts", 0) or 0),
+                "next_in_seconds": max(0, float(state.get("next_wake_ts", 0) or 0) - now),
+                "last_user_ts": last_user,
+                "idle_left_seconds": max(0, self._wake_num("self_wake_idle_min", 20, 0, 1440) * 60 - (now - last_user)) if last_user else 0,
+                "quiet_hours_now": quiet, "quiet_left_seconds": quiet_wait,
+                "wake_words": self._wake_words(),
+                "word_index": int(state.get("word_index", 0) or 0),
+                "history": list(state.get("history", []))[-20:],
+                "task_alive": bool(self._wake_task and not self._wake_task.done()),
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def api_wake_now(self, payload=None):
+        """WebUI 立即唤醒按钮。"""
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            result = await self._wake_tick(force=True)
+            return {"ok": bool(result.get("ok")), **result}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    @_WAKE_TOOL_DECORATOR(name="self_wake")
+    async def self_wake_tool(self, event: AstrMessageEvent, **kwargs):
+        """给自己安排一次主动唤醒，或立刻说一句话。
+
+        只在自我唤醒开启时有效；可以只定时间，也可以同时带上想说的话。
+
+        Args:
+            minutes(number): 隔多少分钟后再来找我，1-1440，默认 60。
+            text(string): 到时候想说的话，可选；留空由我自己决定。
+            umo(string): 要唤醒的私聊会话 UMO，可选；留空用最近活跃的私聊。
+        """
+        minutes = kwargs.get("minutes", 60)
+        text = str(kwargs.get("text") or "").strip()
+        umo = str(kwargs.get("umo") or "").strip()
+        if text and str(kwargs.get("now") or "").lower() in ("1", "true", "yes", "on"):
+            state = self._wake_state()
+            state["pending_text"] = text[:200]
+            self._wake_state_save()
+            res = await self._wake_tick(force=True)
+            return json.dumps({"ok": bool(res.get("ok")), "sent": text[:80],
+                               "detail": res}, ensure_ascii=False)
+        return await self._wake_schedule(minutes, text, umo)
+
+    @filter.command("自我唤醒")
+    async def cmd_self_wake(self, event: AstrMessageEvent):
+        """查看/管理自我唤醒：/自我唤醒 [状态|开|关|现在|时间 分钟|词 内容]"""
+        raw = str(getattr(event, "message_str", "") or "").strip()
+        parts = raw.split(maxsplit=1)
+        arg = parts[1].strip() if len(parts) >= 2 else ""
+        if arg.startswith("/"):
+            arg = arg[1:].strip()
+        cmd, _, rest = arg.partition(" ")
+        cmd, rest = cmd.strip(), rest.strip()
+        cfg = getattr(self, "config", None)
+        if cmd in ("开", "on", "开启"):
+            if cfg is None:
+                yield event.plain_result("配置对象不可用")
+                return
+            cfg["self_wake_enabled"] = True
+            self._persist_config(cfg)
+            self._wake_state()["next_wake_ts"] = 0.0
+            self._wake_state_save()
+            yield event.plain_result("自我唤醒已开启")
+            return
+        if cmd in ("关", "off", "关闭"):
+            if cfg is None:
+                yield event.plain_result("配置对象不可用")
+                return
+            cfg["self_wake_enabled"] = False
+            self._persist_config(cfg)
+            yield event.plain_result("自我唤醒已关闭")
+            return
+        if cmd in ("现在", "now", "立即"):
+            res = await self._wake_tick(force=True)
+            yield event.plain_result("已唤醒：" + res.get("text", "")[:80] if res.get("ok")
+                                    else "唤醒未执行：" + str(res.get("skipped") or res.get("error") or "未知"))
+            return
+        if cmd in ("时间", "interval"):
+            try:
+                n = max(1, min(1440, int(float(rest or 60))))
+            except (TypeError, ValueError):
+                yield event.plain_result("用法：/自我唤醒 时间 60")
+                return
+            if cfg is None:
+                yield event.plain_result("配置对象不可用")
+                return
+            cfg["self_wake_interval_min"] = n
+            self._persist_config(cfg)
+            self._wake_state()["next_wake_ts"] = time.time() + n * 60
+            self._wake_state_save()
+            yield event.plain_result(f"唤醒间隔已改为 {n} 分钟")
+            return
+        if cmd in ("词", "words"):
+            if cfg is None:
+                yield event.plain_result("配置对象不可用")
+                return
+            cfg["self_wake_words"] = rest
+            self._persist_config(cfg)
+            yield event.plain_result("唤醒词已更新：" + (rest[:80] or "（留空=模型自己想）"))
+            return
+        st = await self.api_wake_status()
+        if not st.get("ok"):
+            yield event.plain_result("状态读取失败：" + str(st.get("error")))
+            return
+        lines = ["自我唤醒：" + ("开" if st["enabled"] else "关"),
+                 f"方式：{st['config'].get('self_wake_mode')}；间隔 {st['config'].get('self_wake_interval_min')} 分钟",
+                 f"下次：约 {int(st['next_in_seconds']/60)} 分钟后",
+                 f"目标：{st['target_umo'][:60] or '未确定'}",
+                 f"唤醒词：{len(st['wake_words'])} 条；详细模式：{'开' if st['config'].get('self_wake_detail') else '关'}",
+                 f"循环任务：{'运行中' if st['task_alive'] else '未运行'}；最近记录 {len(st['history'])} 条"]
+        if st["history"]:
+            last = st["history"][-1]
+            lines.append("最近一次：" + ("成功" if last.get("ok") else "跳过") + " · " + str(last.get("text") or last.get("error") or "")[:50])
+        yield event.plain_result("\n".join(lines))
+
     def _diag(self):
         """诊断日志开关。"""
         return bool(self._cfg("debug_logging", False))
@@ -1778,6 +2310,13 @@ class PrivateMemoryBridge(Star):
                 return
 
             text = _current_text(event)
+            try:
+                st = self._wake_state()
+                st["last_user_ts"] = time.time()
+                st["last_user_umo"] = str(umo)
+                self._wake_state_save()
+            except Exception:
+                pass
             current_conv = await self._current_conversation_id(str(umo))
             # 拿不到会话 ID 时提前返回，避免 model/hybrid 白烧一次模型调用。
             if not current_conv:
@@ -2451,6 +2990,10 @@ class PrivateMemoryBridge(Star):
                 return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
             cfg = getattr(self, "config", None) or {}
             keys = ["config_preset", "enabled",
+                    "self_wake_enabled", "self_wake_mode", "self_wake_interval_min",
+                    "self_wake_idle_min", "self_wake_words", "self_wake_model_id",
+                    "self_wake_umo", "self_wake_quiet_hours", "self_wake_max_chars",
+                    "self_wake_timeout", "self_wake_detail",
                     "search_mode", "keyword_model_id", "keyword_model_timeout", "keyword_cache_ttl", "custom_keywords",
                     "max_entries", "max_chars", "max_chars_per_entry", "min_keyword_len", "recent_skip_count",
                     "local_history_enabled", "local_history_max", "local_cache_ttl", "import_text_only",
@@ -2469,6 +3012,11 @@ class PrivateMemoryBridge(Star):
                 "adaptive_recall_enabled": True, "keyword_model_timeout": 3, "keyword_cache_ttl": 300,
                 "local_cache_ttl": 120, "near_decay_rate": 0.02, "fact_max_items": 5, "debug_logging": False,
                 "import_text_only": True,
+                "self_wake_enabled": False, "self_wake_mode": "plugin",
+                "self_wake_interval_min": 60, "self_wake_idle_min": 20,
+                "self_wake_words": "", "self_wake_model_id": "", "self_wake_umo": "",
+                "self_wake_quiet_hours": "", "self_wake_max_chars": 200,
+                "self_wake_timeout": 8, "self_wake_detail": False,
             }
             defaults.update(dict(self._PRESETS["normal"]))
             values = {}
@@ -2509,6 +3057,10 @@ class PrivateMemoryBridge(Star):
             if cfg is None:
                 return {"ok": False, "error": "无配置对象"}
             allowed = ["config_preset", "enabled",
+                       "self_wake_enabled", "self_wake_mode", "self_wake_interval_min",
+                       "self_wake_idle_min", "self_wake_words", "self_wake_model_id",
+                       "self_wake_umo", "self_wake_quiet_hours", "self_wake_max_chars",
+                       "self_wake_timeout", "self_wake_detail",
                        "search_mode", "keyword_model_id", "keyword_model_timeout", "keyword_cache_ttl", "custom_keywords",
                        "max_entries", "max_chars", "max_chars_per_entry", "min_keyword_len", "recent_skip_count",
                        "local_history_enabled", "local_history_max", "local_cache_ttl", "import_text_only",
@@ -2518,7 +3070,8 @@ class PrivateMemoryBridge(Star):
                        "experimental_enabled", "singleflight_enabled", "singleflight_timeout", "singleflight_pending_max",
                        "debug_logging"]
             bool_keys = {"local_history_enabled", "enabled", "experimental_enabled", "adaptive_recall_enabled",
-                         "singleflight_enabled", "debug_logging", "context_snapshot_enabled", "import_text_only"}
+                         "singleflight_enabled", "debug_logging", "context_snapshot_enabled",
+                         "import_text_only", "self_wake_enabled", "self_wake_detail"}
             for k in allowed:
                 if k in body:
                     try:
@@ -2538,6 +3091,12 @@ class PrivateMemoryBridge(Star):
             # 若直接 POST config_preset，也要触发档位联动
             if "config_preset" in body:
                 self._apply_preset_to_config()
+            # 自我唤醒配置改了：重算下次唤醒时间并唤醒循环状态
+            if any(k.startswith("self_wake_") for k in body):
+                state = self._wake_state()
+                interval = self._wake_num("self_wake_interval_min", 60, 1, 1440)
+                state["next_wake_ts"] = time.time() + interval * 60
+                self._wake_state_save()
             return {"ok": True, "config": {k: self._cfg(k, None) for k in allowed}}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -2768,6 +3327,12 @@ class PrivateMemoryBridge(Star):
         yield event.plain_result("\n".join(lines))
 
     async def terminate(self):
+        wake_task = getattr(self, "_wake_task", None)
+        if wake_task is not None:
+            try:
+                wake_task.cancel()
+            except Exception:
+                pass
         task = getattr(self, "_model_refresh_task", None)
         if task is not None:
             try:

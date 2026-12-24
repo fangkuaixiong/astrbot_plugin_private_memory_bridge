@@ -1,0 +1,194 @@
+# -*- coding: utf-8 -*-
+"""自我唤醒回归：开关、配置、定时/模型/唤醒词、免打扰、模型工具、WebUI 文案。"""
+import importlib.util
+import json
+import os
+import sys
+import time
+import types
+
+
+def load(path):
+    m = types.ModuleType("astrbot")
+    api = types.ModuleType("astrbot.api")
+    api.logger = types.SimpleNamespace(info=lambda *a, **k: None,
+                                       warning=lambda *a, **k: None,
+                                       debug=lambda *a, **k: None)
+    ev = types.ModuleType("astrbot.api.event")
+
+    class DF:
+        def command(self, *a, **k): return lambda f: f
+        def on_llm_request(self, *a, **k): return lambda f: f
+        def on_llm_response(self, *a, **k): return lambda f: f
+        def llm_tool(self, *a, **k): return lambda f: f
+
+    ev.filter = DF()
+    ev.MessageChain = type("MessageChain", (), {"__init__": lambda self, *a, **k: None})
+    ev.AstrMessageEvent = type("AstrMessageEvent", (), {})
+    mc = types.ModuleType("astrbot.api.message_components")
+    mc.Plain = type("Plain", (), {"__init__": lambda self, *a, **k: None})
+    st = types.ModuleType("astrbot.api.star")
+    st.Star = type("Star", (), {"__init__": lambda self, *a, **k: None})
+    st.Context = object
+    st.register = lambda *a, **k: (lambda c: c)
+    sys.modules.update({"astrbot": m, "astrbot.api": api,
+                        "astrbot.api.event": ev, "astrbot.api.star": st,
+                        "astrbot.api.message_components": mc})
+    spec = importlib.util.spec_from_file_location("pmb_wake_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+root = os.path.dirname(os.path.abspath(__file__))
+mod = load(sys.argv[1] if len(sys.argv) > 1 else os.path.join(root, "..", "main.py"))
+main_py = sys.argv[1] if len(sys.argv) > 1 else os.path.join(root, "..", "main.py")
+schema = json.load(open(os.path.join(os.path.dirname(main_py), "_conf_schema.json"), encoding="utf-8"))
+app_js = open(os.path.join(os.path.dirname(main_py), "views", "history", "app.js"), encoding="utf-8").read()
+index_html = open(os.path.join(os.path.dirname(main_py), "views", "history", "index.html"), encoding="utf-8").read()
+
+fails = 0
+
+
+def check(name, ok, extra=""):
+    global fails
+    print(f"[{'PASS' if ok else 'FAIL'}] {name} {extra}")
+    fails += not ok
+
+
+def make_plugin(cfg):
+    p = mod.PrivateMemoryBridge.__new__(mod.PrivateMemoryBridge)
+    p.config = dict(cfg)
+    p._wake_cache = None
+    p._wake_task = None
+    p._local_state_lock = __import__("threading").RLock()
+    p._local_db_ready = set()
+    p.context = types.SimpleNamespace()
+    p._diag = lambda: False
+    import tempfile as _tf
+    base = _tf.mkdtemp(prefix="pmb_wake_")
+    p._local_base_dir = lambda: os.path.join(base, "histories")
+    p._local_db = lambda umo="": None
+    p._conversation_manager = lambda: None
+    p._current_conversation_id = lambda umo: _coro("")
+    p._wake_target_umo = lambda: _coro("default:FriendMessage:1")
+    p._wake_send = lambda text, umo: _coro((True, ""))
+    p._wake_model = lambda prompt, umo: _coro("")
+    p._wake_detail_text = lambda umo, conv: ""
+    p._fact_list = lambda limit=20, umo="": []
+    p._local_recent = lambda umo, cid, rounds=6, max_chars=800: []
+    p._wake_last_user_ts = lambda umo, conv="": 0.0
+    return p
+
+
+def _coro(value):
+    async def f():
+        return value
+    return f()
+
+
+import asyncio
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+# 1. 配置位置：第三行起是自我唤醒
+keys = list(schema.keys())
+check("config order starts with preset/enabled", keys[:2] == ["config_preset", "enabled"], str(keys[:4]))
+wake_keys = [k for k in keys if k.startswith("self_wake_")]
+check("self_wake fields right after enabled", keys[2:2 + len(wake_keys)] == wake_keys, str(keys[2:2 + len(wake_keys)]))
+check("self_wake field count >= 10", len(wake_keys) >= 10, str(len(wake_keys)))
+
+# 2. WebUI 位置与面板
+pos_enabled = app_js.find('field("启用插件"')
+pos_wake = app_js.find('field("自我唤醒（总开关）"')
+pos_search = app_js.find('field("历史检索模式"')
+check("webui wake right after enabled", 0 < pos_enabled < pos_wake < pos_search)
+check("webui wake panel tab", 'data-p="wake"' in index_html and 'id="wake"' in index_html)
+check("webui wake status api", "apiGet(\"wake_status\")" in app_js and "apiPost(\"wake_now\"" in app_js)
+check("webui immediate button", "btnWakeNow" in index_html and "btnWakeRefresh" in index_html)
+check("webui detail label", "详细唤醒（带上最近记忆）" in app_js)
+
+# 3. 唤醒词解析与轮换
+p = make_plugin({"self_wake_enabled": True, "self_wake_mode": "plugin",
+                 "self_wake_words": "在吗，想你了\n出来聊聊", "self_wake_interval_min": 30,
+                 "self_wake_idle_min": 0, "self_wake_quiet_hours": "",
+                 "self_wake_max_chars": 200, "self_wake_detail": False})
+check("wake words parse", p._wake_words() == ["在吗", "想你了", "出来聊聊"], str(p._wake_words()))
+r = run(p._wake_tick(force=True))
+check("plugin mode sends custom word", r.get("ok") and r.get("text") == "在吗", str(r))
+r2 = run(p._wake_tick(force=True))
+check("plugin mode rotates word", r2.get("text") == "想你了", str(r2))
+check("plugin mode uses custom interval", abs(r.get("next_in") - 30 * 60) < 1)
+
+# 4. 模型自己定时间 + 是否开口
+p = make_plugin({"self_wake_enabled": True, "self_wake_mode": "model",
+                 "self_wake_words": "", "self_wake_interval_min": 60,
+                 "self_wake_idle_min": 0, "self_wake_quiet_hours": "",
+                 "self_wake_max_chars": 200, "self_wake_detail": False})
+p._wake_model = lambda prompt, umo: _coro('{"should_wake": true, "text": "我刚想起你了", "next_minutes": 45}')
+r = run(p._wake_tick(force=True))
+check("model mode decides text and time", r.get("ok") and r.get("text") == "我刚想起你了" and abs(r.get("next_in") - 45 * 60) < 1, str(r))
+p._wake_state()["next_wake_ts"] = 0.0
+p._wake_model = lambda prompt, umo: _coro('{"should_wake": false, "next_minutes": 90}')
+r = run(p._wake_tick())
+check("model can decline", not r.get("ok") and r.get("skipped") == "model_declined" and abs(r.get("next_in") - 90 * 60) < 1, str(r))
+
+# 5. 详细模式把上下文塞进 prompt
+p = make_plugin({"self_wake_enabled": True, "self_wake_mode": "model",
+                 "self_wake_words": "", "self_wake_interval_min": 60,
+                 "self_wake_idle_min": 0, "self_wake_quiet_hours": "",
+                 "self_wake_max_chars": 200, "self_wake_detail": True})
+p._wake_detail_text = lambda umo, conv: "用户：昨天聊了托儿所"
+seen = {}
+
+
+async def fake_model(prompt, umo):
+    seen["prompt"] = prompt
+    return '{"should_wake": true, "text": "托儿所那事我还记着", "next_minutes": 20}'
+
+
+p._wake_model = fake_model
+r = run(p._wake_tick(force=True))
+check("detail injects context", r.get("ok") and "托儿所" in seen.get("prompt", ""), str(r.get("text")))
+
+# 6. 免打扰 / 沉默门槛 / 开关
+p = make_plugin({"self_wake_enabled": False, "self_wake_mode": "plugin",
+                 "self_wake_words": "在吗", "self_wake_interval_min": 60,
+                 "self_wake_idle_min": 0, "self_wake_quiet_hours": "",
+                 "self_wake_max_chars": 200, "self_wake_detail": False})
+r = run(p._wake_tick(force=True))
+check("disabled skips", r.get("skipped") == "disabled", str(r))
+p.config["self_wake_enabled"] = True
+p.config["self_wake_quiet_hours"] = "00:00-23:59"
+r = run(p._wake_tick())
+check("quiet hours skips", r.get("skipped") == "quiet_hours", str(r))
+p.config["self_wake_quiet_hours"] = ""
+p.config["self_wake_idle_min"] = 20
+p._wake_state()["next_wake_ts"] = 0.0
+p._wake_last_user_ts = lambda umo, conv="": time.time()
+r = run(p._wake_tick())
+check("idle gate skips", r.get("skipped") == "idle", str(r))
+p._wake_last_user_ts = lambda umo, conv="": 0.0
+
+# 7. 模型给自己安排唤醒
+p = make_plugin({"self_wake_enabled": True, "self_wake_mode": "model",
+                 "self_wake_words": "", "self_wake_interval_min": 60,
+                 "self_wake_idle_min": 0, "self_wake_quiet_hours": "",
+                 "self_wake_max_chars": 200, "self_wake_detail": False})
+out = run(p._wake_schedule(25, "半小时后见", "umo-x"))
+check("tool schedules", json.loads(out).get("ok") is True and p._wake_state().get("pending_text") == "半小时后见", out)
+p._wake_target_umo = lambda: _coro("umo-y")
+r = run(p._wake_tick(force=True))
+check("pending text used", r.get("text") == "半小时后见", str(r))
+check("pending cleared", p._wake_state().get("pending_text", "") == "")
+
+# 8. 命令与工具存在
+check("llm tool registered", hasattr(mod.PrivateMemoryBridge, "self_wake_tool"))
+check("command registered", hasattr(mod.PrivateMemoryBridge, "cmd_self_wake"))
+check("wake status api", hasattr(mod.PrivateMemoryBridge, "api_wake_status"))
+check("wake now api", hasattr(mod.PrivateMemoryBridge, "api_wake_now"))
+
+print(f"SUMMARY fails={fails}")

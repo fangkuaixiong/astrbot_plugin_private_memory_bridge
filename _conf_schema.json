@@ -24,6 +24,90 @@
     "type": "bool",
     "default": true
   },
+  "self_wake_enabled": {
+    "description": "自我唤醒（总开关）",
+    "hint": "开启后陪伴角色会主动找你说话。可自定义间隔与唤醒词，也可交给模型自己决定时间与开场白；模型还能通过 self_wake 工具给自己安排唤醒。",
+    "type": "bool",
+    "default": false
+  },
+  "self_wake_mode": {
+    "description": "自我唤醒方式",
+    "hint": "plugin=插件按自定义间隔定时唤醒；model=由模型自己判断何时开口、隔多久再开口；both=定时触发但由模型决定要不要开口和下次时间。",
+    "type": "string",
+    "default": "plugin",
+    "options": [
+      "plugin",
+      "model",
+      "both"
+    ],
+    "labels": [
+      "插件定时唤醒",
+      "模型自己定",
+      "两者结合"
+    ]
+  },
+  "self_wake_interval_min": {
+    "description": "自定义唤醒间隔（分钟）",
+    "hint": "plugin 模式按这个间隔唤醒；model 模式作为最长兜底间隔，避免模型一直不唤醒。范围 1-1440，默认 60。",
+    "type": "int",
+    "default": 60,
+    "minimum": 1,
+    "maximum": 1440
+  },
+  "self_wake_idle_min": {
+    "description": "沉默多久才允许唤醒（分钟）",
+    "hint": "用户最近一条消息之后至少安静这么久才主动开口，避免打断正在聊的话。0=不限制。默认 20。",
+    "type": "int",
+    "default": 20,
+    "minimum": 0,
+    "maximum": 1440
+  },
+  "self_wake_words": {
+    "description": "自定义唤醒词（逗号或换行分隔）",
+    "hint": "留空=让模型自己想一句开场白。填了就按顺序轮换使用；both/model 模式下模型也可能改写。",
+    "type": "string",
+    "default": ""
+  },
+  "self_wake_model_id": {
+    "description": "自我唤醒用模型（留空=跟随当前会话）",
+    "hint": "只在 model/both 模式或唤醒词留空时调用。留空用最近活跃的私聊模型；也可以从模型列表里指定。",
+    "type": "string",
+    "default": ""
+  },
+  "self_wake_umo": {
+    "description": "唤醒目标私聊（UMO，留空=最近活跃私聊）",
+    "hint": "填完整的 unified_msg_origin 只唤醒这一处；留空自动取最近有消息的私聊会话。",
+    "type": "string",
+    "default": ""
+  },
+  "self_wake_quiet_hours": {
+    "description": "免打扰时段",
+    "hint": "如 23:00-08:00，这段时间内不唤醒；留空=不限。跨零点写法也支持。",
+    "type": "string",
+    "default": ""
+  },
+  "self_wake_max_chars": {
+    "description": "唤醒消息最大字符数",
+    "hint": "模型生成的开场白超过这个长度会截断。默认 200。",
+    "type": "int",
+    "default": 200,
+    "minimum": 20,
+    "maximum": 2000
+  },
+  "self_wake_timeout": {
+    "description": "唤醒模型调用超时（秒）",
+    "hint": "默认 8 秒。超时则退回自定义唤醒词或跳过本次。",
+    "type": "int",
+    "default": 8,
+    "minimum": 1,
+    "maximum": 60
+  },
+  "self_wake_detail": {
+    "description": "详细唤醒（带上最近记忆）",
+    "hint": "开启后把最近几轮对话和最近记忆摘要一起交给模型，让开场白接得上之前聊过的事；关闭则只给一句简短指令，省调用成本。WebUI「自我唤醒」面板也会显示详细状态与最近唤醒记录。",
+    "type": "bool",
+    "default": false
+  },
   "search_mode": {
     "description": "历史检索模式",
     "hint": "plugin=纯插件本地检索（零成本，推荐弱机）；model=模型智能提取关键词；hybrid=两者合并；custom=只用你手填的自定义关键词。模型失败自动回退本地。温馨提示：尽量使用插件的本地搜索（plugin），把聊天记录留在本地，避免把私聊内容交给外部模型，防止隐私泄露。",

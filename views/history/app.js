@@ -63,6 +63,7 @@ async function loadHistory() {
 }
 
 const MODE_LABELS = {plugin: "插件本地检索", model: "模型智能检索", hybrid: "模型+插件混合", custom: "自定义关键词"};
+const WAKE_MODE_LABELS = {plugin: "插件定时唤醒", model: "模型自己定", both: "两者结合"};
 
 // 推荐配置档位: 切换时填入固定值; 手动改动档位内字段自动变为自定义
 const PRESETS = {
@@ -143,7 +144,7 @@ function field(label, key, type, value, opts) {
   if (type === "select") {
     const options = (opts || []).map((o) => {
       const boolLabel = (o === true || o === "true" || o === "1") ? "开" : (o === false || o === "false" || o === "0") ? "关" : "";
-      const shown = (key === "config_preset" && PRESETS[o]) ? PRESETS[o].label : (key === "search_mode" && MODE_LABELS[o]) ? MODE_LABELS[o] : boolLabel || (o || "默认");
+      const shown = (key === "config_preset" && PRESETS[o]) ? PRESETS[o].label : (key === "search_mode" && MODE_LABELS[o]) ? MODE_LABELS[o] : (key === "self_wake_mode" && WAKE_MODE_LABELS[o]) ? WAKE_MODE_LABELS[o] : boolLabel || (o || "默认");
       return `<option value="${esc(o)}" ${String(o) === String(value) ? "selected" : ""}>${esc(shown)}</option>`;
     }).join("");
     return `<div class="field"><label>${label}</label><select data-k="${key}">${options}</select></div>`;
@@ -165,6 +166,19 @@ async function loadConfig() {
       field("推荐配置（切换自动填值）", "config_preset", "select", config.config_preset || "normal",
             ["low", "normal", "full", "deep", "custom"]),
       field("启用插件", "enabled", "select", config.enabled, [true, false]),
+
+      field("自我唤醒（总开关）", "self_wake_enabled", "select", config.self_wake_enabled, [true, false]),
+      field("自我唤醒方式", "self_wake_mode", "select", config.self_wake_mode,
+            ["plugin", "model", "both"]),
+      field("自定义唤醒间隔（分钟）", "self_wake_interval_min", "number", config.self_wake_interval_min),
+      field("沉默多久才允许唤醒（分钟）", "self_wake_idle_min", "number", config.self_wake_idle_min),
+      field("自定义唤醒词（逗号/换行分隔）", "self_wake_words", "textarea", config.self_wake_words),
+      field("自我唤醒用模型（留空=当前会话）", "self_wake_model_id", "text", config.self_wake_model_id),
+      field("唤醒目标 UMO（留空=最近活跃私聊）", "self_wake_umo", "text", config.self_wake_umo),
+      field("免打扰时段（如 23:00-08:00）", "self_wake_quiet_hours", "text", config.self_wake_quiet_hours),
+      field("唤醒消息最大字符数", "self_wake_max_chars", "number", config.self_wake_max_chars),
+      field("唤醒模型超时（秒）", "self_wake_timeout", "number", config.self_wake_timeout),
+      field("详细唤醒（带上最近记忆）", "self_wake_detail", "select", config.self_wake_detail, [true, false]),
 
       field("历史检索模式", "search_mode", "select", config.search_mode,
             ["plugin", "model", "hybrid", "custom"]),
@@ -310,10 +324,11 @@ async function saveConfig() {
     let v = el.value;
     if (["max_entries", "max_conversations", "max_chars", "min_keyword_len",
          "singleflight_timeout", "singleflight_pending_max", "max_cache_chars_per_user",
-         "recent_skip_count", "local_history_max", "context_snapshot_rounds", "context_snapshot_chars", "max_chars_per_entry"].includes(el.dataset.k)) {
+         "recent_skip_count", "local_history_max", "context_snapshot_rounds", "context_snapshot_chars", "max_chars_per_entry",
+         "self_wake_interval_min", "self_wake_idle_min", "self_wake_max_chars", "self_wake_timeout"].includes(el.dataset.k)) {
       v = Number(v);
     }
-    if (["local_history_enabled", "debug_logging", "enabled", "experimental_enabled", "singleflight_enabled", "adaptive_recall_enabled", "context_snapshot_enabled", "import_text_only"].includes(el.dataset.k)) {
+    if (["local_history_enabled", "debug_logging", "enabled", "experimental_enabled", "singleflight_enabled", "adaptive_recall_enabled", "context_snapshot_enabled", "import_text_only", "self_wake_enabled", "self_wake_detail"].includes(el.dataset.k)) {
       v = v === "true" || v === "1";
     }
     body[el.dataset.k] = v;
@@ -323,6 +338,71 @@ async function saveConfig() {
     msg($("confMsg"), d.ok ? "已保存" : "失败：" + d.error, !!d.ok);
   } catch (e) {
     msg($("confMsg"), "失败：" + e.message, false);
+  }
+}
+
+function fmtTime(ts) {
+  if (!ts) return "从未";
+  try { return new Date(ts * 1000).toLocaleString("zh-CN", {hour12: false}); }
+  catch (e) { return String(ts); }
+}
+function fmtDur(sec) {
+  sec = Math.max(0, Math.floor(Number(sec) || 0));
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60);
+  return (h ? h + " 小时 " : "") + m + " 分钟";
+}
+
+async function loadWakeStatus() {
+  try {
+    const d = await getBridge().apiGet("wake_status");
+    if (!d || !d.ok) {
+      $("wakeStatus").innerHTML = "<div class='card'>状态读取失败：" + esc((d && d.error) || "未知") + "</div>";
+      return;
+    }
+    const c = d.config || {};
+    const rows = [
+      ["状态", d.enabled ? "已开启" : "已关闭"],
+      ["唤醒方式", (WAKE_MODE_LABELS[c.self_wake_mode] || c.self_wake_mode || "-")],
+      ["自定义间隔", (c.self_wake_interval_min ?? 60) + " 分钟"],
+      ["模型建议间隔", (d.history && d.history.length && d.history[d.history.length - 1].planned_minutes)
+        ? d.history[d.history.length - 1].planned_minutes + " 分钟（上次模型决定）" : "暂无"],
+      ["沉默门槛", (c.self_wake_idle_min ?? 20) + " 分钟"],
+      ["免打扰", c.self_wake_quiet_hours || "不限", d.quiet_hours_now ? "现在处于免打扰，剩 " + fmtDur(d.quiet_left_seconds) : ""],
+      ["详细唤醒", c.self_wake_detail ? "开（带最近记忆）" : "关"],
+      ["循环任务", d.task_alive ? "运行中" : "未运行"],
+      ["目标私聊", d.target_umo || "未确定"],
+      ["唤醒词", (d.wake_words || []).length ? (d.wake_words.length + " 条，下一词序 #" + (d.word_index || 0)) : "留空＝模型自己想"],
+      ["上次唤醒", fmtTime(d.last_wake_ts)],
+      ["下次唤醒", d.next_wake_ts ? fmtTime(d.next_wake_ts) + "（约 " + fmtDur(d.next_in_seconds) + " 后）" : "待定"],
+      ["用户最后发言", fmtTime(d.last_user_ts)],
+      ["沉默还剩", d.last_user_ts ? fmtDur(d.idle_left_seconds) : "-"],
+    ];
+    let html = "<div class='card'><div class='conv-title'>自我唤醒 · 详细状态</div>"
+      + rows.map((r) => "<div class='line'><b>" + esc(r[0]) + "：</b>" + esc(r[1]) + (r[2] ? " <span style='opacity:.6'>· " + esc(r[2]) + "</span>" : "") + "</div>").join("")
+      + "</div>";
+    const hist = (d.history || []).slice().reverse();
+    html += "<div class='card'><div class='conv-title'>最近唤醒记录（" + hist.length + "）</div>";
+    if (!hist.length) html += "<div class='line'>暂无记录</div>";
+    else html += hist.map((h) => "<div class='line'>" + esc(fmtTime(h.ts)) + " · "
+      + (h.ok ? "已发送" : "跳过") + " · " + esc(h.mode || "") + " · "
+      + esc(h.text || h.error || "") + (h.planned_minutes ? " · 下次 " + esc(h.planned_minutes) + " 分钟" : "") + "</div>").join("");
+    html += "</div>";
+    $("wakeStatus").innerHTML = html;
+  } catch (e) {
+    $("wakeStatus").innerHTML = "<div class='card'>状态读取失败：" + esc(e.message) + "</div>";
+  }
+}
+
+async function doWakeNow(btn) {
+  btn.disabled = true;
+  try {
+    const d = await getBridge().apiPost("wake_now", {});
+    msg($("wakeMsg"), d.ok ? ("已唤醒：" + (d.text || "").slice(0, 80)) : ("未执行：" + (d.skipped || d.error || "未知")), !!d.ok);
+    await loadWakeStatus();
+  } catch (e) {
+    msg($("wakeMsg"), "唤醒失败：" + e.message, false);
+  } finally {
+    btn.disabled = false;
   }
 }
 
@@ -345,6 +425,8 @@ function bind() {
   $("btnRefresh2").addEventListener("click", (e) =>
     doRefresh(e.target, $("confMsg"), () => loadConfig()));
   $("btnSave").addEventListener("click", saveConfig);
+  $("btnWakeNow").addEventListener("click", (e) => doWakeNow(e.target));
+  $("btnWakeRefresh").addEventListener("click", loadWakeStatus);
   const clearBtn = $("btnClearHist");
   if (clearBtn) clearBtn.addEventListener("click", (e) => doClearHistory(e.target, $("histMsg")));
   const clearBtn2 = $("btnClearHist2");
@@ -360,5 +442,5 @@ function bind() {
   }
   try { await bridge.ready(); } catch (e) {}
   bind();
-  await Promise.all([loadHistory(), loadConfig()]);
+  await Promise.all([loadHistory(), loadConfig(), loadWakeStatus()]);
 })();

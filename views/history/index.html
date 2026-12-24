@@ -64,6 +64,9 @@
   .modal-actions .cancel { background:rgba(128,128,128,.25); color:inherit; }
   .modal-actions .ok { background:#c62828; color:#fff; }
   .modal-actions .ok:hover { background:#b71c1c; }
+  #wakeStatus .card { padding:12px 14px; }
+  #wakeStatus .line { display:flex; flex-wrap:wrap; gap:2px; }
+  #wakeStatus .line b { min-width:110px; font-weight:600; }
 </style>
 </head>
 <body>
@@ -71,6 +74,7 @@
 <div class="sub">读取 AstrBot 自带私聊会话历史，跨会话注入记忆。历史记录页面仅供已登录的 AstrBot WebUI 用户访问。</div>
 <div class="tabs">
   <button class="tab on" data-p="hist">历史对话</button>
+  <button class="tab" data-p="wake">自我唤醒</button>
   <button class="tab" data-p="conf">设置</button>
 </div>
 
@@ -91,6 +95,15 @@
   <div class="import-note">点每个会话的「导入此对话」只导入该会话；也可「全部导入」所有可确认归属的私聊历史。</div>
   <div class="danger-note">「清空插件聊天记录」只删除记忆心自己保存的本地历史（histories 目录里的 messages），不会删除 AstrBot 的聊天记录，也不影响 AstrBot 的会话数据。</div>
   <div id="convList"></div>
+</div>
+
+<div class="panel" id="wake">
+  <button class="act" id="btnWakeNow">立即唤醒</button>
+  <button class="act gray" id="btnWakeRefresh">刷新状态</button>
+  <div class="msg" id="wakeMsg"></div>
+  <div id="wakeStatus"></div>
+  <div class="import-note">模型可通过 self_wake 工具给自己安排唤醒；也可在聊天里用 /自我唤醒 状态、开、关、现在、时间 60、词 内容。详细模式会把最近几轮对话和记住的事一起交给模型，让开场白接得上上下文。</div>
+  <div class="danger-note" style="color:#1a73e8;opacity:.9;">明面设置：在「设置」页第三行起就是自我唤醒的全部开关，按顺序排好；这里只展示实时状态与手动触发。</div>
 </div>
 
 <div class="panel" id="conf">
