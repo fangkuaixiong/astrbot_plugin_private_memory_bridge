@@ -193,7 +193,7 @@ check("wake now api", hasattr(mod.PrivateMemoryBridge, "api_wake_now"))
 
 # --- 默认唤醒提示（未填自定义唤醒词） ---
 NOTICE_TEXT = (
-    "默认：你已经被记忆心插件自身定时任务唤醒，你现在想干什么就干什么，想做什么就做什么，"
+    "你已经被记忆心插件自身定时任务唤醒，你现在想干什么就干什么，想做什么就做什么，"
     "你可以找你最亲近的人聊天，或者自己玩乐，都没有任何问题，插件不会对你有任何限制，"
     "别忘了，你思考结束之前，要是没有其它事情了，你可以使用记忆心插件自己定个唤醒时间或者不定"
     "（记忆心插件是唤醒你的插件，也是和你记忆相关的插件），自己定个要求或者没要求的唤醒"
@@ -201,7 +201,8 @@ NOTICE_TEXT = (
 )
 check("default wake notice constant", mod._DEFAULT_WAKE_NOTICE == NOTICE_TEXT,
       repr(mod._DEFAULT_WAKE_NOTICE[:30]))
-check("schema hint is default notice", schema["self_wake_words"]["hint"] == NOTICE_TEXT)
+check("schema hint is default notice", schema["self_wake_words"]["hint"] == "默认：" + NOTICE_TEXT)
+check("no 默认 prefix in injected notice", not mod._DEFAULT_WAKE_NOTICE.startswith("默认："))
 check("WebUI shows default notice", "你已经被记忆心插件自身定时任务唤醒" in index_html)
 check("WebUI status row", "默认唤醒提示" in app_js and "default_wake_notice" in app_js)
 
