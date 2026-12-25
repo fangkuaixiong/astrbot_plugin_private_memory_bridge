@@ -1493,7 +1493,7 @@ class MemoryManager:
             if conn is None:
                 return {"ok": False, "error": "无法打开本地记忆库"}
             topics = store.list_topics(conn, owner, statuses=("active", "archived", "deleted"), limit=1000)
-            data = {"version": "1.6.5", "owner_umo": str(owner), "exported_at": store.now_ts(),
+            data = {"version": "1.6.6", "owner_umo": str(owner), "exported_at": store.now_ts(),
                     "topics": []}
             for t in topics:
                 mid = int(t["id"])
