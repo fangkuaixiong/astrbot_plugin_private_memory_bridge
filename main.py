@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.5.18
+"""记忆心 v1.5.19
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -48,7 +48,7 @@ if _WAKE_TOOL_DECORATOR is None:
         return lambda f: f
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.5.18"
+_VERSION = "1.5.19"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 _WAKE_NOTICE_MARK = "<!--private-memory-bridge-wake-->"
 
@@ -2983,6 +2983,57 @@ class PrivateMemoryBridge(Star):
         except Exception as exc:
             # 插件故障不应阻断正常 LLM 请求。
             logger.debug("[private-memory-bridge] 注入失败: %s", exc)
+
+    @filter.on_waiting_llm_request()
+    async def inject_steering_history(self, event):
+        """AstrBot 4.30.5 的 steering（连发消息并入当前回合）只走 follow_up_text，
+        不触发 OnLLMRequestEvent。这里把用户连发的新消息与对应记忆补写进本地库，
+        并同步活动时间戳，避免「昨天种过菜、今天就忘了」这类漏记/漏检索。"""
+        try:
+            if not self._cfg("enabled", True) or not self._cfg("local_history_enabled", True):
+                return
+            try:
+                if event.get_group_id():
+                    return
+            except Exception:
+                return
+            umo = getattr(event, "unified_msg_origin", "")
+            if callable(umo):
+                try:
+                    umo = umo()
+                except Exception:
+                    umo = ""
+            umo = str(umo or "").strip()
+            if not umo:
+                return
+            text = _current_text(event)
+            if not text:
+                return
+            if self._wake_umo_matches_config(umo):
+                self._wake_last_event = event
+                self._wake_last_event_umo = umo
+            try:
+                st = self._wake_state()
+                activity = st.get("last_user_ts_by_umo")
+                if not isinstance(activity, dict):
+                    activity = {}
+                    st["last_user_ts_by_umo"] = activity
+                activity[umo] = time.time()
+                st["last_user_ts"] = activity[umo]
+                st["last_user_umo"] = umo
+                self._wake_state_save()
+            except Exception:
+                pass
+            conv = await self._current_conversation_id(umo)
+            if conv:
+                await asyncio.get_running_loop().run_in_executor(
+                    None, self._local_write, umo, conv, "user", text
+                )
+            if self._diag():
+                logger.info("[pmb-diag] steering 补记用户消息 umo=%s conv=%s len=%d",
+                            umo[:60], str(conv)[:36], len(text))
+        except Exception as exc:
+            logger.debug("[private-memory-bridge] steering 补记失败: %s", exc)
 
     @filter.on_llm_response()
     async def record_response(self, event, resp):

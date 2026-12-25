@@ -23,6 +23,7 @@ class FakeFilter:
     def on_llm_request(self, *a, **k): return lambda f: f
     def on_llm_response(self, *a, **k): return lambda f: f
     def llm_tool(self, *a, **k): return lambda f: f
+    def on_waiting_llm_request(self, *a, **k): return lambda f: f
 
 
 api = types.ModuleType("astrbot.api")

@@ -20,6 +20,7 @@ def load(path):
         def command(self, *a, **k): return lambda f: f
         def on_llm_request(self, *a, **k): return lambda f: f
         def on_llm_response(self, *a, **k): return lambda f: f
+        def on_waiting_llm_request(self, *a, **k): return lambda f: f
         def llm_tool(self, *a, **k): return lambda f: f
 
     ev.filter = DF()
@@ -366,5 +367,32 @@ check("manual wake forces sending despite model decline", r.get("ok") and bool(r
 check("manual wake prompt explicitly requires sending", "should_wake=true" in manual_prompt.get("value", ""))
 
 check("status exposes default notice", True)  # _wake_status_data 已含 default_wake_notice 字段
+# steering（连发消息并入当前回合）必须补记用户消息与活动时间戳，避免漏记/漏检索。
+p = make_plugin({"self_wake_enabled": True, "self_wake_umo": "default:FriendMessage:1",
+                 "self_wake_words": "", "self_wake_interval_min": 60,
+                 "self_wake_idle_min": 0, "self_wake_quiet_hours": "",
+                 "self_wake_max_chars": 200, "self_wake_detail": False})
+p._wake_cache = {"history": [], "last_user_ts_by_umo": {}, "last_user_ts": 0.0}
+p._wake_state_save = lambda: None
+p._wake_target_umo = lambda: _coro("default:FriendMessage:1")
+p._diag = lambda: False
+p._current_conversation_id = lambda umo: _coro("conv-steer")
+written = []
+def fake_local_write(umo, conv, role, text):
+    written.append((umo, conv, role, text))
+p._local_write = fake_local_write
+p._wake_umo_matches_config = lambda umo: umo == "default:FriendMessage:1"
+
+class SteerEvent:
+    unified_msg_origin = "default:FriendMessage:1"
+    message_str = "昨天晚上还种过菜"
+    def get_group_id(self): return ""
+
+run(p.inject_steering_history(SteerEvent()))
+check("steering hook records user message", written and written[0][2] == "user" and "种过菜" in written[0][3], str(written))
+check("steering hook updates activity timestamp", p._wake_cache["last_user_ts_by_umo"].get("default:FriendMessage:1", 0) > 0)
+check("steering hook caches target event", p._wake_last_event_umo == "default:FriendMessage:1")
+
+
 print(f"SUMMARY fails={fails}")
 sys.exit(1 if fails else 0)
