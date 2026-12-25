@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""v1.6.2 记忆中心：WebUI API / LLM 工具 / 配置 / 注入钩子 集成自检（桩导入 main.py，不依赖 AstrBot 运行环境）。
+"""v1.6.3 记忆中心：WebUI API / LLM 工具 / 配置 / 注入钩子 集成自检（桩导入 main.py，不依赖 AstrBot 运行环境）。
 
 用法: python tests/test_memory_api.py
 """
@@ -147,7 +147,7 @@ def main():
         umo = owner
 
         # 0) 版本与注册
-        check("主模块版本为 1.6.2", mod._VERSION == "1.6.2")
+        check("主模块版本为 1.6.3", mod._VERSION == "1.6.3")
         check("memory 子包可正常导入", mod._MemoryManager is not None and mod._memory_store is not None)
         # 通过 __init__ 真实验证 WebAPI 注册（用假 context 收集注册项）
         reg = []
@@ -506,7 +506,7 @@ def main():
         check("schema 默认值与代码默认一致", all(schema[k]["default"] == mod._MEMORY_CONFIG_DEFAULTS[k]
                                                 for k in mod._MEMORY_CONFIG_KEYS))
         meta = open(os.path.join(PLUGIN, "metadata.yaml"), encoding="utf-8").read()
-        check("metadata 版本 1.6.2", 'version: "1.6.2"' in meta)
+        check("metadata 版本 1.6.3", 'version: "1.6.3"' in meta)
         check("metadata 注册 memory 视图", "name: memory" in meta and "title: 记忆中心" in meta)
         for rel in ("views/memory/index.html", "views/memory/app.js"):
             check("前端文件存在 " + rel, os.path.exists(os.path.join(PLUGIN, rel)))

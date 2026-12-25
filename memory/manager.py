@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""MemoryManager：记忆心 v1.6.2 长期记忆的总入口。
+"""MemoryManager：记忆心 v1.6.3 长期记忆的总入口。
 
 职责：
 - 收集聊天轮次候选（不调用模型，不阻塞聊天）
@@ -365,6 +365,53 @@ class MemoryManager:
         finally:
             self._close(conn)
 
+    @staticmethod
+    def _link_related_topics(conn, owner, topic_id, ts=None, limit=5):
+        """为新建/更新的主题补充保守的双向关联；只使用本地文本索引，不额外调用模型。
+
+        关联只作为导航线索，不代表两条记忆内容相同或互相证明。
+        至少需要两个共享 token，且共享 token 占较短主题 token 集的比例达到 0.25。
+        """
+        try:
+            current = store.get_topic(conn, owner, topic_id=topic_id)
+            if not current or current.get("status") != "active":
+                return 0
+            current_tokens = set(store.fts_tokens(
+                str(current.get("content") or "") + " " + str(current.get("summary") or "")
+            ))
+            if len(current_tokens) < 2:
+                return 0
+            candidates = store.list_topics(conn, owner, statuses=("active",), limit=300)
+            ranked = []
+            for other in candidates:
+                other_id = int(other.get("id") or 0)
+                if not other_id or other_id == int(topic_id):
+                    continue
+                tokens = set(store.fts_tokens(
+                    str(other.get("content") or "") + " " + str(other.get("summary") or "")
+                ))
+                if len(tokens) < 2:
+                    continue
+                overlap = current_tokens & tokens
+                if len(overlap) < 2:
+                    continue
+                score = len(overlap) / float(max(2, min(len(current_tokens), len(tokens))))
+                if score >= 0.25:
+                    ranked.append((score, other_id))
+            ranked.sort(key=lambda x: (-x[0], x[1]))
+            linked = 0
+            for score, other_id in ranked[:max(1, int(limit))]:
+                confidence = max(0.25, min(0.85, 0.25 + score * 0.6))
+                store.add_relation(conn, owner, int(topic_id), other_id,
+                                   relation_type="related", confidence=confidence, ts=ts)
+                store.add_relation(conn, owner, other_id, int(topic_id),
+                                   relation_type="related", confidence=confidence, ts=ts)
+                linked += 1
+            return linked
+        except Exception:
+            # 关系索引属于辅助能力，失败不能影响主记忆写入。
+            return 0
+
     def _apply_items(self, owner, rows, items):
         """（线程池）把校验收到的候选逐条落库；每条主题独立事务，失败不影响其它。"""
         stats = {"created": 0, "appended": 0, "updated": 0, "conflicts": 0,
@@ -397,6 +444,8 @@ class MemoryManager:
                             reason=("extract:" + (item.get("reason") or action))[:200],
                             changed_by="extractor", ts=ts,
                         )
+                        if created:
+                            self._link_related_topics(conn, owner, mid, ts=ts)
                         conn.commit()
                         stats["created" if created else "duplicates"] += 1
                         continue
@@ -436,6 +485,8 @@ class MemoryManager:
                             changed_by="extractor", source_type=item["source_type"],
                             message_id=msg_id, conversation_id=conv_id, ts=ts,
                         )
+                        if changed:
+                            self._link_related_topics(conn, owner, int(existing["id"]), ts=ts)
                         conn.commit()
                         stats["updated" if changed else "duplicates"] += 1
                         continue
@@ -446,6 +497,8 @@ class MemoryManager:
                         conversation_id=conv_id,
                         reason=("extract:" + (item.get("reason") or "append"))[:200], ts=ts,
                     )
+                    if res == "appended":
+                        self._link_related_topics(conn, owner, int(existing["id"]), ts=ts)
                     conn.commit()
                     stats["appended" if res == "appended" else "duplicates"] += 1
                 except Exception as exc:
@@ -1225,7 +1278,7 @@ class MemoryManager:
             if conn is None:
                 return {"ok": False, "error": "无法打开本地记忆库"}
             topics = store.list_topics(conn, owner, statuses=("active", "archived", "deleted"), limit=1000)
-            data = {"version": "1.6.2", "owner_umo": str(owner), "exported_at": store.now_ts(),
+            data = {"version": "1.6.3", "owner_umo": str(owner), "exported_at": store.now_ts(),
                     "topics": []}
             for t in topics:
                 mid = int(t["id"])

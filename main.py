@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.6.2
+"""记忆心 v1.6.3
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -74,7 +74,7 @@ if _WAKE_TOOL_DECORATOR is None:
         return lambda f: f
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.6.2"
+_VERSION = "1.6.3"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 _WAKE_NOTICE_MARK = "<!--private-memory-bridge-wake-->"
 
@@ -4507,7 +4507,9 @@ class PrivateMemoryBridge(Star):
 
     @_WAKE_TOOL_DECORATOR(name="memory_search")
     async def memory_search_tool(self, event: AstrMessageEvent, **kwargs):
-        """按关键词搜索主人的长期主题记忆，返回最相关的几条（按需读取，不要每次都调用）。
+        """按需搜索主人的长期记忆，像查阅主题记忆文件一样先定位再读取。
+        当当前上下文不足、用户提及过去事项/偏好/人物/项目时使用；不要每轮无条件搜索。
+        搜索结果是索引摘要，若需要完整细节、来源或关联主题，再调用 memory_read。
 
         Args:
             query(string): 要搜索的内容或关键词。
@@ -4537,7 +4539,9 @@ class PrivateMemoryBridge(Star):
 
     @_WAKE_TOOL_DECORATOR(name="memory_read")
     async def memory_read_tool(self, event: AstrMessageEvent, **kwargs):
-        """读取某一条主题长期记忆的完整内容、来源与最近版本。
+        """读取指定主题记忆的完整内容、来源和关联主题。
+        先 memory_search 定位，再 memory_read 深入读取；需要时沿 related_topics 继续探索。
+        来源与关联是辅助线索，推断类内容不可当作主人明确说过的事实。
 
         Args:
             topic_key(string): 主题键（如 projects、preferences）。
@@ -4575,6 +4579,13 @@ class PrivateMemoryBridge(Star):
                 "status": topic.get("status"), "updated_at": topic.get("updated_at"),
                 "sources": [{"source_type": s.get("source_type"), "excerpt": s.get("excerpt", "")[:120]}
                             for s in (detail.get("sources") or [])[:5]],
+                "related_topics": [
+                    {"topic_key": (r.get("target_key") if int(r.get("source_memory_id") or 0) == int(topic.get("id") or 0) else r.get("source_key")),
+                     "topic_name": (r.get("target_name") if int(r.get("source_memory_id") or 0) == int(topic.get("id") or 0) else r.get("source_name")),
+                     "relation_type": r.get("relation_type"), "confidence": r.get("confidence")}
+                    for r in (detail.get("relations") or [])[:8]
+                ],
+                "usage_hint": "如需了解关联主题，可根据 related_topics 再调用 memory_read；不要把关联当作事实证明。",
             }, ensure_ascii=False)
         except Exception as exc:
             return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)

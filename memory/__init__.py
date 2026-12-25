@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.6.2 长期记忆子包。
+"""记忆心 v1.6.3 长期记忆子包。
 
 四层结构：
 - 原始聊天记忆 raw memory：沿用原有 messages / conversation_events（不改写）。

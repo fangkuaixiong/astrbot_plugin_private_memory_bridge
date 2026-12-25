@@ -344,6 +344,21 @@ def run_all(base):
     conn4.commit()
     g2 = mem.graph(owner)
     check("关系边返回", any(int(e["source_memory_id"]) == int(t_tech["id"]) for e in g2["edges"]))
+
+    # 17.1 Claude 式主题导航：相关主题自动建立双向关联，弱相关主题不强行关联
+    rel_a, _ = store.create_topic(conn4, owner, "astrbot_project", "AstrBot 项目",
+                                  "主人正在开发 AstrBot 记忆心插件，优化长期记忆检索与整理。")
+    rel_b, _ = store.create_topic(conn4, owner, "memory_design", "记忆架构",
+                                  "主人正在优化 AstrBot 记忆心插件的主题记忆与长期记忆检索。")
+    rel_c, _ = store.create_topic(conn4, owner, "tea_preference", "饮茶偏好",
+                                  "主人喜欢高山乌龙茶，偏好清香型茶叶。")
+    mem._link_related_topics(conn4, owner, rel_a)
+    rel_rows = store.list_relations(conn4, owner, limit=1000)
+    linked_ab = any(int(r.get("source_memory_id") or 0) == rel_a and int(r.get("target_memory_id") or 0) == rel_b for r in rel_rows)
+    linked_ba = any(int(r.get("source_memory_id") or 0) == rel_b and int(r.get("target_memory_id") or 0) == rel_a for r in rel_rows)
+    linked_ac = any(int(r.get("source_memory_id") or 0) == rel_a and int(r.get("target_memory_id") or 0) == rel_c for r in rel_rows)
+    check("相关主题建立双向导航关系", linked_ab and linked_ba)
+    check("无关主题不会被强行关联", not linked_ac)
     sr = mem.search(owner, "手冲咖啡", limit=10)
     check("搜索同时返回主题与原始消息", sr.get("ok") and isinstance(sr.get("topics"), list)
           and isinstance(sr.get("messages"), list))
