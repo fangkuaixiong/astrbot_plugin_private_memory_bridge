@@ -54,8 +54,8 @@ root = os.path.dirname(os.path.abspath(__file__))
 mod = load(sys.argv[1] if len(sys.argv) > 1 else os.path.join(root, "..", "main.py"))
 main_py = sys.argv[1] if len(sys.argv) > 1 else os.path.join(root, "..", "main.py")
 schema = json.load(open(os.path.join(os.path.dirname(main_py), "_conf_schema.json"), encoding="utf-8"))
-app_js = open(os.path.join(os.path.dirname(main_py), "views", "history", "app.js"), encoding="utf-8").read()
-index_html = open(os.path.join(os.path.dirname(main_py), "views", "history", "index.html"), encoding="utf-8").read()
+app_js = open(os.path.join(os.path.dirname(main_py), "views", "old_history", "app.js"), encoding="utf-8").read()
+index_html = open(os.path.join(os.path.dirname(main_py), "views", "old_history", "index.html"), encoding="utf-8").read()
 
 fails = 0
 

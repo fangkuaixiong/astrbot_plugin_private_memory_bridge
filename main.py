@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.5.20
+"""记忆心 v1.6.2
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
+
+v1.6.0 新增长期记忆：主题记忆（memory_topics）、来源追踪、版本历史、候选队列与后台整理、
+按需检索、LLM 记忆工具与 WebUI「记忆中心」；原有 messages 原始聊天记录保持不变。
 
 - 不改 AstrBot 核心，不直接读取 AstrBot 裸数据库。
 - 只处理私聊（群聊跳过）。
@@ -19,6 +22,7 @@ import asyncio
 import inspect
 import math
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -49,13 +53,28 @@ except Exception:
     MessageChain = None
     Plain = None
 
+# v1.6.0 长期记忆子包（与本文件同目录的 memory/ 包）
+try:
+    from .memory import MemoryManager as _MemoryManager
+    from .memory import store as _memory_store
+    from .memory import retriever as _memory_retriever
+except Exception:
+    try:
+        from memory import MemoryManager as _MemoryManager
+        from memory import store as _memory_store
+        from memory import retriever as _memory_retriever
+    except Exception:
+        _MemoryManager = None
+        _memory_store = None
+        _memory_retriever = None
+
 _WAKE_TOOL_DECORATOR = getattr(filter, "llm_tool", None)
 if _WAKE_TOOL_DECORATOR is None:
     def _WAKE_TOOL_DECORATOR(*args, **kwargs):
         return lambda f: f
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.5.20"
+_VERSION = "1.6.2"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 _WAKE_NOTICE_MARK = "<!--private-memory-bridge-wake-->"
 
@@ -75,6 +94,40 @@ _NO_RECALL_NOTICES = {
     "no_keywords": "本轮没能从这句话里提取出检索线索，未查询历史记录。不要据此推断用户以前说过什么。",
     "no_sessions": "本轮未能读取到可用的历史会话，未做记忆检索。不要据此推断用户以前说过什么。",
     "truncated": "本轮历史记录较多，只带了前几条，后面的没有展开。没展开的部分不要凭印象补。",
+}
+
+# v1.6.0 长期记忆配置项（WebUI 配置表单、记忆中心设置页、api_get_config / api_set_config 共用）
+_MEMORY_CONFIG_KEYS = [
+    "memory_center_enabled", "memory_extract_enabled", "memory_organize_enabled",
+    "memory_conflict_mode", "memory_tools_read_enabled", "memory_tools_write_enabled",
+    "memory_tool_delete_enabled", "memory_inject_enabled", "memory_inject_top_k",
+    "memory_inject_max_chars", "memory_min_score", "memory_organize_batch",
+    "memory_organize_min_candidates", "memory_organize_interval_min", "memory_candidates_max",
+    "memory_model_id", "memory_model_timeout",
+]
+_MEMORY_CONFIG_DEFAULTS = {
+    "memory_center_enabled": True,
+    "memory_extract_enabled": True,
+    "memory_organize_enabled": True,
+    "memory_conflict_mode": "cautious",
+    "memory_tools_read_enabled": True,
+    "memory_tools_write_enabled": True,
+    "memory_tool_delete_enabled": False,
+    "memory_inject_enabled": True,
+    "memory_inject_top_k": 4,
+    "memory_inject_max_chars": 800,
+    "memory_min_score": 0.15,
+    "memory_organize_batch": 12,
+    "memory_organize_min_candidates": 20,
+    "memory_organize_interval_min": 60,
+    "memory_candidates_max": 500,
+    "memory_model_id": "",
+    "memory_model_timeout": 20,
+}
+_MEMORY_CONFIG_BOOLS = {
+    "memory_center_enabled", "memory_extract_enabled", "memory_organize_enabled",
+    "memory_tools_read_enabled", "memory_tools_write_enabled", "memory_tool_delete_enabled",
+    "memory_inject_enabled",
 }
 
 
@@ -550,6 +603,23 @@ class PrivateMemoryBridge(Star):
         # 自我唤醒：状态持久化到插件数据目录，循环任务与模型刷新任务同生命周期
         self._wake_cache = None
         self._wake_task = None
+        # 状态落盘走单线程写盘队列，避免在事件循环线程里做同步文件 IO；
+        # _wake_last_save_ts 用于合并同一条消息里入口钩子与 LLM 钩子的重复保存。
+        self._wake_last_save_ts = 0.0
+        try:
+            self._wake_save_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="pmb-state"
+            )
+        except Exception:
+            self._wake_save_executor = None
+        # v1.6.0 长期记忆：MemoryManager + 后台整理任务（每 60 秒检查一次是否到点）
+        self._memory = None
+        self._memory_task = None
+        try:
+            if _MemoryManager is not None:
+                self._memory = _MemoryManager(self)
+        except Exception as exc:
+            logger.debug("[private-memory-bridge] 长期记忆模块初始化失败: %s", exc)
         # 工具 Agent 需要 AstrMessageEvent 作为执行上下文；只缓存目标私聊最近一次事件。
         # 不持久化事件对象，重启后须等目标私聊再次发言才能启用工具循环。
         self._wake_last_event = None
@@ -575,6 +645,11 @@ class PrivateMemoryBridge(Star):
             pass
         try:
             self._wake_task = asyncio.create_task(self._wake_loop())
+        except Exception:
+            pass
+        try:
+            if self._memory is not None:
+                self._memory_task = asyncio.create_task(self._memory_loop())
         except Exception:
             pass
         # 注册 WebUI API
@@ -606,6 +681,61 @@ class PrivateMemoryBridge(Star):
                 )
                 context.register_web_api(
                     f"/{_PLUGIN_NAME}/wake_now", self.api_wake_now, ["POST"], "立即自我唤醒"
+                )
+                # ---- v1.6.0 记忆中心 API ----
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/memory_owners", self.api_memory_owners, ["GET"], "记忆所属用户列表"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/memory_overview", self.api_memory_overview, ["POST"], "记忆总览"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/memory_topics", self.api_memory_topics, ["POST"], "主题记忆列表"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/memory_topic_detail", self.api_memory_topic_detail, ["POST"], "主题记忆详情"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/memory_topic_save", self.api_memory_topic_save, ["POST"], "保存主题记忆"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/memory_topic_create", self.api_memory_topic_create, ["POST"], "新建主题记忆"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/memory_topic_action", self.api_memory_topic_action, ["POST"], "归档/恢复/删除主题"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/memory_topic_reorganize", self.api_memory_topic_reorganize, ["POST"], "单主题重新整理"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/memory_conflicts", self.api_memory_conflicts, ["POST"], "待确认冲突列表"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/memory_conflict_resolve", self.api_memory_conflict_resolve, ["POST"], "确认/拒绝冲突"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/memory_search", self.api_memory_search, ["POST"], "搜索记忆"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/memory_graph", self.api_memory_graph, ["POST"], "记忆关系图"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/memory_history", self.api_memory_history, ["POST"], "记忆历史版本"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/memory_revision_restore", self.api_memory_revision_restore, ["POST"], "恢复历史版本"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/memory_organize_now", self.api_memory_organize_now, ["POST"], "立即整理记忆"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/memory_backfill_candidates", self.api_memory_backfill_candidates, ["POST"], "从已有聊天生成待整理候选"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/memory_export", self.api_memory_export, ["POST"], "导出长期记忆"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/memory_working", self.api_memory_working, ["POST"], "当前工作记忆"
                 )
                 logger.info("[private-memory-bridge] WebUI 已注册")
         except Exception as exc:
@@ -1032,6 +1162,12 @@ class PrivateMemoryBridge(Star):
                         "fact TEXT NOT NULL, keywords TEXT NOT NULL DEFAULT '', "
                         "verified INTEGER NOT NULL DEFAULT 0, ts REAL NOT NULL)"
                     )
+                    # v1.6.0 长期记忆表（向前兼容：只在旧库上新增表/索引，不改动 messages）
+                    if _memory_store is not None:
+                        try:
+                            _memory_store.ensure_schema(conn)
+                        except Exception as exc:
+                            logger.debug("[private-memory-bridge] 长期记忆表初始化失败: %s", exc)
                     conn.commit()
                     self._local_db_ready.add(path)
             return conn
@@ -1659,15 +1795,43 @@ class PrivateMemoryBridge(Star):
         self._wake_cache = state
         return state
 
-    def _wake_state_save(self):
+    def _wake_state_save(self, min_interval=0.0):
+        """后台保存唤醒状态。
+
+        序列化在调用线程完成（很小、很快），文件写入与 os.replace 交给单线程
+        写盘队列按顺序执行，既不在事件循环里同步写盘，也避免多个快照抢同一个
+        临时文件。min_interval > 0 时，距上次保存不足该秒数会跳过落盘（内存中的
+        状态仍是最新的），用于合并同一条消息里多个钩子的重复保存。
+        """
         path = self._wake_state_path()
         if not path:
             return
+        now = time.monotonic()
+        if min_interval and (now - float(self._wake_last_save_ts or 0)) < min_interval:
+            return
+        try:
+            payload = json.dumps(self._wake_state(), ensure_ascii=False)
+        except Exception as exc:
+            logger.debug("[private-memory-bridge] 自我唤醒状态序列化失败: %s", exc)
+            return
+        self._wake_last_save_ts = now
+        executor = getattr(self, "_wake_save_executor", None)
+        if executor is not None:
+            try:
+                executor.submit(self._wake_state_write, path, payload)
+                return
+            except Exception:
+                pass
+        self._wake_state_write(path, payload)
+
+    @staticmethod
+    def _wake_state_write(path, payload):
+        """真正落盘：临时文件 + os.replace，由写盘队列串行调用。"""
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             tmp = path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self._wake_state(), f, ensure_ascii=False)
+                f.write(payload)
             os.replace(tmp, path)
         except Exception as exc:
             logger.debug("[private-memory-bridge] 自我唤醒状态保存失败: %s", exc)
@@ -2691,7 +2855,7 @@ class PrivateMemoryBridge(Star):
                         activity.pop(old_umo, None)
                 st["last_user_ts"] = activity[umo]
                 st["last_user_umo"] = umo
-                self._wake_state_save()
+                self._wake_state_save(min_interval=1.0)
             except Exception:
                 pass
             conv = await self._current_conversation_id(umo)
@@ -2758,7 +2922,7 @@ class PrivateMemoryBridge(Star):
                 # 旧字段仅用于向后兼容；读取时必须匹配 last_user_umo 才会采用。
                 st["last_user_ts"] = activity[str(umo)]
                 st["last_user_umo"] = str(umo)
-                self._wake_state_save()
+                self._wake_state_save(min_interval=1.0)
             except Exception:
                 pass
             current_conv = await self._current_conversation_id(str(umo))
@@ -2800,6 +2964,22 @@ class PrivateMemoryBridge(Star):
                     )
                     if ok:
                         _mark_event_user_recorded(event)
+            # v1.6.0 主题长期记忆：按当前消息检索已整理的主题记忆并临时注入（按需，不全量注入）
+            mem = getattr(self, "_memory", None)
+            if (mem is not None and text and self._cfg("memory_center_enabled", True)
+                    and self._cfg("memory_inject_enabled", True)):
+                try:
+                    topic_injection, topic_hits = await asyncio.get_running_loop().run_in_executor(
+                        None, mem.retrieve_for_injection, str(umo), text
+                    )
+                    if topic_injection:
+                        ok_t = _inject_temp(req, topic_injection)
+                        if diag:
+                            logger.info("[pmb-diag] 主题长期记忆注入 %d 条 (temp=%s) hits=%s",
+                                        len(topic_hits), ok_t,
+                                        [h.get("topic_name") for h in topic_hits])
+                except Exception as topic_exc:
+                    logger.debug("[private-memory-bridge] 主题长期记忆注入失败: %s", topic_exc)
             try:
                 min_len = max(1, min(10, int(self._cfg("min_keyword_len", 2))))
                 max_entries = max(0, min(1000, int(self._cfg("max_entries", 8))))
@@ -3135,6 +3315,17 @@ class PrivateMemoryBridge(Star):
                     await asyncio.get_running_loop().run_in_executor(
                         None, self._local_write, str(umo), current_conv, "assistant", text
                     )
+                    # v1.6.0：把这一轮对话放进长期记忆候选队列（纯本地写，不调用模型）
+                    mem = getattr(self, "_memory", None)
+                    if mem is not None and self._cfg("memory_extract_enabled", True):
+                        try:
+                            user_text = _current_text(event)
+                            await asyncio.get_running_loop().run_in_executor(
+                                None, mem.collect_turn, str(umo), current_conv,
+                                user_text, text, _event_message_id(event),
+                            )
+                        except Exception as collect_exc:
+                            logger.debug("[private-memory-bridge] 收集记忆候选失败: %s", collect_exc)
         except Exception as exc:
             logger.debug("[private-memory-bridge] 记录回复失败: %s", exc)
 
@@ -3432,7 +3623,7 @@ class PrivateMemoryBridge(Star):
                     "context_snapshot_enabled", "context_snapshot_rounds", "context_snapshot_chars",
                     "adaptive_recall_enabled", "near_decay_rate", "fact_max_items",
                     "experimental_enabled", "singleflight_enabled", "singleflight_timeout", "singleflight_pending_max",
-                    "debug_logging"]
+                    "debug_logging"] + _MEMORY_CONFIG_KEYS
             # defaults 从 normal 预设派生，避免与档位数值不一致
             defaults = {
                 "config_preset": "normal",
@@ -3451,6 +3642,7 @@ class PrivateMemoryBridge(Star):
                 "self_wake_timeout": 8, "self_wake_detail": False,
             }
             defaults.update(dict(self._PRESETS["normal"]))
+            defaults.update(_MEMORY_CONFIG_DEFAULTS)
             values = {}
             for k in keys:
                 try:
@@ -3462,9 +3654,16 @@ class PrivateMemoryBridge(Star):
                 except Exception:
                     values[k] = defaults[k]
             schema = getattr(cfg, "schema", None) or {}
+            if not isinstance(schema, dict) or not schema:
+                try:
+                    with open(os.path.join(os.path.dirname(__file__), "_conf_schema.json"), "r", encoding="utf-8") as sf:
+                        schema = json.load(sf)
+                except Exception:
+                    schema = {}
             model_field = schema.get("keyword_model_id", {}) if isinstance(schema, dict) else {}
             models = list(model_field.get("options", []))
-            return {"ok": True, "config": values, "models": models}
+            return {"ok": True, "config": values, "models": models,
+                    "settings_schema": schema if isinstance(schema, dict) else {}}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -3504,8 +3703,8 @@ class PrivateMemoryBridge(Star):
                        "context_snapshot_enabled", "context_snapshot_rounds", "context_snapshot_chars",
                        "adaptive_recall_enabled", "near_decay_rate", "fact_max_items",
                        "experimental_enabled", "singleflight_enabled", "singleflight_timeout", "singleflight_pending_max",
-                       "debug_logging"]
-            bool_keys = {"local_history_enabled", "enabled", "experimental_enabled", "adaptive_recall_enabled",
+                       "debug_logging"] + _MEMORY_CONFIG_KEYS
+            bool_keys = set(_MEMORY_CONFIG_BOOLS) | {"local_history_enabled", "enabled", "experimental_enabled", "adaptive_recall_enabled",
                          "singleflight_enabled", "debug_logging", "context_snapshot_enabled",
                          "import_text_only", "self_wake_enabled", "self_wake_detail", "self_wake_tools_enabled", "self_wake_force_send"}
             for k in allowed:
@@ -3771,7 +3970,767 @@ class PrivateMemoryBridge(Star):
         lines = ["找到这些事实："] + [("✓ " if v else "· ") + f[:120] for _s, f, v in hits]
         yield event.plain_result("\n".join(lines))
 
+    # ---------------- v1.6.0 长期记忆：后台循环 / API / 工具 ----------------
+
+    async def _memory_loop(self):
+        """轻量轮询：每 60 秒检查一次是否达到后台整理条件（条数阈值 / 时间间隔）。"""
+        while True:
+            try:
+                await asyncio.sleep(60)
+                mem = getattr(self, "_memory", None)
+                if mem is not None and self._cfg("enabled", True) and self._cfg("memory_center_enabled", True):
+                    await mem.organize_tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("[private-memory-bridge] 记忆整理循环异常: %s", exc)
+                await asyncio.sleep(60)
+
+    async def _memory_api_body(self, payload):
+        """统一解析 WebAPI 请求体（JSON body 或直接传 dict）。"""
+        if isinstance(payload, dict) and payload:
+            return payload
+        body = {}
+        if _web_request is not None:
+            try:
+                body = await _web_request.json(default={})
+            except Exception:
+                try:
+                    body = await _web_request.get_json(silent=True) or {}
+                except Exception:
+                    body = {}
+        if isinstance(body, str):
+            try:
+                body = json.loads(body)
+            except Exception:
+                body = {}
+        if not isinstance(body, dict):
+            body = {}
+        if payload and isinstance(payload, dict):
+            merged = dict(payload)
+            merged.update(body)
+            return merged
+        return body
+
+    def _memory_owner_arg(self, body, key="owner"):
+        """读取并校验 owner 参数：只接受 AstrBot UMO 形态（含冒号）或纯数字 QQ 号，避免任意字符串建出垃圾库文件。"""
+        owner = str((body or {}).get(key) or (body or {}).get("umo") or "").strip()
+        if not owner or len(owner) > 200:
+            return ""
+        if ":" not in owner and not owner.isdigit():
+            return ""
+        return owner
+
+    async def api_memory_owners(self):
+        """列出记忆用户，并诊断仅含原始消息、尚未关联 UMO 的历史库。"""
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            owners = {}
+            try:
+                # 复用自我唤醒的目标解析：既支持完整 UMO，也支持从活动缓存/已有会话解析的纯 QQ 号。
+                wake_target = str(await self._wake_target_umo() or self._wake_config_target() or "").strip()
+                if wake_target and self._wake_is_private_umo(wake_target):
+                    owners[wake_target] = {"owner": wake_target, "label": "自我唤醒目标", "topics": 0}
+            except Exception:
+                pass
+            base = None
+            try:
+                base = self._local_base_dir()
+            except Exception:
+                base = None
+            if base and os.path.isdir(base):
+                for fn in os.listdir(base):
+                    if not (fn.startswith("history_") and fn.endswith(".db")):
+                        continue
+                    conn = None
+                    try:
+                        conn = sqlite3.connect(os.path.join(base, fn), timeout=3)
+                        def _remember_owner(raw_owner, topic_count=None):
+                            value = str(raw_owner or "").strip()
+                            if not value:
+                                return
+                            info = owners.setdefault(value, {"owner": value, "label": "", "topics": 0})
+                            if topic_count is not None:
+                                info["topics"] = int(topic_count or 0)
+                            info["label"] = info.get("label") or ("私聊 · " + value[-24:])
+
+                        try:
+                            rows = conn.execute(
+                                "SELECT owner_umo, COUNT(*) FROM memory_topics GROUP BY owner_umo"
+                            ).fetchall()
+                            for topic_owner, cnt in rows:
+                                _remember_owner(topic_owner, cnt)
+                        except sqlite3.Error:
+                            pass
+                        for table in ("memory_candidates", "memory_working"):
+                            try:
+                                rows = conn.execute(
+                                    "SELECT DISTINCT owner_umo FROM " + table +
+                                    " WHERE owner_umo IS NOT NULL AND owner_umo != ''"
+                                ).fetchall()
+                                for (memory_owner,) in rows:
+                                    _remember_owner(memory_owner)
+                            except sqlite3.Error:
+                                pass
+                    except Exception:
+                        continue
+                    finally:
+                        try:
+                            if conn is not None:
+                                conn.close()
+                        except Exception:
+                            pass
+
+            # messages 表属于“每 UMO 一库”，但表内没有 owner_umo，无法反向解开文件名哈希。
+            # 这里用已知 owner 的 MD5 文件键做精确匹配；未匹配项作为诊断信息显示，不猜用户身份。
+            known_keys = {}
+            for owner in owners:
+                try:
+                    key = hashlib.md5(str(owner).encode("utf-8")).hexdigest()[:16]
+                    known_keys[key] = owner
+                except Exception:
+                    pass
+            history_databases = []
+            unmatched_history = []
+            if base and os.path.isdir(base):
+                for fn in os.listdir(base):
+                    if not (fn.startswith("history_") and fn.endswith(".db")):
+                        continue
+                    path = os.path.join(base, fn)
+                    db_key = fn[len("history_"):-len(".db")]
+                    conn = None
+                    try:
+                        conn = sqlite3.connect(path, timeout=3)
+                        msg_count = 0
+                        conv_count = 0
+                        try:
+                            msg_count = int(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] or 0)
+                            conv_count = int(conn.execute(
+                                "SELECT COUNT(DISTINCT conversation_id) FROM messages "
+                                "WHERE conversation_id IS NOT NULL AND conversation_id!=''"
+                            ).fetchone()[0] or 0)
+                        except sqlite3.Error:
+                            pass
+                        matched_owner = known_keys.get(db_key, "")
+                        record = {"db_key": db_key[:8], "messages": msg_count,
+                                  "conversations": conv_count, "matched": bool(matched_owner)}
+                        history_databases.append(record)
+                        if matched_owner:
+                            info = owners.get(matched_owner)
+                            if info is not None:
+                                info["history_messages"] = msg_count
+                                info["history_conversations"] = conv_count
+                        elif msg_count:
+                            unmatched_history.append(record)
+                    except Exception:
+                        continue
+                    finally:
+                        try:
+                            if conn is not None:
+                                conn.close()
+                        except Exception:
+                            pass
+            return {"ok": True, "owners": list(owners.values()),
+                    "history_databases": history_databases,
+                    "unmatched_history": unmatched_history}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def api_memory_overview(self, payload=None):
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            mem = getattr(self, "_memory", None)
+            if mem is None:
+                return {"ok": False, "error": "长期记忆模块未加载"}
+            body = await self._memory_api_body(payload)
+            owner = self._memory_owner_arg(body)
+            if not owner:
+                try:
+                    resolved_target = str(await self._wake_target_umo() or "").strip()
+                except Exception:
+                    resolved_target = ""
+                if resolved_target and self._wake_is_private_umo(resolved_target):
+                    owner = resolved_target
+                else:
+                    result = await self._lookup_call(
+                        asyncio.get_running_loop().run_in_executor(None, self._memory_default_owner)
+                    )
+                    owner = str((result or {}).get("owner") or "")
+            if not owner:
+                return {"ok": False, "error": "还没有可用的用户记忆库，请先导入历史或聊几条消息"}
+            data = await asyncio.get_running_loop().run_in_executor(None, mem.overview, owner)
+            if data.get("ok"):
+                data["owner"] = owner
+            return data
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def _lookup_call(self, coro):
+        return await coro
+
+    def _memory_default_owner(self):
+        """默认 owner：优先自我唤醒目标，其次本地库里活跃主题最多的用户。"""
+        try:
+            # 和用户列表共用同一解析规则，避免配置为纯 QQ 号时总览找不到本地 UMO 库。
+            wake_target = str(self._wake_config_target() or "").strip()
+            if wake_target and self._wake_is_private_umo(wake_target):
+                return {"owner": wake_target}
+        except Exception:
+            pass
+        best, best_n = "", -1
+        try:
+            base = self._local_base_dir()
+            if base and os.path.isdir(base):
+                for fn in os.listdir(base):
+                    if not (fn.startswith("history_") and fn.endswith(".db")):
+                        continue
+                    conn = None
+                    try:
+                        conn = sqlite3.connect(os.path.join(base, fn), timeout=3)
+                        for owner, cnt in conn.execute(
+                            "SELECT owner_umo, COUNT(*) FROM memory_topics GROUP BY owner_umo"
+                        ).fetchall():
+                            if int(cnt or 0) > best_n:
+                                best, best_n = str(owner), int(cnt or 0)
+                    except Exception:
+                        continue
+                    finally:
+                        try:
+                            if conn is not None:
+                                conn.close()
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+        return {"owner": best}
+
+    async def api_memory_topics(self, payload=None):
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            mem = getattr(self, "_memory", None)
+            if mem is None:
+                return {"ok": False, "error": "长期记忆模块未加载"}
+            body = await self._memory_api_body(payload)
+            owner = self._memory_owner_arg(body)
+            if not owner:
+                return {"ok": False, "error": "缺少 owner 参数"}
+            return await asyncio.get_running_loop().run_in_executor(
+                None, mem.list_topics, owner, str(body.get("status") or "all"), str(body.get("q") or "")
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def api_memory_topic_detail(self, payload=None):
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            mem = getattr(self, "_memory", None)
+            if mem is None:
+                return {"ok": False, "error": "长期记忆模块未加载"}
+            body = await self._memory_api_body(payload)
+            owner = self._memory_owner_arg(body)
+            topic_id = body.get("topic_id") or body.get("id")
+            if not owner or topic_id is None:
+                return {"ok": False, "error": "缺少参数"}
+            return await asyncio.get_running_loop().run_in_executor(
+                None, mem.topic_detail, owner, int(topic_id)
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def api_memory_topic_save(self, payload=None):
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            mem = getattr(self, "_memory", None)
+            if mem is None:
+                return {"ok": False, "error": "长期记忆模块未加载"}
+            body = await self._memory_api_body(payload)
+            owner = self._memory_owner_arg(body)
+            topic_id = body.get("topic_id") or body.get("id")
+            if not owner or topic_id is None:
+                return {"ok": False, "error": "缺少参数"}
+            fields = {k: body.get(k) for k in ("content", "summary", "topic_name", "importance", "confidence", "reason") if k in body}
+            return await asyncio.get_running_loop().run_in_executor(
+                None, mem.save_topic, owner, int(topic_id), fields, "user", "manual_edit"
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def api_memory_topic_create(self, payload=None):
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            mem = getattr(self, "_memory", None)
+            if mem is None:
+                return {"ok": False, "error": "长期记忆模块未加载"}
+            body = await self._memory_api_body(payload)
+            owner = self._memory_owner_arg(body)
+            if not owner:
+                return {"ok": False, "error": "缺少 owner 参数"}
+            fields = {k: body.get(k) for k in ("topic_key", "topic_name", "content", "importance", "confidence", "source_type", "reason")}
+            return await asyncio.get_running_loop().run_in_executor(
+                None, mem.create_topic, owner, fields, "user"
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def api_memory_topic_action(self, payload=None):
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            mem = getattr(self, "_memory", None)
+            if mem is None:
+                return {"ok": False, "error": "长期记忆模块未加载"}
+            body = await self._memory_api_body(payload)
+            owner = self._memory_owner_arg(body)
+            topic_id = body.get("topic_id") or body.get("id")
+            action = str(body.get("action") or "")
+            if not owner or topic_id is None or not action:
+                return {"ok": False, "error": "缺少参数"}
+            return await asyncio.get_running_loop().run_in_executor(
+                None, mem.topic_action, owner, int(topic_id), action, "user"
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def api_memory_topic_reorganize(self, payload=None):
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            mem = getattr(self, "_memory", None)
+            if mem is None:
+                return {"ok": False, "error": "长期记忆模块未加载"}
+            body = await self._memory_api_body(payload)
+            owner = self._memory_owner_arg(body)
+            topic_id = body.get("topic_id") or body.get("id")
+            if not owner or topic_id is None:
+                return {"ok": False, "error": "缺少参数"}
+            return await mem.reorganize_topic(owner, int(topic_id))
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def api_memory_conflicts(self, payload=None):
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            mem = getattr(self, "_memory", None)
+            if mem is None:
+                return {"ok": False, "error": "长期记忆模块未加载"}
+            body = await self._memory_api_body(payload)
+            owner = self._memory_owner_arg(body)
+            if not owner:
+                return {"ok": False, "error": "缺少 owner 参数"}
+            return await asyncio.get_running_loop().run_in_executor(None, mem.list_conflicts, owner)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def api_memory_conflict_resolve(self, payload=None):
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            mem = getattr(self, "_memory", None)
+            if mem is None:
+                return {"ok": False, "error": "长期记忆模块未加载"}
+            body = await self._memory_api_body(payload)
+            owner = self._memory_owner_arg(body)
+            cid = body.get("candidate_id") or body.get("id")
+            if not owner or cid is None:
+                return {"ok": False, "error": "缺少参数"}
+            accept = bool(body.get("accept"))
+            return await asyncio.get_running_loop().run_in_executor(
+                None, mem.resolve_conflict, owner, int(cid), accept
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def api_memory_search(self, payload=None):
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            mem = getattr(self, "_memory", None)
+            if mem is None:
+                return {"ok": False, "error": "长期记忆模块未加载"}
+            body = await self._memory_api_body(payload)
+            owner = self._memory_owner_arg(body)
+            q = str(body.get("q") or body.get("query") or "").strip()
+            if not owner or not q:
+                return {"ok": False, "error": "缺少参数"}
+            return await asyncio.get_running_loop().run_in_executor(
+                None, mem.search, owner, q, int(body.get("limit") or 20)
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def api_memory_graph(self, payload=None):
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            mem = getattr(self, "_memory", None)
+            if mem is None:
+                return {"ok": False, "error": "长期记忆模块未加载"}
+            body = await self._memory_api_body(payload)
+            owner = self._memory_owner_arg(body)
+            if not owner:
+                return {"ok": False, "error": "缺少 owner 参数"}
+            return await asyncio.get_running_loop().run_in_executor(None, mem.graph, owner)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def api_memory_history(self, payload=None):
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            mem = getattr(self, "_memory", None)
+            if mem is None:
+                return {"ok": False, "error": "长期记忆模块未加载"}
+            body = await self._memory_api_body(payload)
+            owner = self._memory_owner_arg(body)
+            if not owner:
+                return {"ok": False, "error": "缺少 owner 参数"}
+            return await asyncio.get_running_loop().run_in_executor(
+                None, mem.history, owner, int(body.get("limit") or 100)
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def api_memory_revision_restore(self, payload=None):
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            mem = getattr(self, "_memory", None)
+            if mem is None:
+                return {"ok": False, "error": "长期记忆模块未加载"}
+            body = await self._memory_api_body(payload)
+            owner = self._memory_owner_arg(body)
+            rid = body.get("revision_id") or body.get("id")
+            if not owner or rid is None:
+                return {"ok": False, "error": "缺少参数"}
+            return await asyncio.get_running_loop().run_in_executor(
+                None, mem.restore_revision, owner, int(rid)
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def api_memory_organize_now(self, payload=None):
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            mem = getattr(self, "_memory", None)
+            if mem is None:
+                return {"ok": False, "error": "长期记忆模块未加载"}
+            body = await self._memory_api_body(payload)
+            owner = self._memory_owner_arg(body)
+            if not owner:
+                return {"ok": False, "error": "缺少 owner 参数"}
+            return await mem.organize(owner, manual=True, batch_size=body.get("batch_size"))
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def api_memory_backfill_candidates(self, payload=None):
+        """用户确认后，把旧 messages 分批转换成候选；不覆盖原始聊天，也不直接调用模型。"""
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            mem = getattr(self, "_memory", None)
+            if mem is None:
+                return {"ok": False, "error": "长期记忆模块未加载"}
+            body = await self._memory_api_body(payload)
+            owner = self._memory_owner_arg(body)
+            if not owner:
+                return {"ok": False, "error": "缺少或无效的用户标识"}
+            limit = body.get("limit", 200)
+            return await asyncio.get_running_loop().run_in_executor(
+                None, mem.backfill_candidates, owner, limit
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def api_memory_export(self, payload=None):
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            mem = getattr(self, "_memory", None)
+            if mem is None:
+                return {"ok": False, "error": "长期记忆模块未加载"}
+            body = await self._memory_api_body(payload)
+            owner = self._memory_owner_arg(body)
+            if not owner:
+                return {"ok": False, "error": "缺少 owner 参数"}
+            return await asyncio.get_running_loop().run_in_executor(None, mem.export_all, owner)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def api_memory_working(self, payload=None):
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            mem = getattr(self, "_memory", None)
+            if mem is None:
+                return {"ok": False, "error": "长期记忆模块未加载"}
+            body = await self._memory_api_body(payload)
+            owner = self._memory_owner_arg(body)
+            if not owner:
+                return {"ok": False, "error": "缺少 owner 参数"}
+            return await asyncio.get_running_loop().run_in_executor(None, mem.working_get, owner)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    # ---------------- v1.6.0 LLM 记忆工具 ----------------
+
+    def _memory_tool_context(self, event, need_write=False, need_delete=False):
+        """校验工具调用来源与权限，返回 (owner, None) 或 (None, error)。"""
+        umo = ""
+        try:
+            umo = getattr(event, "unified_msg_origin", "")
+            if callable(umo):
+                umo = umo()
+            umo = str(umo or "").strip()
+        except Exception:
+            umo = ""
+        if not umo:
+            return None, "无法确定当前会话"
+        if not self._wake_is_private_umo(umo):
+            return None, "记忆工具只能在私聊中使用"
+        if not self._cfg("memory_center_enabled", True):
+            return None, "长期记忆功能未开启"
+        if not self._cfg("memory_tools_read_enabled", True):
+            return None, "模型自主读取记忆未开启"
+        if need_write and not self._cfg("memory_tools_write_enabled", True):
+            return None, "模型自主修改记忆未开启"
+        if need_delete and not self._cfg("memory_tool_delete_enabled", False):
+            return None, "模型删除记忆未开启"
+        return umo, None
+
+    @_WAKE_TOOL_DECORATOR(name="memory_search")
+    async def memory_search_tool(self, event: AstrMessageEvent, **kwargs):
+        """按关键词搜索主人的长期主题记忆，返回最相关的几条（按需读取，不要每次都调用）。
+
+        Args:
+            query(string): 要搜索的内容或关键词。
+            limit(number): 最多返回几条，1-8，默认 4。
+        """
+        owner, err = self._memory_tool_context(event)
+        if err:
+            return json.dumps({"ok": False, "error": err}, ensure_ascii=False)
+        mem = getattr(self, "_memory", None)
+        if mem is None:
+            return json.dumps({"ok": False, "error": "长期记忆模块未加载"}, ensure_ascii=False)
+        query = str(kwargs.get("query") or "").strip()
+        if not query:
+            return json.dumps({"ok": False, "error": "缺少 query"}, ensure_ascii=False)
+        try:
+            limit = max(1, min(8, int(kwargs.get("limit") or 4)))
+            res = await asyncio.get_running_loop().run_in_executor(None, mem.search, owner, query, limit)
+            if not res.get("ok"):
+                return json.dumps(res, ensure_ascii=False)
+            topics = [{"topic_key": t.get("topic_key"), "topic_name": t.get("topic_name"),
+                       "content": t.get("content"), "importance": t.get("importance"),
+                       "confidence": t.get("confidence"), "score": t.get("score")}
+                      for t in (res.get("topics") or [])[:limit]]
+            return json.dumps({"ok": True, "topics": topics}, ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+
+    @_WAKE_TOOL_DECORATOR(name="memory_read")
+    async def memory_read_tool(self, event: AstrMessageEvent, **kwargs):
+        """读取某一条主题长期记忆的完整内容、来源与最近版本。
+
+        Args:
+            topic_key(string): 主题键（如 projects、preferences）。
+        """
+        owner, err = self._memory_tool_context(event)
+        if err:
+            return json.dumps({"ok": False, "error": err}, ensure_ascii=False)
+        mem = getattr(self, "_memory", None)
+        if mem is None:
+            return json.dumps({"ok": False, "error": "长期记忆模块未加载"}, ensure_ascii=False)
+        key = str(kwargs.get("topic_key") or "").strip()
+        if not key:
+            return json.dumps({"ok": False, "error": "缺少 topic_key"}, ensure_ascii=False)
+        try:
+            res = await asyncio.get_running_loop().run_in_executor(None, mem.list_topics, owner, "all", "")
+            if not res.get("ok"):
+                return json.dumps(res, ensure_ascii=False)
+            target = None
+            for t in res.get("topics") or []:
+                if str(t.get("topic_key")) == key:
+                    target = t
+                    break
+            if target is None:
+                return json.dumps({"ok": False, "error": "没有找到该主题记忆"}, ensure_ascii=False)
+            detail = await asyncio.get_running_loop().run_in_executor(
+                None, mem.topic_detail, owner, int(target["id"])
+            )
+            if not detail.get("ok"):
+                return json.dumps(detail, ensure_ascii=False)
+            topic = detail.get("topic") or {}
+            return json.dumps({
+                "ok": True, "topic_key": topic.get("topic_key"), "topic_name": topic.get("topic_name"),
+                "content": topic.get("content"), "summary": topic.get("summary"),
+                "importance": topic.get("importance"), "confidence": topic.get("confidence"),
+                "status": topic.get("status"), "updated_at": topic.get("updated_at"),
+                "sources": [{"source_type": s.get("source_type"), "excerpt": s.get("excerpt", "")[:120]}
+                            for s in (detail.get("sources") or [])[:5]],
+            }, ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+
+    @_WAKE_TOOL_DECORATOR(name="memory_create")
+    async def memory_create_tool(self, event: AstrMessageEvent, **kwargs):
+        """新建或追加一条主题长期记忆（只在主人明确说出长期有用的事实/偏好时使用）。
+
+        Args:
+            topic_key(string): 主题键，如 user_profile、preferences、projects、life_events、other。
+            topic_name(string): 主题中文名。
+            content(string): 记忆正文（第三人称「主人」表述，简短）。
+            importance(number): 重要度 0-1，可选，默认 0.6。
+        """
+        owner, err = self._memory_tool_context(event, need_write=True)
+        if err:
+            return json.dumps({"ok": False, "error": err}, ensure_ascii=False)
+        mem = getattr(self, "_memory", None)
+        if mem is None:
+            return json.dumps({"ok": False, "error": "长期记忆模块未加载"}, ensure_ascii=False)
+        try:
+            payload = {
+                "topic_key": kwargs.get("topic_key") or "other",
+                "topic_name": kwargs.get("topic_name") or "",
+                "content": str(kwargs.get("content") or "").strip(),
+                "importance": kwargs.get("importance", 0.6),
+                "confidence": 0.9,
+                "source_type": "explicit",
+                "reason": "model_tool_create",
+            }
+            res = await asyncio.get_running_loop().run_in_executor(None, mem.create_topic, owner, payload, "model_tool")
+            if res.get("ok"):
+                t = res.get("topic") or {}
+                return json.dumps({"ok": True, "mode": res.get("mode"), "topic_key": t.get("topic_key"),
+                                   "topic_name": t.get("topic_name")}, ensure_ascii=False)
+            return json.dumps(res, ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+
+    @_WAKE_TOOL_DECORATOR(name="memory_update")
+    async def memory_update_tool(self, event: AstrMessageEvent, **kwargs):
+        """改写某条主题长期记忆的正文，旧内容自动保存为历史版本（可恢复）。
+
+        Args:
+            topic_key(string): 要更新的主题键。
+            content(string): 新的完整正文。
+            reason(string): 修改原因，可选。
+        """
+        owner, err = self._memory_tool_context(event, need_write=True)
+        if err:
+            return json.dumps({"ok": False, "error": err}, ensure_ascii=False)
+        mem = getattr(self, "_memory", None)
+        if mem is None:
+            return json.dumps({"ok": False, "error": "长期记忆模块未加载"}, ensure_ascii=False)
+        key = str(kwargs.get("topic_key") or "").strip()
+        content = str(kwargs.get("content") or "").strip()
+        if not key or not content:
+            return json.dumps({"ok": False, "error": "缺少 topic_key 或 content"}, ensure_ascii=False)
+        try:
+            loop = asyncio.get_running_loop()
+            res = await loop.run_in_executor(None, mem.list_topics, owner, "active", "")
+            target = None
+            for t in res.get("topics") or []:
+                if str(t.get("topic_key")) == key:
+                    target = t
+                    break
+            if target is None:
+                return json.dumps({"ok": False, "error": "没有找到该主题，请先用 memory_create 创建"},
+                                  ensure_ascii=False)
+            out = await loop.run_in_executor(
+                None, mem.save_topic, owner, int(target["id"]),
+                {"content": content, "reason": str(kwargs.get("reason") or "model_tool_update")[:200],
+                 "source_type": "observed"}, "model_tool", "model_tool_update",
+            )
+            if out.get("ok"):
+                return json.dumps({"ok": True, "changed": out.get("changed"), "topic_key": key},
+                                  ensure_ascii=False)
+            return json.dumps(out, ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+
+    @_WAKE_TOOL_DECORATOR(name="memory_archive")
+    async def memory_archive_tool(self, event: AstrMessageEvent, **kwargs):
+        """归档一条不再有效的主题长期记忆（可恢复，不会删除）。
+
+        Args:
+            topic_key(string): 要归档的主题键。
+        """
+        return await self._memory_simple_action(event, kwargs, "archive", need_delete=False)
+
+    @_WAKE_TOOL_DECORATOR(name="memory_restore")
+    async def memory_restore_tool(self, event: AstrMessageEvent, **kwargs):
+        """把归档或删除的主题长期记忆恢复为有效状态。
+
+        Args:
+            topic_key(string): 要恢复的主题键。
+        """
+        return await self._memory_simple_action(event, kwargs, "restore", need_delete=False)
+
+    @_WAKE_TOOL_DECORATOR(name="memory_delete")
+    async def memory_delete_tool(self, event: AstrMessageEvent, **kwargs):
+        """软删除一条主题长期记忆（默认关闭，需要在插件设置里允许模型删除记忆）。
+
+        Args:
+            topic_key(string): 要删除的主题键。
+        """
+        return await self._memory_simple_action(event, kwargs, "delete", need_delete=True)
+
+    async def _memory_simple_action(self, event, kwargs, action, need_delete):
+        owner, err = self._memory_tool_context(event, need_write=True, need_delete=need_delete)
+        if err:
+            return json.dumps({"ok": False, "error": err}, ensure_ascii=False)
+        mem = getattr(self, "_memory", None)
+        if mem is None:
+            return json.dumps({"ok": False, "error": "长期记忆模块未加载"}, ensure_ascii=False)
+        key = str(kwargs.get("topic_key") or "").strip()
+        if not key:
+            return json.dumps({"ok": False, "error": "缺少 topic_key"}, ensure_ascii=False)
+        try:
+            loop = asyncio.get_running_loop()
+            res = await loop.run_in_executor(None, mem.list_topics, owner, "all", "")
+            target = None
+            for t in res.get("topics") or []:
+                if str(t.get("topic_key")) == key:
+                    target = t
+                    break
+            if target is None:
+                return json.dumps({"ok": False, "error": "没有找到该主题记忆"}, ensure_ascii=False)
+            out = await loop.run_in_executor(
+                None, mem.topic_action, owner, int(target["id"]), action, "model_tool"
+            )
+            return json.dumps(out, ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+
     async def terminate(self):
+        # 退出前同步落盘一次最新状态，再等待写盘队列里已排队的快照写完，避免丢状态。
+        try:
+            path = self._wake_state_path()
+            if path and self._wake_cache is not None:
+                self._wake_state_write(path, json.dumps(self._wake_cache, ensure_ascii=False))
+        except Exception:
+            pass
+        executor = getattr(self, "_wake_save_executor", None)
+        if executor is not None:
+            try:
+                executor.shutdown(wait=True)
+            except Exception:
+                pass
+        self._wake_save_executor = None
+        mem_task = getattr(self, "_memory_task", None)
+        if mem_task is not None:
+            try:
+                mem_task.cancel()
+            except Exception:
+                pass
         wake_task = getattr(self, "_wake_task", None)
         if wake_task is not None:
             try:

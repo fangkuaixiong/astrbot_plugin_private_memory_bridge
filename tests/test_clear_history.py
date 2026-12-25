@@ -106,8 +106,8 @@ finally:
 
 
 # --- 二级确认弹窗文案检查 ---
-html_path = os.path.join(os.path.dirname(__file__), "..", "views", "history", "index.html")
-js_path = os.path.join(os.path.dirname(__file__), "..", "views", "history", "app.js")
+html_path = os.path.join(os.path.dirname(__file__), "..", "views", "old_history", "index.html")
+js_path = os.path.join(os.path.dirname(__file__), "..", "views", "old_history", "app.js")
 html = open(html_path, encoding="utf-8").read()
 js = open(js_path, encoding="utf-8").read()
 checks = {

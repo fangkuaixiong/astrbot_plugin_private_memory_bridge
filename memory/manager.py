@@ -1,0 +1,1243 @@
+# -*- coding: utf-8 -*-
+"""MemoryManager：记忆心 v1.6.2 长期记忆的总入口。
+
+职责：
+- 收集聊天轮次候选（不调用模型，不阻塞聊天）
+- 后台批量整理：调用模型提取候选 -> 校验 -> 按主题逐个更新（事务 + 版本 + 来源）
+- 冲突处理：谨慎模式下写入 conflict 候选等待人工确认；auto 模式才自动覆盖
+- 单主题重新整理、版本恢复、导出统计
+- 记忆检索与注入文本组装（供 on_llm_request 钩子调用）
+- 给 WebUI API / LLM 工具 / 自我唤醒提供统一的数据库读写
+
+所有以 sync_ 或直接返回 dict 的方法都是同步 sqlite3 操作，调用方放到线程池执行；
+organize / reorganize_topic 是 async，内部用 run_in_executor 做 DB 读写。
+"""
+
+import asyncio
+import json
+import os
+import sqlite3
+import threading
+import time
+
+from . import extractor, retriever, store
+from .schemas import validate_candidate
+
+_DEFAULT_BATCH = 12
+_DEFAULT_TIMEOUT = 20
+
+
+class MemoryManager:
+    def __init__(self, plugin):
+        self.plugin = plugin
+        self._organize_lock = asyncio.Lock()
+        self._last_tick_error = ""
+
+    # ---------------- 基础工具 ----------------
+
+    def _cfg(self, key, default=None):
+        try:
+            return self.plugin._cfg(key, default)
+        except Exception:
+            return default
+
+    def _log(self, level, msg, *args):
+        try:
+            getattr(self.plugin.logger if hasattr(self.plugin, "logger") else None, level, None)
+        except Exception:
+            pass
+        try:
+            from astrbot.api import logger
+            getattr(logger, level, logger.info)(msg, *args)
+        except Exception:
+            pass
+
+    def _db(self, owner):
+        """借用插件已有的用户库打开逻辑（自动补建长期记忆表）。"""
+        conn = self.plugin._local_db(str(owner))
+        if conn is None:
+            return None
+        try:
+            store.ensure_schema(conn)
+        except Exception:
+            pass
+        return conn
+
+    @staticmethod
+    def _close(conn):
+        try:
+            if conn is not None:
+                conn.close()
+        except Exception:
+            pass
+
+    # ---------------- 候选采集 ----------------
+
+    def collect_turn(self, owner, conversation_id, user_text, assistant_text,
+                     message_id=None, ts=None):
+        """把一轮有效对话写入候选队列（pending），不做任何模型调用。"""
+        if not owner or not self._cfg("memory_extract_enabled", True):
+            return False
+        user_text = " ".join(str(user_text or "").split()).strip()
+        assistant_text = " ".join(str(assistant_text or "").split()).strip()
+        if not user_text and not assistant_text:
+            return False
+        # 太短的寒暄/单字回复没有长期价值，直接跳过
+        if len(user_text) < 2 and len(assistant_text) < 5:
+            return False
+        content = json.dumps(
+            {"user": user_text[:800], "assistant": assistant_text[:1200]},
+            ensure_ascii=False,
+        )
+        conn = None
+        try:
+            conn = self._db(owner)
+            if conn is None:
+                return False
+            store.add_candidate(
+                conn, owner, content, candidate_type="turn", importance=0.5,
+                status="pending", conversation_id=conversation_id,
+                message_id=message_id, ts=ts,
+            )
+            # 待整理队列也要有界：只限制 pending，已处理候选保留作审计记录。
+            try:
+                cap = max(50, min(5000, int(self._cfg("memory_candidates_max", 500))))
+                # 容量只限制待整理队列；accepted/rejected 等历史记录保留作审计，不占 pending 配额。
+                cnt = store.pending_count(conn, owner)
+                if cnt > cap:
+                    conn.execute(
+                        "DELETE FROM memory_candidates WHERE id IN ("
+                        "SELECT id FROM memory_candidates WHERE owner_umo=? AND status='pending' "
+                        "ORDER BY id ASC LIMIT ?)",
+                        (str(owner), cnt - cap),
+                    )
+            except Exception:
+                pass
+            conn.commit()
+            return True
+        except Exception as exc:
+            self._log("debug", "[private-memory-bridge] 收集记忆候选失败: %s", exc)
+            return False
+        finally:
+            self._close(conn)
+
+    def backfill_candidates(self, owner, limit=200):
+        """把已有 messages 中可配对的私聊轮次分批加入候选队列。
+
+        只新增 memory_candidates，不修改/删除 messages；每个用户消息只回填一次。
+        不直接调用模型，后续由后台阈值或用户手动整理。
+        """
+        if not owner:
+            return {"ok": False, "error": "缺少用户标识"}
+        if not self._cfg("memory_extract_enabled", True):
+            return {"ok": False, "error": "聊天候选采集已关闭，请先在设置中开启"}
+        try:
+            limit = max(1, min(500, int(limit or 200)))
+        except (TypeError, ValueError):
+            limit = 200
+        conn = None
+        try:
+            conn = self._db(owner)
+            if conn is None:
+                return {"ok": False, "error": "无法打开本地历史库"}
+            cap = max(50, min(5000, int(self._cfg("memory_candidates_max", 500))))
+            pending_count = store.pending_count(conn, owner)
+            available = max(0, cap - pending_count)
+            if available <= 0:
+                return {
+                    "ok": False,
+                    "error": "待整理候选队列已达到上限（%d），请先整理现有候选或提高候选队列上限。" % cap,
+                    "added": 0, "queue_count": pending_count, "queue_cap": cap,
+                }
+
+            rows = conn.execute(
+                "SELECT id, conversation_id, role, text, ts FROM messages "
+                "WHERE role IN ('user','assistant') AND conversation_id IS NOT NULL "
+                "AND conversation_id!='' ORDER BY conversation_id ASC, id ASC"
+            ).fetchall()
+            existing_ids = set()
+            for row in conn.execute(
+                "SELECT message_id FROM memory_candidates WHERE owner_umo=? "
+                "AND candidate_type='turn' AND payload LIKE 'history_backfill:v1:%' "
+                "AND message_id IS NOT NULL",
+                (str(owner),),
+            ).fetchall():
+                try:
+                    existing_ids.add(int(row[0]))
+                except (TypeError, ValueError):
+                    pass
+
+            # 每个会话按本地消息写入顺序配对：连续 user 消息合并为同一轮，
+            # 后续连续 assistant 回复也合并，避免 steering/连发历史只保留最后一句。
+            by_conv = {}
+            for row in rows:
+                by_conv.setdefault(str(row[1]), []).append(row)
+            pairs = []
+            for conv_id, conv_rows in by_conv.items():
+                pending_users = []
+                assistant_parts = []
+                for row in conv_rows:
+                    role = str(row[2] or "")
+                    if role == "user":
+                        if assistant_parts and pending_users:
+                            pairs.append((pending_users, assistant_parts, conv_id))
+                            pending_users = []
+                            assistant_parts = []
+                        pending_users.append(row)
+                    elif role == "assistant" and pending_users:
+                        text = str(row[3] or "").strip()
+                        if text:
+                            assistant_parts.append(text)
+                if pending_users and assistant_parts:
+                    pairs.append((pending_users, assistant_parts, conv_id))
+
+            # 优先回填较新的聊天，写入时仍按旧到新排序，便于队列阅读。
+            pairs.sort(key=lambda item: int(item[0][0][0]))
+            eligible = []
+            duplicate_count = 0
+            for user_rows, assistant_parts, conv_id in pairs:
+                # 使用本轮首条用户消息作为幂等锚点，所有连续用户输入都保留在候选正文中。
+                user_row = user_rows[0]
+                user_id = int(user_row[0])
+                if user_id in existing_ids:
+                    duplicate_count += 1
+                    continue
+                user_text = " ".join(" ".join(str(r[3] or "").split()) for r in user_rows).strip()
+                assistant_text = " ".join(" ".join(assistant_parts).split()).strip()
+                if len(user_text) < 2 and len(assistant_text) < 5:
+                    continue
+                eligible.append((user_row, conv_id, user_text[:800], assistant_text[:1200]))
+            chosen = eligible[-min(limit, available):]
+            now_ts = store.now_ts()
+            added = 0
+            for user_row, conv_id, user_text, assistant_text in chosen:
+                content = json.dumps(
+                    {"user": user_text, "assistant": assistant_text},
+                    ensure_ascii=False,
+                )
+                source_ts = int(float(user_row[4] or 0))
+                created_at = source_ts if source_ts > 0 else now_ts
+                store.add_candidate(
+                    conn, owner, content, candidate_type="turn", importance=0.5,
+                    status="pending", conversation_id=conv_id,
+                    message_id=int(user_row[0]),
+                    payload="history_backfill:v1:%d" % int(user_row[0]),
+                    ts=created_at,
+                )
+                added += 1
+            conn.commit()
+            queue_count = store.pending_count(conn, owner)
+            remaining = max(0, len(eligible) - len(chosen))
+            return {
+                "ok": True, "added": added, "eligible": len(eligible),
+                "skipped_duplicate": duplicate_count, "remaining_in_this_history": remaining,
+                "queue_count": queue_count, "queue_cap": cap, "batch_limit": limit,
+                "message": "已生成 %d 条待整理候选；原始聊天记录未被修改。" % added,
+            }
+        except Exception as exc:
+            try:
+                if conn is not None:
+                    conn.rollback()
+            except Exception:
+                pass
+            return {"ok": False, "error": str(exc)}
+        finally:
+            self._close(conn)
+
+    # ---------------- 整理（后台/手动） ----------------
+
+    async def _get_provider(self, owner):
+        ctx = getattr(self.plugin, "context", None)
+        if ctx is None:
+            return None
+        custom_id = str(self._cfg("memory_model_id", "") or "").strip()
+        if not custom_id:
+            custom_id = str(self._cfg("keyword_model_id", "") or "").strip()
+        provider = None
+        if custom_id:
+            try:
+                pm = getattr(ctx, "provider_manager", None)
+                getter = getattr(pm, "get_provider_by_id", None) if pm else None
+                if callable(getter):
+                    provider = await getter(custom_id)
+            except Exception:
+                provider = None
+            if provider is None:
+                try:
+                    g2 = getattr(ctx, "get_provider_by_id", None)
+                    if callable(g2):
+                        provider = await g2(custom_id)
+                except Exception:
+                    provider = None
+        if provider is None:
+            for name in ("get_using_provider_async", "get_using_provider"):
+                try:
+                    g = getattr(ctx, name, None)
+                    if not callable(g):
+                        continue
+                    provider = g(owner or None)
+                    if asyncio.iscoroutine(provider):
+                        provider = await provider
+                    if provider is not None:
+                        break
+                except Exception:
+                    provider = None
+        if provider is None:
+            try:
+                g = getattr(ctx, "get_using_provider_async", None)
+                if callable(g):
+                    provider = await g()
+            except Exception:
+                provider = None
+        if provider is None:
+            try:
+                g = getattr(ctx, "get_using_provider", None)
+                if callable(g):
+                    provider = g()
+                    if asyncio.iscoroutine(provider):
+                        provider = await provider
+            except Exception:
+                provider = None
+        return provider
+
+    async def _call_model(self, owner, prompt, timeout=None):
+        if timeout is None:
+            try:
+                timeout = max(3.0, min(60.0, float(self._cfg("memory_model_timeout", _DEFAULT_TIMEOUT))))
+            except (TypeError, ValueError):
+                timeout = float(_DEFAULT_TIMEOUT)
+        provider = await self._get_provider(owner)
+        if provider is None:
+            return None, "没有可用的模型（请先在插件配置里选择模型或确认当前会话模型可用）"
+        try:
+            resp = await asyncio.wait_for(provider.text_chat(prompt=prompt), timeout=timeout)
+        except asyncio.TimeoutError:
+            return None, "模型整理超时（%.0fs）" % timeout
+        except Exception as exc:
+            return None, "模型调用失败: %s" % exc
+        raw = str(getattr(resp, "completion_text", "") or resp or "").strip()
+        return raw, ""
+
+    def _prepare_batch(self, owner, batch_size):
+        """（线程池）取出待整理候选并标记 processing；返回 (rows, existing_topics)。"""
+        conn = None
+        try:
+            conn = self._db(owner)
+            if conn is None:
+                return [], []
+            store.recover_stale_processing(conn, owner)
+            rows = store.list_candidates(conn, owner, statuses=("pending",), limit=batch_size)
+            rows = [r for r in rows if r.get("candidate_type") == "turn"]
+            if not rows:
+                conn.commit()
+                return [], []
+            ts = store.now_ts()
+            ids = [int(r["id"]) for r in rows]
+            conn.executemany(
+                "UPDATE memory_candidates SET status='processing', processed_at=? "
+                "WHERE id=? AND status='pending'",
+                [(ts, i) for i in ids],
+            )
+            conn.commit()
+            topics = store.list_topics(conn, owner, statuses=("active",), limit=80)
+            return rows, topics
+        except Exception as exc:
+            self._log("debug", "[private-memory-bridge] 准备整理批次失败: %s", exc)
+            return [], []
+        finally:
+            self._close(conn)
+
+    def _restore_batch_pending(self, owner, rows, mark_failed=False):
+        conn = None
+        try:
+            conn = self._db(owner)
+            if conn is None:
+                return
+            status = "failed" if mark_failed else "pending"
+            ts = store.now_ts()
+            conn.executemany(
+                "UPDATE memory_candidates SET status=?, processed_at=? WHERE id=? AND status='processing'",
+                [(status, ts, int(r["id"])) for r in rows],
+            )
+            conn.commit()
+        except Exception:
+            pass
+        finally:
+            self._close(conn)
+
+    def _apply_items(self, owner, rows, items):
+        """（线程池）把校验收到的候选逐条落库；每条主题独立事务，失败不影响其它。"""
+        stats = {"created": 0, "appended": 0, "updated": 0, "conflicts": 0,
+                 "duplicates": 0, "ignored": 0, "errors": 0}
+        conn = None
+        try:
+            conn = self._db(owner)
+            if conn is None:
+                return stats
+            conflict_mode = str(self._cfg("memory_conflict_mode", "cautious") or "cautious").lower()
+            first = rows[0] if rows else {}
+            conv_id = str(first.get("conversation_id") or "")
+            msg_id = first.get("message_id")
+            ts = store.now_ts()
+            for item in items:
+                action = item.get("action") or "add"
+                if action == "ignore":
+                    stats["ignored"] += 1
+                    continue
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    existing = store.get_topic(conn, owner, topic_key=item["topic_key"])
+                    if existing is None:
+                        mid, created = store.create_topic(
+                            conn, owner, item["topic_key"], item["topic_name"], item["content"],
+                            importance=item["importance"], confidence=item["confidence"],
+                            source_type=item["source_type"],
+                            message_id=item.get("source_message_id") or msg_id,
+                            conversation_id=conv_id,
+                            reason=("extract:" + (item.get("reason") or action))[:200],
+                            changed_by="extractor", ts=ts,
+                        )
+                        conn.commit()
+                        stats["created" if created else "duplicates"] += 1
+                        continue
+                    if existing.get("status") != "active":
+                        # 已归档/删除的主题不自动复活，进入待确认冲突
+                        store.add_candidate(
+                            conn, owner, item["content"], candidate_type="conflict",
+                            importance=item["importance"], status="conflict",
+                            conversation_id=conv_id, message_id=msg_id,
+                            payload=json.dumps(item, ensure_ascii=False), ts=ts,
+                        )
+                        conn.commit()
+                        stats["conflicts"] += 1
+                        continue
+                    old_content = str(existing.get("content") or "")
+                    new_content = item["content"]
+                    if new_content in old_content or (old_content and old_content in new_content):
+                        conn.rollback()
+                        stats["duplicates"] += 1
+                        continue
+                    if action == "conflict":
+                        auto_ok = (conflict_mode == "auto" and item["source_type"] == "explicit"
+                                   and float(item["confidence"]) >= 0.75)
+                        if not auto_ok:
+                            store.add_candidate(
+                                conn, owner, new_content, candidate_type="conflict",
+                                importance=item["importance"], status="conflict",
+                                conversation_id=conv_id, message_id=msg_id,
+                                payload=json.dumps(item, ensure_ascii=False), ts=ts,
+                            )
+                            conn.commit()
+                            stats["conflicts"] += 1
+                            continue
+                        changed = store.update_topic(
+                            conn, owner, int(existing["id"]), new_content,
+                            reason=("conflict-auto:" + (item.get("reason") or ""))[:200],
+                            changed_by="extractor", source_type=item["source_type"],
+                            message_id=msg_id, conversation_id=conv_id, ts=ts,
+                        )
+                        conn.commit()
+                        stats["updated" if changed else "duplicates"] += 1
+                        continue
+                    # 默认 add：在主内容后追加新的一条，保留旧内容并记录版本
+                    res = store.append_to_topic(
+                        conn, owner, int(existing["id"]), new_content,
+                        source_type=item["source_type"], message_id=msg_id,
+                        conversation_id=conv_id,
+                        reason=("extract:" + (item.get("reason") or "append"))[:200], ts=ts,
+                    )
+                    conn.commit()
+                    stats["appended" if res == "appended" else "duplicates"] += 1
+                except Exception as exc:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    stats["errors"] += 1
+                    self._log("debug", "[private-memory-bridge] 应用候选失败: %s", exc)
+            try:
+                store.set_meta(conn, owner, "last_organize", str(ts))
+                store.set_meta(conn, owner, "last_organize_stats", json.dumps(stats, ensure_ascii=False))
+                conn.commit()
+            except Exception:
+                pass
+            return stats
+        except Exception as exc:
+            self._log("debug", "[private-memory-bridge] 落库整理结果失败: %s", exc)
+            return stats
+        finally:
+            self._close(conn)
+
+    def _mark_rows(self, owner, rows, status):
+        conn = None
+        try:
+            conn = self._db(owner)
+            if conn is None:
+                return
+            ts = store.now_ts()
+            conn.executemany(
+                "UPDATE memory_candidates SET status=?, processed_at=? WHERE id=?",
+                [(status, ts, int(r["id"])) for r in rows],
+            )
+            conn.commit()
+        except Exception:
+            pass
+        finally:
+            self._close(conn)
+
+    async def organize(self, owner, manual=False, batch_size=None):
+        """整理指定用户的一批候选；失败时候选退回 pending，不破坏已有记忆。"""
+        if not owner:
+            return {"ok": False, "error": "缺少用户标识"}
+        if not manual and not self._cfg("memory_organize_enabled", True):
+            return {"ok": True, "skipped": "disabled"}
+        try:
+            batch_size = int(batch_size or self._cfg("memory_organize_batch", _DEFAULT_BATCH))
+        except (TypeError, ValueError):
+            batch_size = _DEFAULT_BATCH
+        batch_size = max(1, min(40, batch_size))
+        loop = asyncio.get_running_loop()
+        async with self._organize_lock:
+            rows, topics = await loop.run_in_executor(None, self._prepare_batch, owner, batch_size)
+            if not rows:
+                return {"ok": True, "skipped": "no_candidates", "processed": 0}
+            turns = []
+            for r in rows:
+                try:
+                    data = json.loads(r.get("content") or "{}")
+                    if isinstance(data, dict):
+                        if data.get("user"):
+                            turns.append(("user", data.get("user")))
+                        if data.get("assistant"):
+                            turns.append(("assistant", data.get("assistant")))
+                        continue
+                except Exception:
+                    pass
+                turns.append(("user", str(r.get("content") or "")))
+            prompt = extractor.build_extract_prompt(turns, existing_topics=topics)
+            raw, err = await self._call_model(owner, prompt)
+            if raw is None:
+                await loop.run_in_executor(None, self._restore_batch_pending, owner, rows, False)
+                return {"ok": False, "error": err or "模型无输出", "processed": 0}
+            items, invalid = extractor.parse_extract_result(raw)
+            if not items and invalid:
+                # 模型输出无法解析：退回 pending，等待下次/人工重试
+                await loop.run_in_executor(None, self._restore_batch_pending, owner, rows, False)
+                return {"ok": False, "error": "模型输出不是合法的记忆 JSON，已退回待整理队列",
+                        "processed": 0}
+            stats = await loop.run_in_executor(None, self._apply_items, owner, rows, items)
+            await loop.run_in_executor(None, self._mark_rows, owner, rows, "accepted")
+            result = {"ok": True, "processed": len(rows), "items": len(items),
+                      "invalid": invalid, **stats}
+            self._log("info", "[private-memory-bridge] 记忆整理完成: %s", result)
+            return result
+
+    # ---------------- 后台循环支持 ----------------
+
+    def _pending_owners(self):
+        """扫描 histories 目录下所有用户库，返回 [(owner, pending_count, last_organize_ts)]。"""
+        base = None
+        try:
+            base = self.plugin._local_base_dir()
+        except Exception:
+            base = None
+        out = []
+        if not base or not os.path.isdir(base):
+            return out
+        for fn in os.listdir(base):
+            if not (fn.startswith("history_") and fn.endswith(".db")):
+                continue
+            path = os.path.join(base, fn)
+            conn = None
+            try:
+                conn = sqlite3.connect(path, timeout=3)
+                conn.execute("PRAGMA busy_timeout=3000")
+                rows = conn.execute(
+                    "SELECT owner_umo, COUNT(*) FROM memory_candidates WHERE status='pending' "
+                    "GROUP BY owner_umo"
+                ).fetchall()
+                for owner, cnt in rows:
+                    last = store.get_meta(conn, owner, "last_organize", "0")
+                    try:
+                        last_ts = float(last or 0)
+                    except (TypeError, ValueError):
+                        last_ts = 0.0
+                    out.append((str(owner), int(cnt or 0), last_ts))
+            except Exception:
+                continue
+            finally:
+                try:
+                    if conn is not None:
+                        conn.close()
+                except Exception:
+                    pass
+        return out
+
+    async def organize_tick(self):
+        """后台定时检查：达到条数阈值或距上次整理超过间隔就整理一批。"""
+        if not self._cfg("memory_organize_enabled", True):
+            return None
+        try:
+            min_c = max(1, min(200, int(self._cfg("memory_organize_min_candidates", 20))))
+            interval_min = max(0, min(1440, int(self._cfg("memory_organize_interval_min", 60))))
+        except (TypeError, ValueError):
+            min_c, interval_min = 20, 60
+        loop = asyncio.get_running_loop()
+        try:
+            owners = await loop.run_in_executor(None, self._pending_owners)
+        except Exception as exc:
+            self._last_tick_error = str(exc)
+            return None
+        now = time.time()
+        last_result = None
+        for owner, pending, last_ts in owners:
+            if self._organize_lock.locked():
+                break
+            due = pending >= min_c
+            if not due and pending > 0 and interval_min > 0 and (now - float(last_ts or 0)) >= interval_min * 60:
+                due = True
+            if not due:
+                continue
+            try:
+                last_result = await self.organize(owner, manual=False)
+            except Exception as exc:
+                self._last_tick_error = str(exc)
+                self._log("debug", "[private-memory-bridge] 后台整理异常: %s", exc)
+            break  # 每轮 tick 最多整理一个用户的一批，避免占满弱机
+        return last_result
+
+    # ---------------- 检索与注入 ----------------
+
+    def retrieve_for_injection(self, owner, query):
+        """（线程池）检索相关主题并返回注入文本；没有命中返回空串。"""
+        if not owner or not str(query or "").strip():
+            return "", []
+        if not self._cfg("memory_inject_enabled", True):
+            return "", []
+        try:
+            top_k = max(1, min(10, int(self._cfg("memory_inject_top_k", 4))))
+            max_chars = max(200, min(4000, int(self._cfg("memory_inject_max_chars", 800))))
+            min_score = max(0.0, min(1.0, float(self._cfg("memory_min_score", 0.15))))
+        except (TypeError, ValueError):
+            top_k, max_chars, min_score = 4, 800, 0.15
+        conn = None
+        try:
+            conn = self._db(owner)
+            if conn is None:
+                return "", []
+            hits = retriever.retrieve(conn, owner, query, top_k=top_k, max_chars=max_chars,
+                                      min_score=min_score)
+            if not hits:
+                return "", []
+            self._note_retrieval(conn, owner, hits)
+            conn.commit()
+            return retriever.format_injection(hits), [
+                {"id": h["id"], "topic_key": h["topic_key"], "topic_name": h["topic_name"],
+                 "score": h["score"]} for h in hits
+            ]
+        except Exception as exc:
+            self._log("debug", "[private-memory-bridge] 主题记忆检索失败: %s", exc)
+            return "", []
+        finally:
+            self._close(conn)
+
+    def _note_retrieval(self, conn, owner, hits):
+        try:
+            working = store.get_working(conn, owner)
+            events = list(working.get("recent_events") or [])
+            ts = store.now_ts()
+            for h in hits[:3]:
+                events.append({"ts": ts, "type": "recall",
+                               "topic_key": h.get("topic_key"), "topic_name": h.get("topic_name")})
+            top = hits[0] if hits else {}
+            store.set_working(
+                conn, owner,
+                current_topic=str(top.get("topic_name") or working.get("current_topic") or ""),
+                current_topic_key=str(top.get("topic_key") or working.get("current_topic_key") or ""),
+                recent_events=events[-20:],
+                unfinished=list(working.get("unfinished") or []),
+                ts=ts,
+            )
+        except Exception:
+            pass
+
+    # ---------------- 同步查询/管理（供 WebUI API 与 LLM 工具） ----------------
+
+    @staticmethod
+    def _topic_public(t):
+        if not t:
+            return None
+        out = dict(t)
+        out["source_type_label"] = ""
+        return out
+
+    def overview(self, owner):
+        conn = None
+        db_path = None
+        db_exists_before_open = False
+        try:
+            try:
+                db_path = self.plugin._local_db_path(str(owner))
+                db_exists_before_open = bool(db_path and os.path.isfile(db_path))
+            except Exception:
+                db_path = None
+            conn = self._db(owner)
+            if conn is None:
+                return {"ok": False, "error": "无法打开本地记忆库"}
+            now = store.now_ts()
+            raw_history = {"db_exists": db_exists_before_open, "messages": 0,
+                           "user_messages": 0, "assistant_messages": 0,
+                           "conversations": 0, "zero_timestamp": 0}
+            try:
+                raw_history["messages"] = int(conn.execute(
+                    "SELECT COUNT(*) FROM messages"
+                ).fetchone()[0] or 0)
+                role_rows = conn.execute(
+                    "SELECT role, COUNT(*) FROM messages GROUP BY role"
+                ).fetchall()
+                for role, count in role_rows:
+                    if role == "user":
+                        raw_history["user_messages"] = int(count or 0)
+                    elif role == "assistant":
+                        raw_history["assistant_messages"] = int(count or 0)
+                raw_history["conversations"] = int(conn.execute(
+                    "SELECT COUNT(DISTINCT conversation_id) FROM messages "
+                    "WHERE conversation_id IS NOT NULL AND conversation_id!=''"
+                ).fetchone()[0] or 0)
+                raw_history["zero_timestamp"] = int(conn.execute(
+                    "SELECT COUNT(*) FROM messages WHERE ts IS NULL OR ts<=0"
+                ).fetchone()[0] or 0)
+            except Exception:
+                pass
+            counts = {"active": 0, "archived": 0, "deleted": 0}
+            for row in conn.execute(
+                "SELECT status, COUNT(*) FROM memory_topics WHERE owner_umo=? GROUP BY status", (str(owner),)
+            ).fetchall():
+                counts[str(row[0])] = int(row[1] or 0)
+            cand = {}
+            for row in conn.execute(
+                "SELECT status, COUNT(*) FROM memory_candidates WHERE owner_umo=? GROUP BY status",
+                (str(owner),),
+            ).fetchall():
+                cand[str(row[0])] = int(row[1] or 0)
+            recent_topics = store.list_topics(conn, owner, statuses=("active", "archived"), limit=6)
+            recent_revisions = store.list_revisions(conn, owner=owner, limit=8, with_topic=True)
+            working = store.get_working(conn, owner)
+            # 健康检查
+            health = {"no_source": 0, "stale": 0, "conflicts": int(cand.get("conflict", 0)),
+                      "failed": int(cand.get("failed", 0)), "duplicates": 0}
+            seen_content = {}
+            for t in store.list_topics(conn, owner, statuses=("active",), limit=500):
+                src_n = conn.execute(
+                    "SELECT COUNT(*) FROM memory_sources WHERE memory_id=?", (int(t["id"]),)
+                ).fetchone()[0]
+                if not src_n:
+                    health["no_source"] += 1
+                if int(t.get("updated_at") or 0) and now - int(t["updated_at"]) > 30 * 86400:
+                    health["stale"] += 1
+                key = " ".join(str(t.get("content") or "").split())
+                if key:
+                    if key in seen_content:
+                        health["duplicates"] += 1
+                    else:
+                        seen_content[key] = t["id"]
+            db_size = 0
+            try:
+                if db_path and os.path.exists(db_path):
+                    db_size = os.path.getsize(db_path)
+            except Exception:
+                pass
+            last_org = store.get_meta(conn, owner, "last_organize", "0")
+            try:
+                last_org = int(float(last_org or 0))
+            except (TypeError, ValueError):
+                last_org = 0
+            stats_raw = store.get_meta(conn, owner, "last_organize_stats", "")
+            try:
+                last_stats = json.loads(stats_raw) if stats_raw else {}
+            except Exception:
+                last_stats = {}
+            fts_ok = bool(store.fts_available(conn))
+            return {
+                "ok": True,
+                "counts": counts,
+                "candidates": cand,
+                "pending": int(cand.get("pending", 0)),
+                "recent_topics": recent_topics,
+                "recent_revisions": recent_revisions,
+                "working": working,
+                "health": health,
+                "last_organize": last_org,
+                "last_stats": last_stats,
+                "db_size": db_size,
+                "raw_history": raw_history,
+                "fts": fts_ok,
+                "time": now,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        finally:
+            self._close(conn)
+
+    def list_topics(self, owner, status="all", q=""):
+        conn = None
+        try:
+            conn = self._db(owner)
+            if conn is None:
+                return {"ok": False, "error": "无法打开本地记忆库"}
+            if status == "all":
+                statuses = ("active", "archived")
+            elif status == "deleted":
+                statuses = ("deleted",)
+            else:
+                statuses = (status,)
+            rows = store.list_topics(conn, owner, statuses=statuses, q=q, limit=500)
+            for r in rows:
+                r["source_count"] = conn.execute(
+                    "SELECT COUNT(*) FROM memory_sources WHERE memory_id=?", (int(r["id"]),)
+                ).fetchone()[0]
+                r["revision_count"] = conn.execute(
+                    "SELECT COUNT(*) FROM memory_revisions WHERE memory_id=?", (int(r["id"]),)
+                ).fetchone()[0]
+            return {"ok": True, "topics": rows, "total": len(rows)}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        finally:
+            self._close(conn)
+
+    def topic_detail(self, owner, topic_id):
+        conn = None
+        try:
+            conn = self._db(owner)
+            if conn is None:
+                return {"ok": False, "error": "无法打开本地记忆库"}
+            topic = store.get_topic(conn, owner, topic_id=topic_id)
+            if topic is None:
+                return {"ok": False, "error": "主题记忆不存在"}
+            mid = int(topic["id"])
+            sources = store.list_sources(conn, mid, limit=50)
+            # 来源附上原始聊天文本（若原始消息仍在）
+            for s in sources:
+                if s.get("message_id"):
+                    row = conn.execute(
+                        "SELECT text, conversation_id, ts FROM messages WHERE id=?",
+                        (int(s["message_id"]),),
+                    ).fetchone()
+                    if row is not None:
+                        s["excerpt"] = str(row[0] or "")[:300]
+                        s["conversation_id"] = s.get("conversation_id") or row[1]
+                        s["message_ts"] = row[2]
+            revisions = store.list_revisions(conn, memory_id=mid, limit=50)
+            rels = [r for r in store.list_relations(conn, owner, limit=300)
+                    if int(r.get("source_memory_id") or 0) == mid or int(r.get("target_memory_id") or 0) == mid]
+            return {"ok": True, "topic": topic, "sources": sources,
+                    "revisions": revisions, "relations": rels}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        finally:
+            self._close(conn)
+
+    def save_topic(self, owner, topic_id, payload, changed_by="user", reason="manual_edit"):
+        """修改主题内容或元数据；名称变化同步更新 FTS，并写入可恢复版本。"""
+        conn = None
+        try:
+            conn = self._db(owner)
+            if conn is None:
+                return {"ok": False, "error": "无法打开本地记忆库"}
+            payload = payload or {}
+            conn.execute("BEGIN IMMEDIATE")
+            row = store.get_topic(conn, owner, topic_id=topic_id)
+            if row is None:
+                conn.rollback()
+                return {"ok": False, "error": "主题记忆不存在"}
+
+            content = str(payload.get("content") or row.get("content") or "").strip()
+            kwargs = {}
+            for key in ("summary", "importance", "confidence"):
+                if key in payload and payload.get(key) not in (None, ""):
+                    kwargs[key] = payload[key]
+            if "topic_name" in payload:
+                new_name = str(payload.get("topic_name") or "").strip()[:40]
+                kwargs["topic_name"] = new_name or row.get("topic_name")
+
+            changed = store.update_topic(
+                conn, owner, int(topic_id), content,
+                reason=str(payload.get("reason") or reason)[:200],
+                changed_by=changed_by,
+                source_type=str(payload.get("source_type") or "explicit"),
+                detail=str(payload.get("detail") or ""),
+                **kwargs,
+            )
+            conn.commit()
+            topic = store.get_topic(conn, owner, topic_id=topic_id)
+            return {"ok": True, "changed": bool(changed), "topic": topic}
+        except Exception as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            return {"ok": False, "error": str(exc)}
+        finally:
+            self._close(conn)
+
+    def create_topic(self, owner, payload, changed_by="user"):
+        conn = None
+        try:
+            conn = self._db(owner)
+            if conn is None:
+                return {"ok": False, "error": "无法打开本地记忆库"}
+            payload = payload or {}
+            content = str(payload.get("content") or "").strip()
+            if not content:
+                return {"ok": False, "error": "记忆内容不能为空"}
+            item = validate_candidate({
+                "topic_key": payload.get("topic_key") or "other",
+                "topic_name": payload.get("topic_name") or "",
+                "content": content,
+                "source_type": payload.get("source_type") or "explicit",
+                "importance": payload.get("importance", 0.6),
+                "confidence": payload.get("confidence", 0.9),
+            })
+            conn.execute("BEGIN IMMEDIATE")
+            existing = store.get_topic(conn, owner, topic_key=item["topic_key"])
+            if existing is not None and existing.get("status") == "active":
+                res = store.append_to_topic(
+                    conn, owner, int(existing["id"]), item["content"],
+                    source_type=item["source_type"], reason="manual_add:" + (payload.get("reason") or ""),
+                    detail="manual create", ts=store.now_ts(),
+                )
+                conn.commit()
+                topic = store.get_topic(conn, owner, topic_id=int(existing["id"]))
+                return {"ok": True, "mode": res, "topic": topic}
+            if existing is not None:
+                # 同名主题曾被归档/删除：恢复为 active 后写入
+                store.set_topic_status(conn, owner, int(existing["id"]), "active",
+                                       reason="manual recreate", changed_by=changed_by)
+                store.update_topic(conn, owner, int(existing["id"]), item["content"],
+                                   reason="manual recreate", changed_by=changed_by,
+                                   source_type=item["source_type"],
+                                   importance=item["importance"], confidence=item["confidence"])
+                conn.commit()
+                topic = store.get_topic(conn, owner, topic_id=int(existing["id"]))
+                return {"ok": True, "mode": "created", "topic": topic}
+            mid, created = store.create_topic(
+                conn, owner, item["topic_key"], item["topic_name"], item["content"],
+                importance=item["importance"], confidence=item["confidence"],
+                source_type=item["source_type"], reason="manual:" + (payload.get("reason") or "create"),
+                changed_by=changed_by, detail="manual create",
+            )
+            conn.commit()
+            topic = store.get_topic(conn, owner, topic_id=mid)
+            return {"ok": True, "mode": "created" if created else "exists", "topic": topic}
+        except Exception as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            return {"ok": False, "error": str(exc)}
+        finally:
+            self._close(conn)
+
+    def topic_action(self, owner, topic_id, action, changed_by="user"):
+        conn = None
+        try:
+            conn = self._db(owner)
+            if conn is None:
+                return {"ok": False, "error": "无法打开本地记忆库"}
+            action = str(action or "").strip().lower()
+            mapping = {"archive": "archived", "restore": "active", "undelete": "active",
+                       "delete": "deleted"}
+            if action == "restore":
+                # restore 语义：从归档/删除恢复为 active
+                target_status = "active"
+            elif action in mapping:
+                target_status = mapping[action]
+            else:
+                return {"ok": False, "error": "不支持的操作: %s" % action}
+            changed = store.set_topic_status(conn, owner, int(topic_id), target_status,
+                                             reason="action:" + action, changed_by=changed_by)
+            conn.commit()
+            return {"ok": True, "changed": changed, "status": target_status}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        finally:
+            self._close(conn)
+
+    def resolve_conflict(self, owner, candidate_id, accept):
+        conn = None
+        try:
+            conn = self._db(owner)
+            if conn is None:
+                return {"ok": False, "error": "无法打开本地记忆库"}
+            row = conn.execute(
+                "SELECT * FROM memory_candidates WHERE id=? AND owner_umo=?", (int(candidate_id), str(owner))
+            ).fetchone()
+            if row is None:
+                return {"ok": False, "error": "冲突候选不存在"}
+            cols = [d[0] for d in conn.execute(
+                "SELECT * FROM memory_candidates WHERE id=? AND owner_umo=?", (int(candidate_id), str(owner))
+            ).description]
+            rec = dict(zip(cols, row))
+            if rec.get("status") not in ("conflict", "pending"):
+                return {"ok": False, "error": "该候选已处理"}
+            if not accept:
+                conn.execute(
+                    "UPDATE memory_candidates SET status='rejected', processed_at=? WHERE id=?",
+                    (store.now_ts(), int(candidate_id)),
+                )
+                conn.commit()
+                return {"ok": True, "resolved": "rejected"}
+            item = validate_candidate(json.loads(rec.get("payload") or "{}"))
+            conn.execute("BEGIN IMMEDIATE")
+            existing = store.get_topic(conn, owner, topic_key=item["topic_key"])
+            if existing is None:
+                mid, created = store.create_topic(
+                    conn, owner, item["topic_key"], item["topic_name"], item["content"],
+                    importance=item["importance"], confidence=item["confidence"],
+                    source_type=item["source_type"],
+                    conversation_id=str(rec.get("conversation_id") or ""),
+                    message_id=rec.get("message_id"),
+                    reason="conflict_accepted:" + item["reason"], changed_by="user",
+                )
+            else:
+                if existing.get("status") != "active":
+                    store.set_topic_status(conn, owner, int(existing["id"]), "active",
+                                           reason="conflict accepted", changed_by="user")
+                mid = int(existing["id"])
+                old = str(existing.get("content") or "")
+                new_content = item["content"] if item["content"] not in old and old not in item["content"] else (
+                    old + "\n- " + item["content"] if item["content"] not in old else old
+                )
+                store.update_topic(
+                    conn, owner, mid, new_content,
+                    reason="conflict_accepted:" + item["reason"], changed_by="user",
+                    source_type=item["source_type"],
+                    conversation_id=str(rec.get("conversation_id") or ""),
+                    message_id=rec.get("message_id"),
+                )
+            conn.execute(
+                "UPDATE memory_candidates SET status='accepted', processed_at=? WHERE id=?",
+                (store.now_ts(), int(candidate_id)),
+            )
+            conn.commit()
+            return {"ok": True, "resolved": "accepted", "memory_id": mid}
+        except Exception as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            return {"ok": False, "error": str(exc)}
+        finally:
+            self._close(conn)
+
+    def history(self, owner, limit=100):
+        conn = None
+        try:
+            conn = self._db(owner)
+            if conn is None:
+                return {"ok": False, "error": "无法打开本地记忆库"}
+            rows = store.list_revisions(conn, owner=owner, limit=max(1, min(500, int(limit))), with_topic=True)
+            out = []
+            for r in rows:
+                out.append({
+                    "id": r.get("id"), "memory_id": r.get("memory_id"),
+                    "topic_name": r.get("topic_name"), "topic_key": r.get("topic_key"),
+                    "old_content": r.get("old_content"), "new_content": r.get("new_content"),
+                    "old_topic_name": r.get("old_topic_name"), "new_topic_name": r.get("new_topic_name"),
+                    "change_reason": r.get("change_reason"), "changed_by": r.get("changed_by"),
+                    "changed_at": r.get("changed_at"),
+                })
+            return {"ok": True, "revisions": out}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        finally:
+            self._close(conn)
+
+    def restore_revision(self, owner, revision_id):
+        conn = None
+        try:
+            conn = self._db(owner)
+            if conn is None:
+                return {"ok": False, "error": "无法打开本地记忆库"}
+            conn.execute("BEGIN IMMEDIATE")
+            changed = store.restore_revision(conn, owner, int(revision_id))
+            conn.commit()
+            return {"ok": True, "changed": bool(changed)}
+        except Exception as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            return {"ok": False, "error": str(exc)}
+        finally:
+            self._close(conn)
+
+    def search(self, owner, query, limit=20):
+        conn = None
+        try:
+            conn = self._db(owner)
+            if conn is None:
+                return {"ok": False, "error": "无法打开本地记忆库"}
+            limit = max(1, min(50, int(limit or 20)))
+            q_tokens = store.query_tokens(query, limit=32)
+            topic_hits = []
+            if q_tokens:
+                topic_hits = retriever.retrieve(conn, owner, query, top_k=limit, max_chars=100000,
+                                                min_score=0.05, max_per_topic=4000)
+            raw_hits = store.search_raw_messages(conn, query, limit=limit)
+            raw_out = []
+            for r in raw_hits:
+                raw_out.append({
+                    "id": r.get("id"), "conversation_id": r.get("conversation_id"),
+                    "role": r.get("role"), "text": str(r.get("text") or "")[:500],
+                    "ts": r.get("ts"),
+                })
+            return {"ok": True, "topics": topic_hits, "messages": raw_out}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        finally:
+            self._close(conn)
+
+    def graph(self, owner):
+        conn = None
+        try:
+            conn = self._db(owner)
+            if conn is None:
+                return {"ok": False, "error": "无法打开本地记忆库"}
+            topics = store.list_topics(conn, owner, statuses=("active",), limit=300)
+            nodes = []
+            for t in topics:
+                nodes.append({
+                    "id": int(t["id"]), "topic_key": t.get("topic_key"),
+                    "name": t.get("topic_name"), "importance": t.get("importance"),
+                    "confidence": t.get("confidence"), "updated_at": t.get("updated_at"),
+                    "source_count": conn.execute(
+                        "SELECT COUNT(*) FROM memory_sources WHERE memory_id=?", (int(t["id"]),)
+                    ).fetchone()[0],
+                })
+            edges = store.list_relations(conn, owner, limit=400)
+            return {"ok": True, "nodes": nodes, "edges": edges}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        finally:
+            self._close(conn)
+
+    def list_conflicts(self, owner):
+        conn = None
+        try:
+            conn = self._db(owner)
+            if conn is None:
+                return {"ok": False, "error": "无法打开本地记忆库"}
+            rows = store.list_candidates(conn, owner, statuses=("conflict",), limit=100)
+            out = []
+            for r in rows:
+                item = {}
+                try:
+                    item = json.loads(r.get("payload") or "{}")
+                except Exception:
+                    pass
+                out.append({
+                    "id": r.get("id"), "content": r.get("content"),
+                    "importance": r.get("importance"), "created_at": r.get("created_at"),
+                    "topic_key": item.get("topic_key"), "topic_name": item.get("topic_name"),
+                    "source_type": item.get("source_type"), "reason": item.get("reason"),
+                })
+            return {"ok": True, "conflicts": out}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        finally:
+            self._close(conn)
+
+    def working_get(self, owner):
+        conn = None
+        try:
+            conn = self._db(owner)
+            if conn is None:
+                return {"ok": False, "error": "无法打开本地记忆库"}
+            return {"ok": True, "working": store.get_working(conn, owner)}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        finally:
+            self._close(conn)
+
+    # ---------------- 单主题重新整理（模型） ----------------
+
+    async def reorganize_topic(self, owner, topic_id):
+        loop = asyncio.get_running_loop()
+
+        def _load():
+            conn = self._db(owner)
+            if conn is None:
+                return None
+            try:
+                topic = store.get_topic(conn, owner, topic_id=topic_id)
+                if topic is None:
+                    return None
+                revs = store.list_revisions(conn, memory_id=topic_id, limit=10)
+                old_contents = []
+                for r in revs:
+                    c = r.get("old_content")
+                    if c and c not in old_contents:
+                        old_contents.append(str(c)[:200])
+                excerpts = []
+                for s in store.list_sources(conn, topic_id, limit=20):
+                    if s.get("message_id"):
+                        row = conn.execute("SELECT text FROM messages WHERE id=?",
+                                           (int(s["message_id"]),)).fetchone()
+                        if row is not None and row[0]:
+                            excerpts.append(str(row[0])[:300])
+                topic["_old_contents"] = old_contents
+                return topic, excerpts
+            except Exception:
+                return None
+            finally:
+                self._close(conn)
+
+        loaded = await loop.run_in_executor(None, _load)
+        if not loaded:
+            return {"ok": False, "error": "主题记忆不存在"}
+        topic, excerpts = loaded
+        prompt = extractor.build_reorganize_prompt(topic, excerpts)
+        raw, err = await self._call_model(owner, prompt)
+        if raw is None:
+            return {"ok": False, "error": err or "模型无输出"}
+        parsed = extractor.parse_reorganize_result(raw)
+        if not parsed:
+            return {"ok": False, "error": "模型输出无法解析为整理后的记忆"}
+        payload = {"content": parsed["content"], "reason": "model_reorganize",
+                   "source_type": "observed", "detail": "reorganized by model"}
+        if parsed.get("summary"):
+            payload["summary"] = parsed["summary"]
+        if parsed.get("importance") is not None:
+            payload["importance"] = parsed["importance"]
+        if parsed.get("confidence") is not None:
+            payload["confidence"] = parsed["confidence"]
+        res = await loop.run_in_executor(None, self.save_topic, owner, topic_id, payload,
+                                         "model", "model_reorganize")
+        return res
+
+    # ---------------- 导出 / 备份 ----------------
+
+    def export_all(self, owner):
+        conn = None
+        try:
+            conn = self._db(owner)
+            if conn is None:
+                return {"ok": False, "error": "无法打开本地记忆库"}
+            topics = store.list_topics(conn, owner, statuses=("active", "archived", "deleted"), limit=1000)
+            data = {"version": "1.6.2", "owner_umo": str(owner), "exported_at": store.now_ts(),
+                    "topics": []}
+            for t in topics:
+                mid = int(t["id"])
+                item = dict(t)
+                item.pop("owner_umo", None)
+                item["sources"] = store.list_sources(conn, mid, limit=100)
+                item["revisions"] = store.list_revisions(conn, memory_id=mid, limit=50)
+                data["topics"].append(item)
+            data["relations"] = store.list_relations(conn, owner, limit=500)
+            data["working"] = store.get_working(conn, owner)
+            return {"ok": True, "data": data}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        finally:
+            self._close(conn)

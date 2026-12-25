@@ -149,7 +149,7 @@ async def main():
           and props.get("self_wake_tools_enabled", {}).get("default") is True)
     check("native config switch follows custom wake words",
           keys.index("self_wake_words") < keys.index("self_wake_tools_enabled"))
-    with open(os.path.join(plugin_root, "views", "history", "app.js"), encoding="utf-8") as f:
+    with open(os.path.join(plugin_root, "views", "old_history", "app.js"), encoding="utf-8") as f:
         app_js = f.read()
     check("WebUI uses visible switch below custom wake words",
           app_js.index('field("自定义唤醒词（逗号/换行分隔）"')

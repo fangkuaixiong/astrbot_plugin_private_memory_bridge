@@ -317,5 +317,131 @@
     "hint": "默认关闭。开启后在 AstrBot 日志里输出私聊历史桥接的详细过程（入口触发、关键词、命中数、注入条数、无匹配原因），方便排查插件是否生效。排查完建议关掉以免刷屏。",
     "type": "bool",
     "default": false
+  },
+  "memory_center_enabled": {
+    "description": "长期记忆（总开关）",
+    "hint": "开启主题化长期记忆：后台把聊天候选整理成主题记忆，并按需注入。关闭后不影响原有私聊历史功能。",
+    "type": "bool",
+    "default": true
+  },
+  "memory_extract_enabled": {
+    "description": "收集聊天候选",
+    "hint": "每轮私聊结束后只把对话片段放入本地候选队列（纯本地写，不调用模型）。",
+    "type": "bool",
+    "default": true
+  },
+  "memory_organize_enabled": {
+    "description": "后台自动整理成长记忆",
+    "hint": "达到条数阈值或距上次整理超过间隔时，调用模型把候选整理成主题记忆。弱机建议低峰期运行；关闭后仍可在「记忆中心」手动点「立即整理」。",
+    "type": "bool",
+    "default": true
+  },
+  "memory_conflict_mode": {
+    "description": "冲突处理模式",
+    "hint": "cautious=谨慎模式（默认）：与已有记忆矛盾的候选不覆盖，进入「待确认冲突」由你决定；auto=自动模式：仅当来源为「主人明确表达」且可信度不低于 0.75 时才自动覆盖。",
+    "type": "string",
+    "default": "cautious",
+    "options": [
+      "cautious",
+      "auto"
+    ],
+    "labels": [
+      "谨慎模式（推荐）",
+      "自动模式"
+    ]
+  },
+  "memory_tools_read_enabled": {
+    "description": "允许模型按需检索长期记忆",
+    "hint": "允许模型在聊天中调用 memory_search / memory_read 工具读取主题记忆。",
+    "type": "bool",
+    "default": true
+  },
+  "memory_tools_write_enabled": {
+    "description": "允许模型修改长期记忆",
+    "hint": "允许模型调用 memory_create / memory_update / memory_archive / memory_restore 工具。每次修改都会留下版本记录。",
+    "type": "bool",
+    "default": true
+  },
+  "memory_tool_delete_enabled": {
+    "description": "允许模型删除长期记忆（高风险）",
+    "hint": "默认关闭。开启后模型可调用 memory_delete 软删除主题（仍可在「记忆中心」恢复），但可能误删，请谨慎。",
+    "type": "bool",
+    "default": false
+  },
+  "memory_inject_enabled": {
+    "description": "按需注入主题记忆",
+    "hint": "每轮对话按当前消息关键词检索相关主题记忆并临时注入上下文（只注入命中的少数几条，不全量注入）。",
+    "type": "bool",
+    "default": true
+  },
+  "memory_inject_top_k": {
+    "description": "每轮最多注入主题条数",
+    "hint": "默认 4 条，范围 1-10。",
+    "type": "int",
+    "default": 4,
+    "minimum": 1,
+    "maximum": 10
+  },
+  "memory_inject_max_chars": {
+    "description": "每轮注入主题记忆字数上限",
+    "hint": "默认 800 字，范围 200-4000。",
+    "type": "int",
+    "default": 800,
+    "minimum": 200,
+    "maximum": 4000
+  },
+  "memory_min_score": {
+    "description": "主题记忆注入最低相关分",
+    "hint": "0~1，默认 0.15。分数 = 0.60*关键词命中率 + 0.25*重要度 + 0.10*可信度 + 0.05*新近度。调高更保守（更少注入）。",
+    "type": "float",
+    "default": 0.15,
+    "minimum": 0.0,
+    "maximum": 1.0
+  },
+  "memory_organize_batch": {
+    "description": "每次整理候选批大小",
+    "hint": "每次调用模型整理的候选条数，默认 12，范围 1-40。",
+    "type": "int",
+    "default": 12,
+    "minimum": 1,
+    "maximum": 40
+  },
+  "memory_organize_min_candidates": {
+    "description": "达到多少条候选后自动整理",
+    "hint": "默认 20。候选数达到该值后的下一次检查会触发整理。",
+    "type": "int",
+    "default": 20,
+    "minimum": 1,
+    "maximum": 200
+  },
+  "memory_organize_interval_min": {
+    "description": "最长多久整理一次（分钟）",
+    "hint": "默认 60。即使候选不多，距上次整理超过该间隔也会整理一批；0 表示只按条数阈值触发。",
+    "type": "int",
+    "default": 60,
+    "minimum": 0,
+    "maximum": 1440
+  },
+  "memory_candidates_max": {
+    "description": "候选队列上限",
+    "hint": "默认 500。超过上限会丢弃最旧的待整理候选，避免占空间。",
+    "type": "int",
+    "default": 500,
+    "minimum": 50,
+    "maximum": 5000
+  },
+  "memory_model_id": {
+    "description": "记忆整理模型ID（留空用关键词模型/当前会话模型）",
+    "hint": "从 AstrBot 本地模型列表自动读取。留空时依次回退到「关键词提取模型」、当前会话模型。",
+    "type": "string",
+    "default": ""
+  },
+  "memory_model_timeout": {
+    "description": "记忆整理模型超时（秒）",
+    "hint": "默认 20 秒，范围 3-60。超时则候选退回待整理，不会丢。",
+    "type": "int",
+    "default": 20,
+    "minimum": 3,
+    "maximum": 60
   }
 }

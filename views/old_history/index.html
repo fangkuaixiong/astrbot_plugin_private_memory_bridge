@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>对话历史与设置 · 记忆心</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg:#090c15; --bg2:#0d1220;
+    --panel:#111627; --panel2:#161c30; --panel-glass:rgba(17,22,39,.78);
+    --line:rgba(255,255,255,.075); --line-strong:rgba(160,190,255,.22);
+    --fg:#eef2fb; --muted:#8a94ad;
+    --blue:#4c8dff; --blue-2:#3b6df6; --indigo:#7c8cff; --cyan:#4fd1ff;
+    --green:#4ade80; --amber:#fbbf24; --red:#f87171; --purple:#c084fc;
+    --radius:16px;
+    --font:"Inter","SF Pro Display",system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+  }
+  * { box-sizing:border-box; }
+  html, body { min-height:100%; }
+  body {
+    margin:0; color:var(--fg); font-family:var(--font); font-size:14px; line-height:1.5;
+    background:
+      radial-gradient(1000px 560px at 12% -8%, rgba(70,110,255,.16), transparent 60%),
+      radial-gradient(900px 520px at 100% 0%, rgba(79,160,255,.08), transparent 55%),
+      linear-gradient(180deg, #090c15 0%, #0a0e1a 50%, #080b13 100%);
+    background-attachment:fixed;
+    -webkit-font-smoothing:antialiased;
+  }
+  ::selection { background:rgba(76,141,255,.35); }
+  ::-webkit-scrollbar { width:9px; height:9px; }
+  ::-webkit-scrollbar-thumb { background:rgba(255,255,255,.14); border-radius:9px; border:2px solid transparent; background-clip:padding-box; }
+  ::-webkit-scrollbar-thumb:hover { background:rgba(255,255,255,.25); background-clip:padding-box; }
+
+  /* ================= 布局 ================= */
+  .app { max-width:1500px; margin:0 auto; padding:18px 20px 52px; display:grid; grid-template-columns:232px minmax(0,1fr); gap:20px; align-items:start; }
+  .app > * { min-width:0; }
+  .side { position:sticky; top:18px; display:flex; flex-direction:column; gap:12px; min-width:0; max-width:100%; }
+  .main { min-width:0; }
+
+  /* ================= 侧栏 ================= */
+  .brand { display:flex; align-items:center; gap:11px; padding:4px 6px 6px; }
+  .brand .mark { width:36px; height:36px; flex:0 0 auto; border-radius:11px; display:grid; place-items:center;
+    background:linear-gradient(140deg,#3b6df6 0%,#4c8dff 55%,#4fd1ff 100%);
+    box-shadow:0 8px 22px -8px rgba(76,141,255,.8), inset 0 1px 0 rgba(255,255,255,.3); }
+  .brand .mark svg { width:20px; height:20px; color:#fff; }
+  .brand .t b { display:block; font-size:17px; font-weight:800; letter-spacing:.02em; line-height:1.15; }
+  .brand .t small { display:block; font-size:10px; color:var(--muted); letter-spacing:.14em; margin-top:3px; }
+
+  nav.tabs { display:flex; flex-direction:column; gap:2px; padding:7px; border-radius:var(--radius); background:var(--panel); border:1px solid var(--line); max-width:100%; overflow:hidden; }
+  nav.tabs button { display:flex; align-items:center; gap:10px; width:100%; text-align:left; background:transparent; color:var(--muted);
+    border:0; padding:9px 11px; border-radius:10px; cursor:pointer; font-size:13px; font-weight:600; font-family:inherit; transition:background .15s, color .15s; position:relative; }
+  nav.tabs button svg { width:16px; height:16px; flex:0 0 auto; opacity:.8; }
+  nav.tabs button:hover { color:var(--fg); background:rgba(255,255,255,.045); }
+  nav.tabs button.on { color:#fff; background:linear-gradient(100deg, rgba(60,110,246,.38), rgba(76,141,255,.14)); box-shadow:inset 0 0 0 1px rgba(110,160,255,.32); }
+  nav.tabs button.on svg { opacity:1; color:#9fc2ff; }
+
+  .side-note { font-size:11px; color:var(--muted); line-height:1.65; padding:11px 12px; border-radius:13px; background:var(--panel); border:1px solid var(--line); }
+  .side-note b { color:#c6d0e6; font-weight:600; }
+  .side-foot { font-size:11px; color:var(--muted); line-height:1.6; padding:2px 6px; opacity:.85; }
+
+  /* ================= 控件 ================= */
+  select, input[type=text], input[type=number], textarea {
+    background:var(--panel2); color:var(--fg); border:1px solid var(--line); border-radius:10px;
+    padding:9px 12px; font-size:13px; font-family:inherit; outline:none; transition:border-color .15s, box-shadow .15s, background .15s;
+  }
+  select { appearance:none; -webkit-appearance:none; padding-right:30px;
+    background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238a94ad' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    background-repeat:no-repeat; background-position:right 10px center; }
+  select:focus, input:focus, textarea:focus { border-color:rgba(76,141,255,.7); box-shadow:0 0 0 3px rgba(76,141,255,.16); background:#1a2138; }
+  input::placeholder, textarea::placeholder { color:#5f6982; }
+
+  .act { display:inline-flex; align-items:center; justify-content:center; gap:6px; background:linear-gradient(135deg,#3b6df6 0%,#4c8dff 60%,#4fb8ff 120%);
+    border:1px solid transparent; color:#fff; border-radius:10px; padding:9px 16px; cursor:pointer; font-size:13px; font-weight:600; font-family:inherit; white-space:nowrap;
+    box-shadow:0 10px 22px -12px rgba(60,110,246,.95), inset 0 1px 0 rgba(255,255,255,.22); transition:transform .12s, filter .15s, border-color .15s, background .15s; }
+  .act:hover { filter:brightness(1.1); }
+  .act:active { transform:translateY(1px); }
+  .act.gray { background:var(--panel2); color:var(--fg); border-color:var(--line); box-shadow:none; }
+  .act.gray:hover { border-color:rgba(120,170,255,.5); background:#1b243e; filter:none; }
+  .act:disabled { opacity:.45; cursor:not-allowed; transform:none; }
+  .btn-danger { display:inline-flex; align-items:center; justify-content:center; gap:6px; background:rgba(248,113,113,.1); border:1px solid rgba(248,113,113,.35); color:#ffb3b3;
+    border-radius:10px; padding:9px 16px; cursor:pointer; font-size:13px; font-weight:600; font-family:inherit; transition:background .15s, border-color .15s; }
+  .btn-danger:hover { background:rgba(248,113,113,.18); border-color:rgba(248,113,113,.6); }
+  .btn-danger:disabled { opacity:.45; cursor:not-allowed; }
+
+  /* ================= 页头 ================= */
+  .page-head { display:flex; align-items:flex-end; justify-content:space-between; gap:14px; flex-wrap:wrap; margin:2px 2px 16px; }
+  .page-head h1 { margin:0; font-size:24px; font-weight:800; letter-spacing:-.01em; line-height:1.2; }
+  .page-head p { margin:6px 0 0; font-size:12.5px; color:var(--muted); }
+  .page-head .eyebrow { display:inline-block; font-size:10.5px; font-weight:800; letter-spacing:.16em; text-transform:uppercase; color:#7fa6ff; margin-bottom:7px; }
+
+  .panel { display:none; }
+  .panel.on { display:block; animation:fade .22s cubic-bezier(.2,.7,.2,1); }
+  @keyframes fade { from { opacity:0; transform:translateY(5px); } to { opacity:1; transform:none; } }
+
+  /* ================= 卡片 ================= */
+  .card { background:linear-gradient(180deg, rgba(255,255,255,.036), rgba(255,255,255,.012)); border:1px solid var(--line); border-radius:var(--radius);
+    padding:16px 18px; box-shadow:0 20px 44px -34px rgba(0,0,0,.9), inset 0 1px 0 rgba(255,255,255,.035); }
+  .card h3 { margin:0 0 12px; font-size:13.5px; font-weight:700; color:#dce4f7; display:flex; align-items:center; gap:8px; letter-spacing:.02em; }
+  .card h3::before { content:""; width:3px; height:13px; border-radius:3px; background:linear-gradient(180deg,#4c8dff,#4fd1ff); flex:0 0 auto; }
+
+  .msg { min-height:18px; font-size:12.5px; margin:8px 2px; line-height:1.55; }
+  .msg.ok { color:#86efac; } .msg.err { color:#fca5a5; }
+  .msg:empty { display:none; }
+
+  /* ================= 历史对话 ================= */
+  .preset-bar { display:flex; align-items:center; gap:7px; flex-wrap:wrap; margin-bottom:12px; padding:13px 15px; border-radius:var(--radius);
+    background:linear-gradient(180deg, rgba(30,40,74,.72), rgba(17,22,39,.9)); border:1px solid rgba(96,150,255,.3); box-shadow:0 20px 46px -34px rgba(40,90,255,.65); }
+  .preset-label { font-size:12px; font-weight:700; color:#c6d0e6; margin-right:3px; letter-spacing:.02em; }
+  .preset-btn { padding:6px 14px; border-radius:9px; border:1px solid var(--line); background:rgba(255,255,255,.04); color:#b9c4de;
+    cursor:pointer; font-size:12.5px; font-weight:600; font-family:inherit; transition:all .15s; }
+  .preset-btn:hover { color:#fff; border-color:rgba(110,160,255,.55); background:rgba(60,110,246,.14); }
+  .preset-btn.on { color:#fff; background:linear-gradient(100deg, rgba(60,110,246,.55), rgba(76,141,255,.28)); border-color:rgba(110,160,255,.55); box-shadow:inset 0 1px 0 rgba(255,255,255,.16); }
+  .preset-note { font-size:11.5px; color:var(--muted); margin-left:auto; }
+
+  .act-row { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:4px; }
+  .import-note { font-size:12px; color:var(--muted); margin:8px 2px 12px; line-height:1.7; }
+  .danger-note { font-size:12px; color:#fca5a5; opacity:.85; margin:4px 2px 12px; line-height:1.7; }
+  .danger-note a, .danger-note .link { color:#7fb0ff; }
+
+  #convList { display:grid; grid-template-columns:repeat(auto-fill, minmax(300px, 1fr)); gap:12px; align-items:start; }
+  #convList .card { transition:border-color .16s, transform .16s; }
+  #convList .card:hover { border-color:rgba(110,160,255,.42); transform:translateY(-1px); }
+  .conv-title { font-size:14.5px; font-weight:700; margin-bottom:4px; padding-right:58px; word-break:break-word; }
+  .conv-id { font-size:11.5px; color:var(--muted); word-break:break-all; font-family:var(--mono); }
+  .conv-count { float:right; font-size:11px; font-weight:600; color:#9fc2ff; background:rgba(60,110,246,.16); border:1px solid rgba(96,165,250,.3);
+    padding:1px 8px; border-radius:6px; }
+  .btn-import { font-size:12px; padding:5px 11px; border:1px solid rgba(96,165,250,.45); border-radius:8px;
+    background:rgba(59,130,246,.13); color:#9fc2ff; cursor:pointer; margin-top:10px; font-weight:600; font-family:inherit; transition:all .15s; }
+  .btn-import:hover { background:rgba(59,130,246,.24); border-color:rgba(96,165,250,.7); }
+  .toggle { cursor:pointer; color:#7fb0ff; font-size:12px; font-weight:600; display:inline-block; margin:8px 0 0 10px; user-select:none; }
+  .toggle:hover { color:#b6d2ff; }
+  .lines { display:none; margin-top:10px; padding-top:8px; border-top:1px dashed rgba(255,255,255,.1); }
+  .lines.open { display:block; }
+  .line { font-size:12.5px; padding:6px 0; border-top:1px solid rgba(255,255,255,.055); line-height:1.65; word-break:break-word; color:#c6d0e6; }
+  .line:first-child { border-top:0; }
+
+  /* ================= 自我唤醒 ================= */
+  #wakeStatus { display:grid; gap:12px; margin-top:10px; }
+  #wakeStatus .card { padding:15px 17px; }
+  #wakeStatus .conv-title { padding-right:0; margin-bottom:8px; }
+  #wakeStatus .line { display:flex; flex-wrap:wrap; gap:2px; }
+  #wakeStatus .line b { min-width:118px; font-weight:600; color:#9aa5c2; }
+
+  /* ================= 设置表单 ================= */
+  #confForm { display:grid; grid-template-columns:repeat(auto-fit, minmax(280px, 1fr)); gap:12px; margin-top:4px; align-items:start; }
+  #confForm:empty { display:none; }
+  .field { margin:0; padding:13px 15px; border-radius:13px; background:linear-gradient(180deg, rgba(255,255,255,.032), rgba(255,255,255,.01)); border:1px solid var(--line); }
+  .field > label { display:block; font-size:12px; color:#c6d0e6; margin-bottom:8px; font-weight:600; letter-spacing:.02em; }
+  .field input:not([type=checkbox]), .field select, .field textarea { width:100%; }
+  .field textarea { min-height:78px; resize:vertical; line-height:1.65; }
+  .field-hint { font-size:11.5px; color:var(--muted); margin-top:0; line-height:1.6; grid-column:1 / -1; }
+  .field.switch-field { grid-column:1 / -1; display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap;
+    padding:13px 15px; border:1px solid var(--line); border-radius:13px; background:linear-gradient(180deg, rgba(255,255,255,.032), rgba(255,255,255,.01)); }
+  .field.switch-field > label { margin:0; font-size:13px; color:#e3e9f7; font-weight:600; flex:1 1 220px; }
+  .field.switch-field .switch-control { display:inline-flex; align-items:center; gap:9px; cursor:pointer; margin:0; flex:0 0 auto; }
+  .switch-control input { position:absolute; opacity:0; width:1px; height:1px; }
+  .switch-slider { position:relative; display:inline-block; width:44px; height:26px; flex:0 0 44px;
+    border-radius:999px; background:rgba(255,255,255,.13); transition:background .18s; }
+  .switch-slider::after { content:""; position:absolute; width:20px; height:20px; left:3px; top:3px;
+    background:#fff; border-radius:50%; transition:transform .18s; box-shadow:0 2px 5px rgba(0,0,0,.35); }
+  .switch-control input:checked + .switch-slider { background:linear-gradient(135deg,#3b82f6,#4f9dff); }
+  .switch-control input:checked + .switch-slider::after { transform:translateX(18px); }
+  .switch-control input:focus-visible + .switch-slider { outline:2px solid var(--blue); outline-offset:3px; }
+  .switch-state { font-size:11.5px; min-width:18px; color:var(--muted); }
+  .settings-actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:14px; }
+  .danger-card { margin-top:18px; border-color:rgba(248,113,113,.22); background:linear-gradient(180deg, rgba(248,113,113,.06), rgba(255,255,255,.01)); }
+  .danger-card h3::before { background:linear-gradient(180deg,#f87171,#fb923c); }
+  .danger-card .btn-danger { margin-top:4px; }
+
+  /* ================= 模态框 ================= */
+  .modal-mask { position:fixed; inset:0; background:rgba(3,5,12,.68); backdrop-filter:blur(6px); display:none;
+                align-items:center; justify-content:center; z-index:1000; padding:20px; }
+  .modal-mask.open { display:flex; animation:fade .16s ease; }
+  .modal { max-width:430px; width:100%; border-radius:18px; padding:20px 22px;
+           background:linear-gradient(180deg,#121831 0%,#0c1122 55%,#0a0e1d 100%); color:var(--fg);
+           border:1px solid rgba(248,113,113,.28); box-shadow:0 30px 80px -20px rgba(0,0,0,.9); }
+  .modal-title { font-size:16px; font-weight:800; margin-bottom:10px; color:#ffb3b3; }
+  .modal-text { font-size:13px; line-height:1.7; margin-bottom:8px; color:#dce4f7; }
+  .modal-sub { font-size:12px; color:var(--muted); line-height:1.65; margin-bottom:18px; }
+  .modal-actions { display:flex; gap:9px; justify-content:flex-end; }
+  .modal-actions button { padding:9px 20px; border-radius:10px; cursor:pointer; font-size:13px; font-weight:600; font-family:inherit; border:1px solid var(--line); }
+  .modal-actions .cancel { background:var(--panel2); color:var(--fg); }
+  .modal-actions .cancel:hover { border-color:rgba(120,170,255,.5); }
+  .modal-actions .ok { background:rgba(248,113,113,.16); border-color:rgba(248,113,113,.55); color:#ffb3b3; }
+  .modal-actions .ok:hover { background:rgba(248,113,113,.28); }
+
+  /* ================= 响应式 ================= */
+  @media (max-width:1120px) {
+    .app { grid-template-columns:1fr; padding:14px 14px 40px; gap:12px; }
+    .side { position:static; }
+    .brand { padding:2px 2px 0; }
+    nav.tabs { flex-direction:row; overflow-x:auto; padding:5px; width:100%; }
+    nav.tabs button { flex:0 0 auto; width:auto; padding:8px 12px; }
+    .side-note, .side-foot { display:none; }
+    #confForm { grid-template-columns:1fr; }
+  }
+  @media (max-width:640px) {
+    .app { padding:10px 10px 36px; }
+    .page-head h1 { font-size:20px; }
+    .preset-note { margin-left:0; flex-basis:100%; }
+    #convList { grid-template-columns:1fr; }
+    .field.switch-field > label { flex-basis:100%; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div class="brand">
+      <div class="mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 20.3C7.2 16.8 3.8 13.6 3.8 9.7A4.3 4.3 0 0 1 12 8.1a4.3 4.3 0 0 1 8.2 1.6c0 3.9-3.4 7.1-8.2 10.6Z"/>
+          <path d="M12 8.1v5.1"/><path d="M9.3 10.7h5.4"/>
+        </svg>
+      </div>
+      <div class="t">
+        <b>记忆心</b>
+        <small>LEGACY CONSOLE · v1.6.0</small>
+      </div>
+    </div>
+
+    <nav class="tabs" aria-label="对话历史与设置导航">
+      <button class="tab on" data-p="hist" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v12H7l-3 3Z"/><path d="M8 9h8M8 12h5"/></svg>
+        <span>历史对话</span>
+      </button>
+      <button class="tab" data-p="wake" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5v3M12 17.5v3M3.5 12h3M17.5 12h3"/><circle cx="12" cy="12" r="4.2"/></svg>
+        <span>自我唤醒</span>
+      </button>
+      <button class="tab" data-p="conf" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg>
+        <span>设置</span>
+      </button>
+    </nav>
+
+    <div class="side-note"><b>提示：</b>主题化长期记忆、搜索、关系图与记忆版本历史已移至 <b>记忆中心</b> 视图。本页保留原有的私聊历史导入、自我唤醒与全部细化配置。</div>
+    <div class="side-foot">读取 AstrBot 自带私聊会话历史，跨会话注入记忆。历史记录页面仅供已登录的 AstrBot WebUI 用户访问。</div>
+  </aside>
+
+  <main class="main">
+    <!-- ================= 历史对话 ================= -->
+    <div class="panel on" id="hist">
+      <div class="page-head">
+        <div>
+          <span class="eyebrow">Private History</span>
+          <h1>历史对话</h1>
+          <p>从 AstrBot 私聊会话中导入消息，建立可检索的本地记忆底库。</p>
+        </div>
+      </div>
+
+      <div class="preset-bar" id="presetBar">
+        <span class="preset-label">推荐配置：</span>
+        <button class="preset-btn" data-preset="low" title="零成本，只带零碎的近期片段" type="button">零碎记忆</button>
+        <button class="preset-btn" data-preset="normal" title="零成本，默认，尽量记起详细片段" type="button">片段回忆</button>
+        <button class="preset-btn" data-preset="full" title="启用模型，尽量想起某处精确回忆" type="button">完整记忆</button>
+        <button class="preset-btn" data-preset="deep" title="启用模型，尽量想起你提过所有事情" type="button">内心深处</button>
+        <span class="preset-note" id="presetNote"></span>
+      </div>
+
+      <div class="act-row">
+        <button class="act" id="btnRefresh" type="button">手动刷新</button>
+        <button class="act gray" id="btnReloadHist" type="button">重新加载</button>
+        <button class="act gray" id="btnImportAll" type="button">全部导入</button>
+        <button class="btn-danger" id="btnClearHist" type="button">清空插件聊天记录</button>
+      </div>
+      <div class="msg" id="histMsg"></div>
+      <div class="import-note">点每个会话的「导入此对话」只导入该会话；也可「全部导入」所有可确认归属的私聊历史。</div>
+      <div class="danger-note">「清空插件聊天记录」只删除记忆心自己保存的本地历史（histories 目录里的 messages），不会删除 AstrBot 的聊天记录，也不影响 AstrBot 的会话数据。</div>
+      <div id="convList"></div>
+    </div>
+
+    <!-- ================= 自我唤醒 ================= -->
+    <div class="panel" id="wake">
+      <div class="page-head">
+        <div>
+          <span class="eyebrow">Self Wake</span>
+          <h1>自我唤醒</h1>
+          <p>查看定时唤醒与模型自主唤醒的实时状态，或立即触发一次唤醒。</p>
+        </div>
+      </div>
+
+      <div class="act-row">
+        <button class="act" id="btnWakeNow" type="button">立即唤醒</button>
+        <button class="act gray" id="btnWakeRefresh" type="button">刷新状态</button>
+      </div>
+      <div class="msg" id="wakeMsg"></div>
+      <div id="wakeStatus"></div>
+      <div class="import-note">不填自定义唤醒词时使用默认唤醒提示（「默认：」只是选项标签，不会写进消息）：你已经被记忆心插件自身定时任务唤醒，你现在想干什么就干什么，想做什么就做什么，你可以找你最亲近的人聊天，或者自己玩乐，都没有任何问题，插件不会对你有任何限制，别忘了，你思考结束之前，要是没有其它事情了，你可以使用记忆心插件自己定个唤醒时间或者不定（记忆心插件是唤醒你的插件，也是和你记忆相关的插件），自己定个要求或者没要求的唤醒（你自己想或者不想），不然插件只能使用记忆心的定时让你醒来。</div>
+      <div class="import-note">模型可通过 self_wake 工具给自己安排唤醒；也可在聊天里用 /自我唤醒 状态、开、关、现在、时间 60、词 内容。详细模式会把最近几轮对话和记住的事一起交给模型，让开场白接得上上下文。</div>
+      <div class="import-note">「自我唤醒时允许使用记忆心工具」开关位于「设置」页的自定义唤醒词下方。开启后只向唤醒 Agent 提供记忆心自身注册的工具（当前为 self_wake），不会开放其他插件工具；关闭后仍可主动生成消息，但不能在唤醒过程中调用工具。所有唤醒模式都会调用模型判断是否开口；自定义唤醒词仅供参考，不会绕过模型直接发送。</div>
+      <div class="danger-note" style="color:#7fb0ff;opacity:.9;">明面设置：在「设置」页第三行起就是自我唤醒的全部开关，按顺序排好；这里只展示实时状态与手动触发。</div>
+    </div>
+
+    <!-- ================= 设置 ================= -->
+    <div class="panel" id="conf">
+      <div class="page-head">
+        <div>
+          <span class="eyebrow">Configuration</span>
+          <h1>设置</h1>
+          <p>检索模式、注入长度、自我唤醒与实验开关，保存后即时生效。</p>
+        </div>
+      </div>
+
+      <div class="act-row">
+        <button class="act gray" id="btnRefresh2" type="button">刷新模型列表</button>
+      </div>
+      <div class="msg" id="confMsg"></div>
+      <div id="confForm"></div>
+      <div class="settings-actions">
+        <button class="act" id="btnSave" type="button">保存设置</button>
+      </div>
+
+      <div class="card danger-card">
+        <h3>数据维护</h3>
+        <div class="danger-note" style="margin-top:0;">「清空插件聊天记录」只删除记忆心自己保存的本地历史（histories 目录里的 messages），不会删除 AstrBot 的聊天记录，也不影响 AstrBot 的会话数据。</div>
+        <button class="btn-danger" id="btnClearHist2" type="button">清空插件聊天记录</button>
+        <div class="msg" id="clearMsg"></div>
+      </div>
+    </div>
+  </main>
+</div>
+
+<div class="modal-mask" id="confirmModal" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
+  <div class="modal">
+    <div class="modal-title" id="confirmTitle">删除插件聊天记录</div>
+    <div class="modal-text">是否删除插件自带的聊天记录？（平常使用不建议删除，除非出现时间错误或者记忆错乱）</div>
+    <div class="modal-sub">只会删除记忆心自己保存的本地历史（histories 目录里的 messages），不会删除 AstrBot 的聊天记录，也不影响 AstrBot 的会话数据。清空后可以重新「导入历史」。</div>
+    <div class="modal-actions">
+      <button class="cancel" id="confirmCancel" type="button">取消</button>
+      <button class="ok" id="confirmDelete" type="button">确定删除</button>
+    </div>
+  </div>
+</div>
+
+<script type="module" src="./app.js"></script>
+</body>
+</html>

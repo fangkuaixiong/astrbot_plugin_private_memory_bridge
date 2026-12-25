@@ -1,3 +1,41 @@
+## 1.6.2
+
+- 修复旧历史导入后长期记忆总览显示为空的问题：增加原始聊天统计与数据库匹配诊断；旧 messages 不会自动变成主题记忆，新增用户主动触发的分批候选回填。
+- 新增从旧聊天生成候选的 API；仅写入 memory_candidates，不修改或删除原始 messages，支持重复点击去重，分批受候选队列上限约束。
+- 回填按会话合并连续用户输入与连续角色回复，避免 steering/连发记录被拆漏；候选容量只限制 pending，已接受/拒绝的历史候选保留审计但不占队列配额，避免达到上限后无法继续回填。
+- 自我唤醒目标为纯 QQ 号时，用户列表和总览会复用异步会话解析，覆盖活动缓存为空但 AstrBot 已有私聊会话的情况。
+- 记忆中心总览增加原始消息、用户消息、角色回复、会话数量与时间戳异常统计；未能关联到 UMO 的历史库会显示诊断信息，不猜测用户身份。
+- 设置页改为分类主页与独立二级页面，恢复插件原有全部配置项：基础设置、自我唤醒、历史检索、数据管理、上下文管理、长期记忆、自动整理、记忆注入、实验功能与诊断。
+- 设置页从插件配置 Schema 读取说明、选项与范围；每个二级页只保存本页设置，实验功能总开关关闭时禁用 Single-Flight 子开关。
+- 保留粉色主题方向，优化设置分类在手机、平板和桌面端的布局。
+
+## 1.6.1
+
+- 记忆中心统一改为粉色系深色主题，重整桌面端固定侧栏、宽屏内容区与平板/手机断点布局。
+- 修复记忆设置页 API 加载失败时错误信息未正确插值的问题。
+- 修复仅修改主题名称时全文索引不同步的问题；版本历史新增名称前后值，支持恢复主题名称。
+- 对旧数据库只新增 `memory_revisions.old_topic_name` / `new_topic_name` 可空列，不改写旧历史内容，不触碰原始聊天表。
+- 补充仅改名、全文搜索和名称版本恢复回归测试。
+
+## 1.6.0
+
+大更新：主题化长期记忆 + WebUI「记忆中心」（保留 v1.5.20 全部原有能力，旧库自动向前兼容迁移）。
+
+- 新增 `memory/` 子包：`schemas.py`（候选校验与主题预设）、`store.py`（SQLite 存储层 + FTS5 预分词索引，不可用时回退字面匹配）、`extractor.py`（提取/重新整理提示词与结果解析）、`retriever.py`（打分与注入文本组装）、`manager.py`（候选队列、后台整理、冲突处理、版本、搜索、关系图、导出）。
+- 新增 7 张表（`memory_topics` / `memory_sources` / `memory_revisions` / `memory_candidates` / `memory_relations` / `memory_working` / `memory_meta`）与 `memory_fts` 虚表；只在旧库上 `CREATE IF NOT EXISTS`，不改动原有 `messages` / `facts` 表，旧数据零迁移。
+- 新增后台整理任务 `_memory_loop`：每 60 秒检查一次，候选数达到 `memory_organize_min_candidates`（默认 20）或距上次整理超过 `memory_organize_interval_min`（默认 60 分钟）时整理一批（默认 12 条/批）；每轮最多处理一个用户的一批，弱机友好。模型不可用、超时或输出非法 JSON 时候选自动退回 `pending`，卡在 `processing` 超过 5 分钟自动回收。
+- 每轮私聊回复后自动把对话摘要写入本地候选队列（`memory_extract_enabled`），不调用模型、不阻塞聊天；候选队列有上限（默认 500，丢弃最旧待整理）。
+- 冲突处理：默认谨慎模式（`memory_conflict_mode=cautious`），与已有主题矛盾的新信息进入「待确认冲突」候选，由 WebUI 采用或拒绝；`auto` 模式仅当来源为「主人明确表达」且可信度 ≥ 0.75 才自动覆盖。
+- 每条记忆记录来源（`explicit` 明确表达 / `observed` 多次观察 / `inferred` 模型推断，推断类可信度与重要度上限 0.6），每次变更写入版本并可恢复；每次变更独立事务并逐条校验，非法条目丢弃不影响整批。
+- `on_llm_request` 钩子按需检索主题记忆并临时注入（`<!--private-memory-topics-->` 标记 + 转义 JSON，带不可信数据声明），注入内容还会计入工作记忆的近期召回事件。
+- 新增 7 个 LLM 记忆工具：`memory_search` / `memory_read` / `memory_create` / `memory_update` / `memory_archive` / `memory_restore` / `memory_delete`（删除默认关闭）；仅私聊可用，读取/写入/删除分别受配置开关控制。
+- 新增 17 个 WebUI API 与「记忆中心」插件页（`views/memory/`，`metadata.yaml` 注册 `memory` 视图）：总览、主题记忆、搜索、关系图、历史、设置六个页面，沿用 `AstrBotPluginView / AstrBotPluginPage` bridge 与登录态校验。
+- `_conf_schema.json` 新增 17 个 `memory_*` 配置项，`api_get_config` / `api_set_config` 白名单与默认值同步扩充；`metadata.yaml` 版本升至 1.6.0。
+- 新增自检：`tests/test_memory_core.py`（迁移、主题创建/追加/去重、版本恢复、来源、冲突、隔离、FTS/注入转义、整理失败恢复、并发采集、归档/删除、重新整理、导出关系图、后台 tick、候选上限等 60+ 断言）与 `tests/test_memory_api.py`（API 鉴权与 17 个接口、7 个模型工具权限、配置读写、任务生命周期、配置 schema/metadata 一致性）。
+- 新增 `docs/v1.6.0-迁移与配置说明.md` 与离线迁移/校验脚本 `scripts/migrate_v1.6.0.py`（可选先备份再迁移，运行时不跑脚本也会自动迁移）。
+- WebUI「记忆中心」界面重设计：左侧导航栏 + 顶部四格指标卡（图标徽标）/系统健康/工作记忆；主题记忆改为三列卡片（查看/编辑/删除操作条）；搜索页改为 Ask 输入框 + 来源标签 + 命中/原文双栏；关系图为画布 + 右侧浮动属性面板；历史页改为 Version History 式双栏（左侧版本列表、右侧行级增删 diff、显示变更开关、复制与恢复）；设置页改为 ChatGPT Personalization 式 iOS 开关 + 管理记忆入口；移动端自适应（窄屏横向导航、双列指标卡）。
+- 修复插件默认仍显示旧界面：AstrBot 按视图目录名排序展示插件页，旧 `views/history` 排在 `views/memory` 前导致点击插件默认进入旧页；现将旧视图目录更名为 `views/old_history`（视图名「对话历史与设置」），`memory`（「记忆中心」）成为默认首个视图，并同步按新版深色设计重绘「历史对话 / 自我唤醒 / 设置」页面，保留原有全部功能与接口。
+
 ## 1.5.20
 
 - 修复 steering 连发消息补记入口：改为在私聊消息入口监听，覆盖被 AstrBot Agent 消费并直接并入当前回合、不会进入新 LLM 请求的 follow-up 消息。
