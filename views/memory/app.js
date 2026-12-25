@@ -1,4 +1,4 @@
-// 记忆心 v1.6.4 · 记忆中心前端（使用 AstrBot 插件视图 bridge）
+// 记忆心 v1.6.6 · 记忆中心前端（使用 AstrBot 插件视图 bridge）
 const $ = (id) => document.getElementById(id);
 
 function getBridge() {
