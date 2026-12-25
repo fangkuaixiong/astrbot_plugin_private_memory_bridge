@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.6.3
+"""记忆心 v1.6.5
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -74,7 +74,7 @@ if _WAKE_TOOL_DECORATOR is None:
         return lambda f: f
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.6.3"
+_VERSION = "1.6.5"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 _WAKE_NOTICE_MARK = "<!--private-memory-bridge-wake-->"
 
@@ -4505,10 +4505,46 @@ class PrivateMemoryBridge(Star):
             return None, "模型删除记忆未开启"
         return umo, None
 
+    @_WAKE_TOOL_DECORATOR(name="memory_profile")
+    async def memory_profile_tool(self, event: AstrMessageEvent, **kwargs):
+        """读取主人的跨主题长期画像，用于回答「你记得我什么」「我有哪些长期偏好/项目」等总览问题。
+        画像由现有主题记忆动态汇总，附 topic_key 与来源线索；它不是新增事实。
+        需要细节时按 topic_key 再调用 memory_read，需要查找未展开内容时调用 memory_search。
+        不要每轮无条件调用；不要因「建议复核」就认定信息已过期或自行删除。
+
+        Args:
+            limit(number): 画像最多展开多少个主题，4-20，默认 12。
+        """
+        owner, err = self._memory_tool_context(event)
+        if err:
+            return json.dumps({"ok": False, "error": err}, ensure_ascii=False)
+        mem = getattr(self, "_memory", None)
+        if mem is None:
+            return json.dumps({"ok": False, "error": "长期记忆模块未加载"}, ensure_ascii=False)
+        try:
+            limit = max(4, min(20, int(kwargs.get("limit") or 12)))
+            res = await asyncio.get_running_loop().run_in_executor(None, mem.profile, owner, limit)
+            if not res.get("ok"):
+                return json.dumps(res, ensure_ascii=False)
+            return json.dumps({
+                "ok": True,
+                "summary": res.get("summary", ""),
+                "topic_count": res.get("topic_count", 0),
+                "included_count": res.get("included_count", 0),
+                "has_more": res.get("has_more", False),
+                "review_due_count": res.get("review_due_count", 0),
+                "topics": res.get("topics", []),
+                "working": res.get("working", {}),
+                "notice": res.get("notice", ""),
+            }, ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+
     @_WAKE_TOOL_DECORATOR(name="memory_search")
     async def memory_search_tool(self, event: AstrMessageEvent, **kwargs):
         """按需搜索主人的长期记忆，像查阅主题记忆文件一样先定位再读取。
-        当当前上下文不足、用户提及过去事项/偏好/人物/项目时使用；不要每轮无条件搜索。
+        当当前上下文不足、用户提及具体过去事项/偏好/人物/项目时使用；不要每轮无条件搜索。
+        若用户询问整体画像或「你记得我什么」，优先 memory_profile；具体查找时使用本工具。
         搜索结果是索引摘要，若需要完整细节、来源或关联主题，再调用 memory_read。
 
         Args:
@@ -4577,7 +4613,13 @@ class PrivateMemoryBridge(Star):
                 "content": topic.get("content"), "summary": topic.get("summary"),
                 "importance": topic.get("importance"), "confidence": topic.get("confidence"),
                 "status": topic.get("status"), "updated_at": topic.get("updated_at"),
-                "sources": [{"source_type": s.get("source_type"), "excerpt": s.get("excerpt", "")[:120]}
+                "review_status": topic.get("review_status"), "age_days": topic.get("age_days"),
+                "review_hint": topic.get("review_hint", ""),
+                "sources": [{"source_id": s.get("id"), "message_id": s.get("message_id"),
+                             "conversation_id": s.get("conversation_id"),
+                             "source_type": s.get("source_type"), "excerpt": s.get("excerpt", "")[:120],
+                             "detail": s.get("detail", "")[:120], "created_at": s.get("created_at"),
+                             "original_available": bool(s.get("original_available"))}
                             for s in (detail.get("sources") or [])[:5]],
                 "related_topics": [
                     {"topic_key": (r.get("target_key") if int(r.get("source_memory_id") or 0) == int(topic.get("id") or 0) else r.get("source_key")),

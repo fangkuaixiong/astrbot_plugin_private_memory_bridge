@@ -359,6 +359,99 @@ def run_all(base):
     linked_ac = any(int(r.get("source_memory_id") or 0) == rel_a and int(r.get("target_memory_id") or 0) == rel_c for r in rel_rows)
     check("相关主题建立双向导航关系", linked_ab and linked_ba)
     check("无关主题不会被强行关联", not linked_ac)
+
+    # 17.2 关联重评估：内容变化后删除失效边；重复 upsert 刷新置信度
+    store.add_relation(conn4, owner, rel_a, rel_b, "related", 0.3)
+    store.add_relation(conn4, owner, rel_a, rel_b, "related", 0.72)
+    refreshed = conn4.execute(
+        "SELECT confidence FROM memory_relations WHERE owner_umo=? AND source_memory_id=? "
+        "AND target_memory_id=? AND relation_type='related'",
+        (owner, rel_a, rel_b),
+    ).fetchone()
+    check("重复关系写入会刷新置信度", refreshed is not None and abs(float(refreshed[0]) - 0.72) < 0.001)
+    store.update_topic(conn4, owner, rel_a, "主人最近在研究天文望远镜与星云摄影。",
+                       topic_name="天文摄影", reason="relationship_recheck")
+    mem._link_related_topics(conn4, owner, rel_a)
+    stale_edge = conn4.execute(
+        "SELECT 1 FROM memory_relations WHERE owner_umo=? AND source_memory_id=? "
+        "AND target_memory_id=? AND relation_type='related'",
+        (owner, rel_a, rel_b),
+    ).fetchone()
+    check("主题内容变化后清理失效双向关系", stale_edge is None)
+    store.add_relation(conn4, owner, rel_a, rel_b, "related", 0.7)
+    store.add_relation(conn4, owner, rel_b, rel_a, "related", 0.7)
+    conn4.commit()
+    archived_rel = mem.topic_action(owner, rel_a, "archive")
+    remaining_edge = conn4.execute(
+        "SELECT 1 FROM memory_relations WHERE owner_umo=? AND "
+        "((source_memory_id=? AND target_memory_id=?) OR (source_memory_id=? AND target_memory_id=?))",
+        (owner, rel_a, rel_b, rel_b, rel_a),
+    ).fetchone()
+    check("归档主题时清除双向关系边", archived_rel.get("ok") and remaining_edge is None)
+    # 模拟旧版遗留的归档关系；打开关系图时会清除不可用边。
+    legacy_rel_topic, _ = store.create_topic(conn4, owner, "legacy_rel", "旧版关系主题", "用于验证旧边清理。")
+    store.add_relation(conn4, owner, legacy_rel_topic, rel_b, "related", 0.6)
+    conn4.execute("UPDATE memory_topics SET status='archived' WHERE id=?", (legacy_rel_topic,))
+    conn4.commit()
+    mem.graph(owner)
+    legacy_edge = conn4.execute("SELECT 1 FROM memory_relations WHERE owner_umo=? AND source_memory_id=?",
+                                (owner, legacy_rel_topic)).fetchone()
+    check("关系图访问时清理旧版本遗留的归档边", legacy_edge is None)
+    restored_rel = mem.topic_action(owner, rel_a, "restore")
+    check("恢复主题后关系重新按内容评估", restored_rel.get("ok")
+          and conn4.execute("SELECT COUNT(*) FROM memory_relations WHERE owner_umo=? AND "
+                            "(source_memory_id=? OR target_memory_id=?)", (owner, rel_a, rel_a)).fetchone()[0] == 0)
+
+    # 17.3 关联搜索不再局限于最近 300 个主题
+    old_related, _ = store.create_topic(
+        conn4, owner, "old_related", "旧主题",
+        "主人长期使用 NebulaCache 与 AstrBot 进行跨会话记忆检索。",
+        ts=int(time.time()) - 10000,
+    )
+    for i in range(305):
+        store.create_topic(conn4, owner, "noise_%d" % i, "无关主题%d" % i,
+                           "unrelated_noise_token_%d 仅用于测试索引规模。" % i,
+                           ts=int(time.time()) + i)
+    new_related, _ = store.create_topic(
+        conn4, owner, "new_related", "新主题",
+        "主人继续使用 AstrBot 与 NebulaCache 改进跨会话记忆检索。",
+        ts=int(time.time()) + 1000,
+    )
+    mem._link_related_topics(conn4, owner, new_related)
+    wide_edge = conn4.execute(
+        "SELECT 1 FROM memory_relations WHERE owner_umo=? AND source_memory_id=? "
+        "AND target_memory_id=? AND relation_type='related'",
+        (owner, new_related, old_related),
+    ).fetchone()
+    check("关联检索可发现最近 300 个之外的旧主题", wide_edge is not None)
+
+    # 17.4 跨主题画像、时间复核提示与原始来源追溯
+    old_source_ts = int(time.time()) - 200 * 86400
+    source_cur = conn4.execute(
+        "INSERT INTO messages(conversation_id, role, text, ts) VALUES('profile_c','user',?,?)",
+        ("主人明确说自己长期喜欢研究天文摄影。", old_source_ts),
+    )
+    source_message_id = int(source_cur.lastrowid)
+    profile_id, _ = store.create_topic(
+        conn4, owner, "user_profile", "主人资料",
+        "主人长期喜欢研究天文摄影。", summary="长期兴趣：天文摄影", importance=0.9,
+        confidence=0.95, source_type="explicit", message_id=source_message_id,
+        conversation_id="profile_c", ts=old_source_ts,
+    )
+    conn4.commit()
+    profile = mem.profile(owner, limit=20)
+    profile_item = next((x for x in profile.get("topics", []) if x.get("id") == profile_id), None)
+    profile_source = (profile_item or {}).get("sources", [{}])[0]
+    check("跨主题画像聚合现有主题且保留 topic_key", profile.get("ok") and profile_item and profile_item.get("topic_key") == "user_profile")
+    check("长期未更新主题仅标记建议复核", profile_item and profile_item.get("freshness", {}).get("status") == "review_due"
+          and "不能仅凭时间" in profile.get("summary", ""))
+    check("画像来源能追溯原始消息", profile_source.get("message_id") == source_message_id
+          and profile_source.get("original_available") is True
+          and "天文摄影" in profile_source.get("excerpt", ""))
+    profile_detail = mem.topic_detail(owner, profile_id)
+    check("主题详情展示原始来源可用状态", profile_detail.get("ok")
+          and profile_detail.get("sources", [{}])[0].get("original_available") is True)
+
     sr = mem.search(owner, "手冲咖啡", limit=10)
     check("搜索同时返回主题与原始消息", sr.get("ok") and isinstance(sr.get("topics"), list)
           and isinstance(sr.get("messages"), list))
@@ -406,6 +499,8 @@ def run_all(base):
     h = ov.get("health") or {}
     check("总览返回计数与健康度", ov.get("ok") and ov["counts"]["active"] >= 2 and "conflicts" in h
           and "last_organize" in ov and ov.get("fts") is True and ov.get("db_size", 0) > 0, str(ov.get("counts")))
+    check("总览同时提供长期画像", ov.get("profile", {}).get("ok") is True
+          and ov["profile"].get("topic_count", 0) >= 1)
 
     # 20. 卡死 processing 自动恢复
     conn5 = plugin._local_db(owner)

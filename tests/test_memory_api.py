@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""v1.6.3 记忆中心：WebUI API / LLM 工具 / 配置 / 注入钩子 集成自检（桩导入 main.py，不依赖 AstrBot 运行环境）。
+"""v1.6.5 记忆中心：WebUI API / LLM 工具 / 配置 / 注入钩子 集成自检（桩导入 main.py，不依赖 AstrBot 运行环境）。
 
 用法: python tests/test_memory_api.py
 """
@@ -147,7 +147,7 @@ def main():
         umo = owner
 
         # 0) 版本与注册
-        check("主模块版本为 1.6.3", mod._VERSION == "1.6.3")
+        check("主模块版本为 1.6.5", mod._VERSION == "1.6.5")
         check("memory 子包可正常导入", mod._MemoryManager is not None and mod._memory_store is not None)
         # 通过 __init__ 真实验证 WebAPI 注册（用假 context 收集注册项）
         reg = []
@@ -446,6 +446,11 @@ def main():
         check("群聊中工具被拒绝", res.get("ok") is False)
         res = json.loads(asyncio.run(inst.memory_read_tool(ev_priv, topic_key="preferences")))
         check("工具 memory_read 读取详情", res.get("ok") and "乌龙茶" in res.get("content", ""))
+        res = json.loads(asyncio.run(inst.memory_profile_tool(ev_priv, limit=12)))
+        check("工具 memory_profile 返回跨主题画像", res.get("ok") and "summary" in res
+              and isinstance(res.get("topics"), list))
+        res_group = json.loads(asyncio.run(inst.memory_profile_tool(ev_group)))
+        check("群聊中禁止读取 memory_profile", res_group.get("ok") is False)
         res = json.loads(asyncio.run(inst.memory_create_tool(ev_priv, topic_key="life_events", topic_name="生活经历",
                                                              content="主人养了一只叫团子的猫。", importance=0.7)))
         check("工具 memory_create 新建", res.get("ok") and res.get("mode") == "created", str(res))
@@ -475,7 +480,7 @@ def main():
         inst.config["memory_tools_read_enabled"] = True
 
         # 12) 工具注册信息（名字/docstring Args 齐全）
-        for name in ("memory_search_tool", "memory_read_tool", "memory_create_tool", "memory_update_tool",
+        for name in ("memory_profile_tool", "memory_search_tool", "memory_read_tool", "memory_create_tool", "memory_update_tool",
                      "memory_archive_tool", "memory_restore_tool", "memory_delete_tool"):
             fn = getattr(inst, name)
             doc = fn.__doc__ or ""
@@ -506,7 +511,7 @@ def main():
         check("schema 默认值与代码默认一致", all(schema[k]["default"] == mod._MEMORY_CONFIG_DEFAULTS[k]
                                                 for k in mod._MEMORY_CONFIG_KEYS))
         meta = open(os.path.join(PLUGIN, "metadata.yaml"), encoding="utf-8").read()
-        check("metadata 版本 1.6.3", 'version: "1.6.3"' in meta)
+        check("metadata 版本 1.6.5", 'version: "1.6.5"' in meta)
         check("metadata 注册 memory 视图", "name: memory" in meta and "title: 记忆中心" in meta)
         for rel in ("views/memory/index.html", "views/memory/app.js"):
             check("前端文件存在 " + rel, os.path.exists(os.path.join(PLUGIN, rel)))

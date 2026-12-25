@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""MemoryManager：记忆心 v1.6.3 长期记忆的总入口。
+"""MemoryManager：记忆心 v1.6.4 长期记忆的总入口。
 
 职责：
 - 收集聊天轮次候选（不调用模型，不阻塞聊天）
@@ -21,7 +21,7 @@ import threading
 import time
 
 from . import extractor, retriever, store
-from .schemas import validate_candidate
+from .schemas import SOURCE_TYPE_LABEL, validate_candidate
 
 _DEFAULT_BATCH = 12
 _DEFAULT_TIMEOUT = 20
@@ -367,28 +367,64 @@ class MemoryManager:
 
     @staticmethod
     def _link_related_topics(conn, owner, topic_id, ts=None, limit=5):
-        """为新建/更新的主题补充保守的双向关联；只使用本地文本索引，不额外调用模型。
+        """重新评估主题的双向关联：刷新评分、补新关系、清除失效关系。
 
-        关联只作为导航线索，不代表两条记忆内容相同或互相证明。
-        至少需要两个共享 token，且共享 token 占较短主题 token 集的比例达到 0.25。
+        候选先通过 FTS/字面索引按当前主题内容定位，不再只扫描最近 300 个主题；
+        已有关联邻居也会纳入重评估，避免它们因索引候选截断而残留过期边。
+        关联只是导航线索，不代表事实相同或互相证明。
         """
         try:
+            store.prune_inactive_relations(conn, owner)
             current = store.get_topic(conn, owner, topic_id=topic_id)
             if not current or current.get("status") != "active":
                 return 0
-            current_tokens = set(store.fts_tokens(
-                str(current.get("content") or "") + " " + str(current.get("summary") or "")
-            ))
+            current_text = " ".join([
+                str(current.get("topic_name") or ""),
+                str(current.get("summary") or ""),
+                str(current.get("content") or ""),
+            ])
+            current_tokens = set(store.fts_tokens(current_text))
             if len(current_tokens) < 2:
+                rows = conn.execute(
+                    "SELECT source_memory_id, target_memory_id FROM memory_relations "
+                    "WHERE owner_umo=? AND relation_type='related' AND "
+                    "(source_memory_id=? OR target_memory_id=?)",
+                    (str(owner), int(topic_id), int(topic_id)),
+                ).fetchall()
+                for src, dst in rows:
+                    neighbour = int(dst if int(src) == int(topic_id) else src)
+                    store.delete_relation_pair(conn, owner, int(topic_id), neighbour, "related")
                 return 0
-            candidates = store.list_topics(conn, owner, statuses=("active",), limit=300)
+
+            # 使用 FTS 搜索整个索引而不是仅取最近 300 条；无 FTS 时 store 会安全回退。
+            candidates = store.search_topics(conn, owner, current_text, limit=2000,
+                                             statuses=("active",))
+            by_id = {int(t["id"]): t for t in candidates if t.get("id") is not None}
+            # 既有邻居必须参与本轮重新评分，即使 FTS 返回结果被数量上限截断。
+            rows = conn.execute(
+                "SELECT source_memory_id, target_memory_id FROM memory_relations "
+                "WHERE owner_umo=? AND relation_type='related' AND "
+                "(source_memory_id=? OR target_memory_id=?)",
+                (str(owner), int(topic_id), int(topic_id)),
+            ).fetchall()
+            neighbour_ids = set()
+            for src, dst in rows:
+                neighbour_ids.add(int(dst if int(src) == int(topic_id) else src))
+            for neighbour_id in neighbour_ids:
+                if neighbour_id == int(topic_id) or neighbour_id in by_id:
+                    continue
+                other = store.get_topic(conn, owner, topic_id=neighbour_id)
+                if other and other.get("status") == "active":
+                    by_id[neighbour_id] = other
+
             ranked = []
-            for other in candidates:
-                other_id = int(other.get("id") or 0)
+            for other_id, other in by_id.items():
                 if not other_id or other_id == int(topic_id):
                     continue
                 tokens = set(store.fts_tokens(
-                    str(other.get("content") or "") + " " + str(other.get("summary") or "")
+                    str(other.get("topic_name") or "") + " " +
+                    str(other.get("content") or "") + " " +
+                    str(other.get("summary") or "")
                 ))
                 if len(tokens) < 2:
                     continue
@@ -399,15 +435,20 @@ class MemoryManager:
                 if score >= 0.25:
                     ranked.append((score, other_id))
             ranked.sort(key=lambda x: (-x[0], x[1]))
-            linked = 0
-            for score, other_id in ranked[:max(1, int(limit))]:
+            selected = ranked[:max(1, min(10, int(limit)))]
+            selected_ids = {other_id for _, other_id in selected}
+
+            # 移除已不符合阈值的旧关联；其它关系类型不受影响。
+            for other_id in neighbour_ids - selected_ids:
+                store.delete_relation_pair(conn, owner, int(topic_id), other_id, "related")
+
+            for score, other_id in selected:
                 confidence = max(0.25, min(0.85, 0.25 + score * 0.6))
                 store.add_relation(conn, owner, int(topic_id), other_id,
                                    relation_type="related", confidence=confidence, ts=ts)
                 store.add_relation(conn, owner, other_id, int(topic_id),
                                    relation_type="related", confidence=confidence, ts=ts)
-                linked += 1
-            return linked
+            return len(selected)
         except Exception:
             # 关系索引属于辅助能力，失败不能影响主记忆写入。
             return 0
@@ -776,6 +817,7 @@ class MemoryManager:
             recent_topics = store.list_topics(conn, owner, statuses=("active", "archived"), limit=6)
             recent_revisions = store.list_revisions(conn, owner=owner, limit=8, with_topic=True)
             working = store.get_working(conn, owner)
+            profile = self._profile_data(conn, owner, limit=10, now=now)
             # 健康检查
             health = {"no_source": 0, "stale": 0, "conflicts": int(cand.get("conflict", 0)),
                       "failed": int(cand.get("failed", 0)), "duplicates": 0}
@@ -819,6 +861,7 @@ class MemoryManager:
                 "recent_topics": recent_topics,
                 "recent_revisions": recent_revisions,
                 "working": working,
+                "profile": profile,
                 "health": health,
                 "last_organize": last_org,
                 "last_stats": last_stats,
@@ -852,6 +895,11 @@ class MemoryManager:
                 r["revision_count"] = conn.execute(
                     "SELECT COUNT(*) FROM memory_revisions WHERE memory_id=?", (int(r["id"]),)
                 ).fetchone()[0]
+                updated = int(r.get("updated_at") or 0)
+                age_days = max(0, int((store.now_ts() - updated) / 86400)) if updated > 0 else None
+                r["age_days"] = age_days
+                r["review_status"] = ("unknown" if age_days is None else "fresh" if age_days <= 90
+                                       else "aging" if age_days <= 180 else "review_due")
             return {"ok": True, "topics": rows, "total": len(rows)}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -868,6 +916,7 @@ class MemoryManager:
             if topic is None:
                 return {"ok": False, "error": "主题记忆不存在"}
             mid = int(topic["id"])
+            store.prune_inactive_relations(conn, owner)
             sources = store.list_sources(conn, mid, limit=50)
             # 来源附上原始聊天文本（若原始消息仍在）
             for s in sources:
@@ -880,9 +929,21 @@ class MemoryManager:
                         s["excerpt"] = str(row[0] or "")[:300]
                         s["conversation_id"] = s.get("conversation_id") or row[1]
                         s["message_ts"] = row[2]
+                        s["original_available"] = True
+                    else:
+                        s["original_available"] = False
+                else:
+                    s["original_available"] = False
             revisions = store.list_revisions(conn, memory_id=mid, limit=50)
-            rels = [r for r in store.list_relations(conn, owner, limit=300)
-                    if int(r.get("source_memory_id") or 0) == mid or int(r.get("target_memory_id") or 0) == mid]
+            rels = store.list_topic_relations(conn, owner, mid, limit=20)
+            conn.commit()
+            updated = int(topic.get("updated_at") or 0)
+            age_days = max(0, int((store.now_ts() - updated) / 86400)) if updated > 0 else None
+            topic["age_days"] = age_days
+            topic["review_status"] = ("unknown" if age_days is None else "fresh" if age_days <= 90
+                                       else "aging" if age_days <= 180 else "review_due")
+            topic["review_hint"] = ("较久未更新，建议向主人确认；不能仅凭时间判定过期。"
+                                    if topic["review_status"] == "review_due" else "")
             return {"ok": True, "topic": topic, "sources": sources,
                     "revisions": revisions, "relations": rels}
         except Exception as exc:
@@ -921,6 +982,8 @@ class MemoryManager:
                 detail=str(payload.get("detail") or ""),
                 **kwargs,
             )
+            if changed:
+                self._link_related_topics(conn, owner, int(topic_id), ts=store.now_ts())
             conn.commit()
             topic = store.get_topic(conn, owner, topic_id=topic_id)
             return {"ok": True, "changed": bool(changed), "topic": topic}
@@ -959,6 +1022,8 @@ class MemoryManager:
                     source_type=item["source_type"], reason="manual_add:" + (payload.get("reason") or ""),
                     detail="manual create", ts=store.now_ts(),
                 )
+                if res == "appended":
+                    self._link_related_topics(conn, owner, int(existing["id"]), ts=store.now_ts())
                 conn.commit()
                 topic = store.get_topic(conn, owner, topic_id=int(existing["id"]))
                 return {"ok": True, "mode": res, "topic": topic}
@@ -970,6 +1035,7 @@ class MemoryManager:
                                    reason="manual recreate", changed_by=changed_by,
                                    source_type=item["source_type"],
                                    importance=item["importance"], confidence=item["confidence"])
+                self._link_related_topics(conn, owner, int(existing["id"]), ts=store.now_ts())
                 conn.commit()
                 topic = store.get_topic(conn, owner, topic_id=int(existing["id"]))
                 return {"ok": True, "mode": "created", "topic": topic}
@@ -979,6 +1045,8 @@ class MemoryManager:
                 source_type=item["source_type"], reason="manual:" + (payload.get("reason") or "create"),
                 changed_by=changed_by, detail="manual create",
             )
+            if created:
+                self._link_related_topics(conn, owner, mid, ts=store.now_ts())
             conn.commit()
             topic = store.get_topic(conn, owner, topic_id=mid)
             return {"ok": True, "mode": "created" if created else "exists", "topic": topic}
@@ -1009,6 +1077,8 @@ class MemoryManager:
                 return {"ok": False, "error": "不支持的操作: %s" % action}
             changed = store.set_topic_status(conn, owner, int(topic_id), target_status,
                                              reason="action:" + action, changed_by=changed_by)
+            if target_status == "active" and changed:
+                self._link_related_topics(conn, owner, int(topic_id), ts=store.now_ts())
             conn.commit()
             return {"ok": True, "changed": changed, "status": target_status}
         except Exception as exc:
@@ -1068,6 +1138,7 @@ class MemoryManager:
                     conversation_id=str(rec.get("conversation_id") or ""),
                     message_id=rec.get("message_id"),
                 )
+            self._link_related_topics(conn, owner, mid, ts=store.now_ts())
             conn.execute(
                 "UPDATE memory_candidates SET status='accepted', processed_at=? WHERE id=?",
                 (store.now_ts(), int(candidate_id)),
@@ -1113,7 +1184,10 @@ class MemoryManager:
             if conn is None:
                 return {"ok": False, "error": "无法打开本地记忆库"}
             conn.execute("BEGIN IMMEDIATE")
+            revision = store.get_revision(conn, int(revision_id))
             changed = store.restore_revision(conn, owner, int(revision_id))
+            if changed and revision:
+                self._link_related_topics(conn, owner, int(revision.get("memory_id") or 0), ts=store.now_ts())
             conn.commit()
             return {"ok": True, "changed": bool(changed)}
         except Exception as exc:
@@ -1157,6 +1231,8 @@ class MemoryManager:
             conn = self._db(owner)
             if conn is None:
                 return {"ok": False, "error": "无法打开本地记忆库"}
+            store.prune_inactive_relations(conn, owner)
+            conn.commit()
             topics = store.list_topics(conn, owner, statuses=("active",), limit=300)
             nodes = []
             for t in topics:
@@ -1208,6 +1284,145 @@ class MemoryManager:
             if conn is None:
                 return {"ok": False, "error": "无法打开本地记忆库"}
             return {"ok": True, "working": store.get_working(conn, owner)}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        finally:
+            self._close(conn)
+
+    @staticmethod
+    def _profile_data(conn, owner, limit=16, now=None):
+        """从现有主题记忆生成可追溯的跨主题画像，不创造或改写记忆事实。"""
+        now = int(now or store.now_ts())
+        limit = max(4, min(30, int(limit or 16)))
+        all_topics = store.list_topics(conn, owner, statuses=("active",), limit=5000)
+
+        def freshness(topic):
+            updated = int(topic.get("updated_at") or 0)
+            if updated <= 0:
+                return {"status": "unknown", "label": "时间未知", "age_days": None,
+                        "review_hint": "来源时间未知；需要时核对原始聊天来源。"}
+            age_days = max(0, int((now - updated) / 86400))
+            if age_days <= 90:
+                return {"status": "fresh", "label": "近期更新", "age_days": age_days,
+                        "review_hint": "近期更新，无需因时间单独复核。"}
+            if age_days <= 180:
+                return {"status": "aging", "label": "较久未核对", "age_days": age_days,
+                        "review_hint": "可以在相关话题再次出现时顺便确认是否仍然有效。"}
+            return {"status": "review_due", "label": "建议复核", "age_days": age_days,
+                    "review_hint": "较久未更新，建议向主人确认；不能仅凭时间判定过期。"}
+
+        # 画像概览优先展示高重要度主题，同时兼顾最近更新，完整主题仍可通过 memory_search/read 查询。
+        def rank(topic):
+            importance = float(topic.get("importance") or 0.5)
+            confidence = float(topic.get("confidence") or 0.5)
+            updated = float(topic.get("updated_at") or 0)
+            age_days = max(0.0, (now - updated) / 86400.0) if updated > 0 else 3650.0
+            recency = 1.0 / (1.0 + age_days / 180.0)
+            return (0.60 * importance + 0.20 * confidence + 0.20 * recency, updated)
+
+        selected = sorted(all_topics, key=rank, reverse=True)[:limit]
+        profile_topics = []
+        lines = ["以下画像由现有生效主题记忆动态汇总，仅为索引与摘要，不是新事实；每条均可用 topic_key 追溯原主题。"]
+        review_due_total = 0
+        freshness_counts = {"fresh": 0, "aging": 0, "review_due": 0, "unknown": 0}
+        for topic in all_topics:
+            status = freshness(topic)["status"]
+            freshness_counts[status] = freshness_counts.get(status, 0) + 1
+            if status == "review_due":
+                review_due_total += 1
+
+        for topic in selected:
+            mid = int(topic["id"])
+            fresh = freshness(topic)
+            refs = []
+            for src in store.list_sources(conn, mid, limit=2):
+                ref = {
+                    "source_id": src.get("id"),
+                    "message_id": src.get("message_id"),
+                    "conversation_id": src.get("conversation_id") or "",
+                    "source_type": src.get("source_type") or "",
+                    "source_type_label": SOURCE_TYPE_LABEL.get(str(src.get("source_type") or ""),
+                                                                  str(src.get("source_type") or "")),
+                    "created_at": src.get("created_at"),
+                    "detail": str(src.get("detail") or "")[:160],
+                }
+                msg_id = src.get("message_id")
+                if msg_id is not None:
+                    try:
+                        raw = conn.execute(
+                            "SELECT text, conversation_id, ts FROM messages WHERE id=?", (int(msg_id),)
+                        ).fetchone()
+                        if raw is not None:
+                            ref["excerpt"] = str(raw[0] or "")[:140]
+                            ref["conversation_id"] = ref["conversation_id"] or str(raw[1] or "")
+                            ref["message_ts"] = raw[2]
+                            ref["original_available"] = True
+                        else:
+                            ref["original_available"] = False
+                    except Exception:
+                        ref["original_available"] = False
+                else:
+                    ref["original_available"] = False
+                refs.append(ref)
+            source_count = conn.execute(
+                "SELECT COUNT(*) FROM memory_sources WHERE memory_id=?", (mid,)
+            ).fetchone()[0]
+            item = {
+                "id": mid,
+                "topic_key": topic.get("topic_key"),
+                "topic_name": topic.get("topic_name"),
+                "summary": str(topic.get("summary") or topic.get("content") or "")[:240],
+                "importance": topic.get("importance"),
+                "confidence": topic.get("confidence"),
+                "updated_at": topic.get("updated_at"),
+                "freshness": fresh,
+                "source_count": int(source_count or 0),
+                "sources": refs,
+            }
+            profile_topics.append(item)
+            source_desc = "；".join(
+                (r.get("source_type_label") or "来源未知") +
+                ("（原始消息可追溯）" if r.get("original_available") else "（仅保留来源记录）")
+                for r in refs
+            ) or "尚无来源记录"
+            freshness_note = "；建议复核" if fresh["status"] == "review_due" else ""
+            lines.append(
+                "- [%s/%s] %s（重要度 %.0f%%，可信度 %.0f%%；%s%s；来源：%s）" % (
+                    str(topic.get("topic_name") or "其他记忆"), str(topic.get("topic_key") or "other"),
+                    item["summary"], float(topic.get("importance") or 0.5) * 100,
+                    float(topic.get("confidence") or 0.5) * 100, fresh["label"], freshness_note, source_desc,
+                )
+            )
+
+        if not selected:
+            lines.append("- 目前还没有生效的主题长期记忆。")
+        if len(all_topics) > len(selected):
+            lines.append("- 其余 %d 个主题未展开；需要具体信息时先使用 memory_search，再用 memory_read 查看原文与来源。" %
+                         (len(all_topics) - len(selected)))
+        lines.append("- 时间较久只代表建议核对，不能仅凭时间判定过期；推断类记忆不得当作主人明确表达的事实。")
+        return {
+            "ok": True,
+            "summary": "\n".join(lines),
+            "topics": profile_topics,
+            "topic_count": len(all_topics),
+            "included_count": len(profile_topics),
+            "has_more": len(all_topics) > len(profile_topics),
+            "review_due_count": review_due_total,
+            "freshness_counts": freshness_counts,
+            "working": store.get_working(conn, owner),
+            "generated_at": now,
+            "method": "derived_from_active_topics_and_sources",
+            "notice": "画像只聚合已有主题摘要，不写入新事实；请通过 topic_key 和 sources 回查原始记忆。",
+        }
+
+    def profile(self, owner, limit=16):
+        """获取 ChatGPT 式跨主题用户画像；摘要动态生成，所有条目保留来源线索。"""
+        conn = None
+        try:
+            conn = self._db(owner)
+            if conn is None:
+                return {"ok": False, "error": "无法打开本地记忆库"}
+            return self._profile_data(conn, owner, limit=limit)
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
         finally:
@@ -1278,7 +1493,7 @@ class MemoryManager:
             if conn is None:
                 return {"ok": False, "error": "无法打开本地记忆库"}
             topics = store.list_topics(conn, owner, statuses=("active", "archived", "deleted"), limit=1000)
-            data = {"version": "1.6.3", "owner_umo": str(owner), "exported_at": store.now_ts(),
+            data = {"version": "1.6.5", "owner_umo": str(owner), "exported_at": store.now_ts(),
                     "topics": []}
             for t in topics:
                 mid = int(t["id"])

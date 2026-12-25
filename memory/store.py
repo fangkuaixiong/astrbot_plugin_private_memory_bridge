@@ -401,6 +401,11 @@ def set_topic_status(conn, owner, topic_id, status, reason="", changed_by="plugi
     )
     if status != "active":
         _fts_delete(conn, topic_id)
+        conn.execute(
+            "DELETE FROM memory_relations WHERE owner_umo=? AND "
+            "(source_memory_id=? OR target_memory_id=?)",
+            (str(owner), int(topic_id), int(topic_id)),
+        )
     else:
         _fts_upsert(conn, topic_id, owner, row.get("topic_name"), row.get("content"), row.get("summary"))
     return True
@@ -483,22 +488,50 @@ def restore_revision(conn, owner, revision_id, ts=None):
 
 
 def add_relation(conn, owner, source_id, target_id, relation_type="related", confidence=0.8, ts=None):
+    """新增或刷新关系置信度；重复建立关系不会留下旧评分。"""
     if int(source_id) == int(target_id):
         return None
+    confidence = max(0.0, min(1.0, float(confidence)))
     cur = conn.execute(
-        "SELECT id FROM memory_relations WHERE owner_umo=? AND source_memory_id=? "
+        "SELECT id, confidence FROM memory_relations WHERE owner_umo=? AND source_memory_id=? "
         "AND target_memory_id=? AND relation_type=? LIMIT 1",
         (str(owner), int(source_id), int(target_id), str(relation_type)),
     )
     row = cur.fetchone()
     if row is not None:
+        if abs(float(row[1] or 0.0) - confidence) >= 0.0001:
+            conn.execute("UPDATE memory_relations SET confidence=? WHERE id=?",
+                         (confidence, int(row[0])))
         return int(row[0])
     cur = conn.execute(
         "INSERT INTO memory_relations(owner_umo, source_memory_id, target_memory_id, relation_type, confidence, created_at) "
         "VALUES(?,?,?,?,?,?)",
-        (str(owner), int(source_id), int(target_id), str(relation_type), float(confidence), int(ts or now_ts())),
+        (str(owner), int(source_id), int(target_id), str(relation_type), confidence, int(ts or now_ts())),
     )
     return int(cur.lastrowid)
+
+
+def delete_relation_pair(conn, owner, source_id, target_id, relation_type="related"):
+    """删除一对双向关系（若存在）。"""
+    cur = conn.execute(
+        "DELETE FROM memory_relations WHERE owner_umo=? AND relation_type=? AND "
+        "((source_memory_id=? AND target_memory_id=?) OR (source_memory_id=? AND target_memory_id=?))",
+        (str(owner), str(relation_type), int(source_id), int(target_id), int(target_id), int(source_id)),
+    )
+    return int(cur.rowcount or 0)
+
+
+def prune_inactive_relations(conn, owner):
+    """移除指向已归档/删除主题或孤立主题的关系边。"""
+    cur = conn.execute(
+        "DELETE FROM memory_relations WHERE owner_umo=? AND ("
+        "NOT EXISTS (SELECT 1 FROM memory_topics s WHERE s.id=memory_relations.source_memory_id "
+        "AND s.owner_umo=memory_relations.owner_umo AND s.status='active') OR "
+        "NOT EXISTS (SELECT 1 FROM memory_topics t WHERE t.id=memory_relations.target_memory_id "
+        "AND t.owner_umo=memory_relations.owner_umo AND t.status='active'))",
+        (str(owner),),
+    )
+    return int(cur.rowcount or 0)
 
 
 def list_relations(conn, owner, limit=500):
@@ -511,6 +544,21 @@ def list_relations(conn, owner, limit=500):
         "LEFT JOIN memory_topics t ON t.id = r.target_memory_id "
         "WHERE r.owner_umo=? ORDER BY r.id DESC LIMIT ?",
         (str(owner), max(1, int(limit))),
+    )
+    return _rows_to_dicts(cur)
+
+def list_topic_relations(conn, owner, topic_id, limit=20):
+    """按主题 ID 直接读取邻接边，不受全局关系列表分页影响。"""
+    cur = conn.execute(
+        "SELECT r.id, r.source_memory_id, r.target_memory_id, r.relation_type, r.confidence, r.created_at, "
+        "s.topic_name AS source_name, s.topic_key AS source_key, "
+        "t.topic_name AS target_name, t.topic_key AS target_key "
+        "FROM memory_relations r "
+        "JOIN memory_topics s ON s.id=r.source_memory_id AND s.owner_umo=r.owner_umo AND s.status='active' "
+        "JOIN memory_topics t ON t.id=r.target_memory_id AND t.owner_umo=r.owner_umo AND t.status='active' "
+        "WHERE r.owner_umo=? AND (r.source_memory_id=? OR r.target_memory_id=?) "
+        "ORDER BY r.confidence DESC, r.id DESC LIMIT ?",
+        (str(owner), int(topic_id), int(topic_id), max(1, int(limit))),
     )
     return _rows_to_dicts(cur)
 

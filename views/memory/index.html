@@ -322,7 +322,7 @@
     .ask-box input[type=search] { font-size:15px; }
   }
 
-  /* ================= v1.6.3：粉色主题、响应式布局与设置二级页面 ================= */
+  /* ================= v1.6.4：粉色主题、响应式布局与设置二级页面 ================= */
   :root {
     --bg:#100c13; --bg2:#17111a;
     --panel:#1b151e; --panel2:#251b28; --panel-glass:rgba(27,21,30,.9);
@@ -506,7 +506,7 @@
   }
 
 
-  /* ================= v1.6.3：粉色系二级设置与旧聊天回填 ================= */
+  /* ================= v1.6.4：粉色系二级设置与旧聊天回填 ================= */
   :root {
     --bg:#100b12; --bg2:#171019;
     --panel:#1d1420; --panel2:#271a2b; --panel-glass:rgba(29,20,32,.94);
@@ -583,7 +583,7 @@
       </div>
       <div class="t">
         <b>记忆心</b>
-        <small>MEMORY CENTER · v1.6.3</small>
+        <small>MEMORY CENTER · v1.6.4</small>
       </div>
     </div>
 
@@ -661,6 +661,14 @@
           <h3>当前工作记忆</h3>
           <div id="ovWorking"></div>
         </div>
+      </div>
+      <div class="card" style="margin-top:12px;">
+        <div class="row between">
+          <h3>长期用户画像（跨主题摘要）</h3>
+          <span class="badge" id="ovProfileMeta">动态汇总</span>
+        </div>
+        <div id="ovProfile"><div class="empty">加载中…</div></div>
+        <p class="muted" style="margin-top:8px;">画像只汇总现有主题记忆，不创造新事实。较久未更新只提示复核，不会自动删除或归档。</p>
       </div>
       <div class="card" style="margin-top:12px;">
         <h3>待确认冲突 <span class="badge archived" id="conflictCount">0</span></h3>

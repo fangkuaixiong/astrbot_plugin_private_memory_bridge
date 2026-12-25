@@ -1,4 +1,4 @@
-// 记忆心 v1.6.3 · 记忆中心前端（使用 AstrBot 插件视图 bridge）
+// 记忆心 v1.6.4 · 记忆中心前端（使用 AstrBot 插件视图 bridge）
 const $ = (id) => document.getElementById(id);
 
 function getBridge() {
@@ -126,6 +126,14 @@ function bindEvents() {
   document.addEventListener("keydown", (e) => { if (e.key === "Escape" && $("topicModal").classList.contains("open")) closeTopicModal(); });
 }
 
+function reviewBadge(status, ageDays) {
+  const map = { fresh: "近期更新", aging: "较久未核对", review_due: "建议复核", unknown: "时间未知" };
+  if (!status) return "";
+  const cls = status === "review_due" ? "archived" : status === "aging" ? "" : "";
+  const days = ageDays == null ? "" : "（" + ageDays + " 天）";
+  return `<span class="badge ${cls}" title="超过 90 天提示关注，超过 180 天建议复核；不会仅凭时间自动过期">${esc(map[status] || status)}${esc(days)}</span>`;
+}
+
 async function loadOwners() {
   setMsg($("globalMsg"), "加载用户列表…", true);
   const d = await apiGet("memory_owners");
@@ -209,6 +217,22 @@ async function loadOverview() {
   ];
   $("ovHealth").innerHTML = healthRows.map((r) =>
     `<div class="list-item row between"><span class="muted">${esc(r[0])}</span><b class="${r[2]}">${esc(String(r[1]))}</b></div>`).join("");
+
+  const profile = d.profile || {};
+  const profileTopics = profile.topics || [];
+  $("ovProfileMeta").textContent = (profile.topic_count || 0) + " 个主题 · "
+    + (profile.review_due_count || 0) + " 条建议复核";
+  $("ovProfile").innerHTML = `
+    <div class="muted" style="white-space:pre-wrap;line-height:1.65;">${esc(profile.summary || "目前还没有可汇总的长期主题记忆。")}</div>
+    ${profileTopics.length ? `<div class="grid g2" style="margin-top:10px;">${profileTopics.map((t) => `
+      <div class="list-item">
+        <div class="row between"><b>${esc(t.topic_name || t.topic_key || "主题记忆")}</b>
+          <span class="badge ${t.freshness && t.freshness.status === "review_due" ? "archived" : ""}">${esc((t.freshness && t.freshness.label) || "状态未知")}</span></div>
+        <div class="muted" style="margin:4px 0;">${esc(String(t.summary || "").slice(0, 110))}</div>
+        <div class="muted">${Number(t.source_count || 0)} 条来源 · <a href="javascript:void(0)" data-profile-open="${Number(t.id)}" style="color:var(--accent);">查看原记忆</a></div>
+      </div>`).join("")}</div>` : ""}`;
+  $("ovProfile").querySelectorAll("[data-profile-open]").forEach((a) =>
+    a.addEventListener("click", () => openTopicModal(Number(a.dataset.profileOpen))));
 
   const raw = d.raw_history || {};
   $("ovRawHistory").innerHTML = raw.db_exists === false
@@ -341,7 +365,7 @@ async function loadTopics() {
         <span class="name">${esc(t.topic_name)}</span>
         <span><span class="badge ${esc(t.status)}">${esc(STATUS_LABEL[t.status] || t.status)}</span></span>
       </div>
-      <div class="muted" style="margin-top:2px;"><code>${esc(t.topic_key)}</code> · 更新 ${esc(fmtTime(t.updated_at))}</div>
+      <div class="muted" style="margin-top:2px;"><code>${esc(t.topic_key)}</code> · 更新 ${esc(fmtTime(t.updated_at))} ${reviewBadge(t.review_status, t.age_days)}</div>
       <div class="body">${esc(t.content || "")}</div>
       <div class="kv"><span>重要度 ${pct(t.importance)}%</span><span>可信度 ${pct(t.confidence)}%</span><span>来源 ${t.source_count || 0}</span><span>版本 ${t.revision_count || 0}</span></div>
       <div class="bar"><i style="width:${pct(t.importance)}%"></i></div>
@@ -405,8 +429,9 @@ async function openTopicModal(id) {
   modalTopic = d.topic || {};
   const t = modalTopic;
   $("tmName").textContent = t.topic_name || "主题记忆";
-  $("tmBadges").innerHTML = `<span class="badge ${esc(t.status)}">${esc(STATUS_LABEL[t.status] || t.status)}</span> <code>${esc(t.topic_key)}</code>`;
-  $("tmMeta").textContent = "创建 " + fmtTime(t.created_at) + " · 更新 " + fmtTime(t.updated_at) + " · 来源 " + (d.sources || []).length + " 条 · 版本 " + (d.revisions || []).length + " 个";
+  $("tmBadges").innerHTML = `<span class="badge ${esc(t.status)}">${esc(STATUS_LABEL[t.status] || t.status)}</span> ${reviewBadge(t.review_status, t.age_days)} <code>${esc(t.topic_key)}</code>`;
+  $("tmMeta").textContent = "创建 " + fmtTime(t.created_at) + " · 更新 " + fmtTime(t.updated_at) + " · 来源 " + (d.sources || []).length + " 条 · 版本 " + (d.revisions || []).length + " 个"
+    + (t.review_hint ? " · " + t.review_hint : "");
   $("tmTitle").value = t.topic_name || "";
   $("tmContent").value = t.content || "";
   $("tmImp").value = String(t.importance == null ? 0.5 : t.importance); $("tmImpVal").textContent = Number($("tmImp").value).toFixed(2);
@@ -426,7 +451,7 @@ function renderModalDetail(d, isActive) {
   $("tmSources").innerHTML = sources.length ? sources.map((s) => `
     <div class="src">
       <div class="row between"><span class="badge ${esc(s.source_type)}">${esc(SOURCE_LABEL[s.source_type] || s.source_type || "")}</span><span class="muted">${esc(fmtTime(s.created_at))}</span></div>
-      ${s.excerpt ? `<div style="margin-top:5px;">「${esc(s.excerpt)}」</div>` : `<div class="muted" style="margin-top:5px;">${esc(s.detail || "（手动写入，无原始消息）")}</div>`}
+      ${s.excerpt ? `<div style="margin-top:5px;">「${esc(s.excerpt)}」</div>` : `<div class="muted" style="margin-top:5px;">${s.original_available === false ? "（原始聊天已不存在，仅保留来源记录）" : esc(s.detail || "（手动写入，无原始消息）")}</div>`}
     </div>`).join("") : "<div class='empty'>暂无来源记录</div>";
   const revs = d.revisions || [];
   $("tmRevisions").innerHTML = revs.length ? revs.map((r) => `
