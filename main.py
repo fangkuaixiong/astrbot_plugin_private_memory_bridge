@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.5.17
+"""记忆心 v1.5.18
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -48,7 +48,7 @@ if _WAKE_TOOL_DECORATOR is None:
         return lambda f: f
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.5.17"
+_VERSION = "1.5.18"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 _WAKE_NOTICE_MARK = "<!--private-memory-bridge-wake-->"
 
@@ -1662,18 +1662,101 @@ class PrivateMemoryBridge(Star):
             "directmessage", "direct",
         }
 
-    async def _wake_target_umo(self):
-        """只返回明确配置的私聊目标；不再扫描所有会话，避免跨用户误发。"""
-        fixed = str(self._cfg("self_wake_umo", "") or "").strip()
-        if not self._wake_is_private_umo(fixed):
+    @staticmethod
+    def _wake_qq_number(value):
+        """配置值里的纯 QQ 号（可带 qq: 前缀）；完整 UMO 或其它内容返回空串。"""
+        text = str(value or "").strip()
+        if text.lower().startswith("qq:"):
+            text = text[3:].strip()
+        if re.fullmatch(r"\d{5,12}", text):
+            return text
+        return ""
+
+    @classmethod
+    def _wake_umo_matches_number(cls, umo, number):
+        """私聊 UMO 的会话标识是否就是该 QQ 号。"""
+        if not cls._wake_is_private_umo(umo):
+            return False
+        return str(umo).split(":", 2)[2].strip() == str(number)
+
+    def _wake_qq_candidates(self, number):
+        """从已有活动记录和最近事件里找该 QQ 号对应的私聊 UMO，不扫描会话。"""
+        found = {}
+        state = self._wake_state()
+        by_umo = state.get("last_user_ts_by_umo")
+        if isinstance(by_umo, dict):
+            for umo, ts in by_umo.items():
+                if self._wake_umo_matches_number(umo, number):
+                    found[str(umo)] = max(found.get(str(umo), 0.0), float(ts or 0))
+        cached = str(getattr(self, "_wake_last_event_umo", "") or "")
+        if cached and self._wake_umo_matches_number(cached, number):
+            found[cached] = max(found.get(cached, 0.0), float(state.get("last_user_ts", 0) or 0))
+        return found
+
+    async def _wake_qq_candidates_from_conversations(self, number):
+        """首次配置纯 QQ 号时，从已有会话记录里补一次精确匹配。"""
+        manager = self._conversation_manager()
+        if manager is None:
+            return {}
+        try:
+            conversations = await manager.get_conversations()
+        except Exception:
+            return {}
+        found = {}
+        for conv in (conversations or []):
+            umo = str(_field(conv, "user_id", "") or "").strip()
+            if not self._wake_umo_matches_number(umo, number):
+                continue
+            ts = float(_field(conv, "updated_at", 0) or 0)
+            found[umo] = max(found.get(umo, 0.0), ts)
+        return found
+
+    @staticmethod
+    def _wake_pick_candidate(candidates):
+        if not candidates:
             return ""
-        return fixed
+        return sorted(candidates.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+
+    def _wake_config_target(self):
+        """同步解析配置目标（只用已有活动记录/事件缓存，不扫描会话）。"""
+        raw = str(self._cfg("self_wake_umo", "") or "").strip()
+        if self._wake_is_private_umo(raw):
+            return raw
+        number = self._wake_qq_number(raw)
+        if not number:
+            return ""
+        return self._wake_pick_candidate(self._wake_qq_candidates(number))
+
+    def _wake_umo_matches_config(self, umo):
+        """某个私聊 UMO 是否就是配置的目标（支持完整 UMO 或纯 QQ 号）。"""
+        raw = str(self._cfg("self_wake_umo", "") or "").strip()
+        current = str(umo or "").strip()
+        if not current or not self._wake_is_private_umo(current):
+            return False
+        if self._wake_is_private_umo(raw):
+            return current == raw
+        number = self._wake_qq_number(raw)
+        return bool(number) and self._wake_umo_matches_number(current, number)
+
+    async def _wake_target_umo(self):
+        """只返回明确配置的私聊目标；完整 UMO 直接用，纯 QQ 号解析到对应私聊 UMO。"""
+        raw = str(self._cfg("self_wake_umo", "") or "").strip()
+        if self._wake_is_private_umo(raw):
+            return raw
+        number = self._wake_qq_number(raw)
+        if not number:
+            return ""
+        found = self._wake_qq_candidates(number)
+        if not found:
+            found = await self._wake_qq_candidates_from_conversations(number)
+        return self._wake_pick_candidate(found)
 
     def _wake_event_authorized(self, event):
         """聊天命令和 LLM 工具仅允许在配置的目标私聊中操作。"""
-        target = str(self._cfg("self_wake_umo", "") or "").strip()
-        if not self._wake_is_private_umo(target):
-            return False, "请先在记忆心设置中填写唯一的私聊目标 UMO", ""
+        raw = str(self._cfg("self_wake_umo", "") or "").strip()
+        number = self._wake_qq_number(raw)
+        if not self._wake_is_private_umo(raw) and not number:
+            return False, "请先在记忆心设置中填写唯一的私聊目标 UMO 或 QQ 号", ""
         umo = getattr(event, "unified_msg_origin", "")
         if callable(umo):
             try:
@@ -1681,7 +1764,13 @@ class PrivateMemoryBridge(Star):
             except Exception:
                 umo = ""
         current = str(umo or "").strip()
-        if not current or not self._wake_is_private_umo(current) or current != target:
+        if not current or not self._wake_is_private_umo(current):
+            return False, "无权操作自我唤醒：只能在配置的目标私聊中使用", current
+        if self._wake_is_private_umo(raw):
+            matched = current == raw
+        else:
+            matched = self._wake_umo_matches_number(current, number)
+        if not matched:
             return False, "无权操作自我唤醒：只能在配置的目标私聊中使用", current
         try:
             get_group_id = getattr(event, "get_group_id", None)
@@ -1764,9 +1853,9 @@ class PrivateMemoryBridge(Star):
     def _wake_tool_event(self, umo):
         event = getattr(self, "_wake_last_event", None)
         event_umo = str(getattr(self, "_wake_last_event_umo", "") or "")
-        target = str(self._cfg("self_wake_umo", "") or "").strip()
-        if (event is None or not target or target != str(umo or "")
-                or event_umo != target or not self._wake_is_private_umo(target)):
+        current = str(umo or "").strip()
+        if (event is None or not current or event_umo != current
+                or not self._wake_umo_matches_config(current)):
             return None
         return event
 
@@ -2115,9 +2204,12 @@ class PrivateMemoryBridge(Star):
         if not self._cfg("self_wake_enabled", False):
             return json.dumps({"ok": False, "error": "自我唤醒未开启"}, ensure_ascii=False)
         target = await self._wake_target_umo()
+        passed = str(umo or "").strip()
+        if not target and passed and self._wake_umo_matches_config(passed):
+            target = passed
         if not target:
-            return json.dumps({"ok": False, "error": "请先配置有效的私聊目标 UMO"}, ensure_ascii=False)
-        if umo and str(umo).strip() != target:
+            return json.dumps({"ok": False, "error": "请先配置有效的私聊目标 UMO 或 QQ 号"}, ensure_ascii=False)
+        if passed and passed != target and not self._wake_umo_matches_config(passed):
             return json.dumps({"ok": False, "error": "不能为其他会话安排唤醒"}, ensure_ascii=False)
         try:
             minutes = max(1.0, min(1440.0, float(minutes or 60)))
@@ -2529,8 +2621,7 @@ class PrivateMemoryBridge(Star):
             if not umo:
                 return
             # 保存目标私聊的最近事件，供后台自我唤醒 Agent 执行工具时提供安全上下文。
-            wake_target = str(self._cfg("self_wake_umo", "") or "").strip()
-            if str(umo) == wake_target and self._wake_is_private_umo(wake_target):
+            if self._wake_umo_matches_config(str(umo)):
                 self._wake_last_event = event
                 self._wake_last_event_umo = str(umo)
             if _already_injected(req):

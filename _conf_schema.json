@@ -87,8 +87,8 @@
     "default": ""
   },
   "self_wake_umo": {
-    "description": "唯一唤醒目标私聊 UMO（必填）",
-    "hint": "必须填写完整的 unified_msg_origin，例如 aiocqhttp:FriendMessage:用户标识 或 weixin_oc:friend:用户标识。自我唤醒只会发送到这一处；留空或不是私聊类型时不会发送。聊天命令和模型 self_wake 工具也只能在此目标私聊中操作，不能指定其他会话。",
+    "description": "唯一唤醒目标私聊（UMO 或 QQ 号，必填）",
+    "hint": "两种写法都支持：完整 unified_msg_origin（如 aiocqhttp:FriendMessage:用户标识、weixin_oc:friend:用户标识），或者纯 QQ 号（如 1564303207，也可写 qq:1564303207）。填 QQ 号时插件只会从已有的私聊活动记录、最近事件和会话记录里解析对应的私聊 UMO，不会扫描无关会话、也不会解析到群聊；目标未出现过的私聊消息前保持未配置状态。自我唤醒只会发送到这一处，聊天命令和模型 self_wake 工具也只能在此目标私聊中操作，不能指定其他会话。",
     "type": "string",
     "default": ""
   },

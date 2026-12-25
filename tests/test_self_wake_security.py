@@ -179,5 +179,64 @@ ret = json.loads(asyncio.run(p.self_wake_tool(Event(TARGET), minutes=5,
                                              umo="aiocqhttp:FriendMessage:999")))
 check("LLM tool cannot override UMO", not ret.get("ok"))
 
+# 目标同时支持完整 UMO 和纯 QQ 号（QQ 号从已有活动记录/事件缓存解析到私聊 UMO）。
+p = make_plugin({"self_wake_umo": "1564303207"})
+del p._wake_target_umo
+p._wake_cache = {"history": [], "last_user_ts": 1.0,
+                 "last_user_ts_by_umo": {"1:FriendMessage:1564303207": 10.0,
+                                         "1:GroupMessage:464620023": 20.0}}
+p._wake_last_event = None
+p._wake_last_event_umo = ""
+check("QQ number resolves to private UMO",
+      asyncio.run(p._wake_target_umo()) == "1:FriendMessage:1564303207")
+check("QQ number never resolves to group",
+      "GroupMessage" not in asyncio.run(p._wake_target_umo()))
+check("QQ number target matches only that private UMO",
+      p._wake_umo_matches_config("1:FriendMessage:1564303207")
+      and not p._wake_umo_matches_config("1:GroupMessage:464620023")
+      and not p._wake_umo_matches_config("1:FriendMessage:999999"))
+ok, reason, current = p._wake_event_authorized(Event("1:FriendMessage:1564303207"))
+check("QQ number authorizes target private event", ok and current == "1:FriendMessage:1564303207", reason)
+ok, reason, _ = p._wake_event_authorized(Event("1:GroupMessage:464620023", group_id="464620023"))
+check("QQ number rejects group event", not ok, reason)
+ok, reason, _ = p._wake_event_authorized(Event("1:FriendMessage:999999"))
+check("QQ number rejects other private event", not ok, reason)
+
+# 纯 QQ 号首次配置时，从已有会话记录里精确补出 UMO；不会选中群聊。
+class Conv:
+    def __init__(self, user_id, updated_at):
+        self.user_id = user_id
+        self.updated_at = updated_at
+
+class ConvManager:
+    async def get_conversations(self, **kwargs):
+        return [Conv("1:GroupMessage:464620023", 99), Conv("1:FriendMessage:1564303207", 50)]
+
+p = make_plugin({"self_wake_umo": "1564303207"})
+del p._wake_target_umo
+p._wake_cache = {"history": [], "last_user_ts_by_umo": {}}
+p._conversation_manager = lambda: ConvManager()
+check("QQ number resolves from conversation records",
+      asyncio.run(p._wake_target_umo()) == "1:FriendMessage:1564303207")
+p._wake_cache = {"history": [], "last_user_ts_by_umo": {}}
+p._conversation_manager = lambda: None
+check("QQ number without any record is unresolved", asyncio.run(p._wake_target_umo()) == "")
+p.config["self_wake_umo"] = "qq:1564303207"
+p._wake_cache = {"history": [], "last_user_ts": 1.0,
+                 "last_user_ts_by_umo": {"1:FriendMessage:1564303207": 10.0}}
+check("qq: prefix accepted",
+      asyncio.run(p._wake_target_umo()) == "1:FriendMessage:1564303207")
+
+# 工具事件上下文同样接受 QQ 号配置。
+class QEvent:
+    unified_msg_origin = "1:FriendMessage:1564303207"
+p.config["self_wake_umo"] = "1564303207"
+p._wake_last_event = QEvent()
+p._wake_last_event_umo = "1:FriendMessage:1564303207"
+check("tool event accepts QQ number target", p._wake_tool_event("1:FriendMessage:1564303207") is p._wake_last_event)
+check("tool event rejects other private UMO", p._wake_tool_event("1:FriendMessage:999999") is None)
+p.config["self_wake_umo"] = TARGET
+
+
 print(f"SUMMARY fails={fails}")
 sys.exit(1 if fails else 0)

@@ -183,7 +183,7 @@ async function loadConfig() {
       field("自定义唤醒词（逗号/换行分隔）", "self_wake_words", "textarea", config.self_wake_words),
       field("自我唤醒时允许使用记忆心工具（默认开）", "self_wake_tools_enabled", "switch", config.self_wake_tools_enabled !== false),
       field("自我唤醒用模型（留空=当前会话）", "self_wake_model_id", "text", config.self_wake_model_id),
-      field("唯一唤醒目标 UMO（必填）", "self_wake_umo", "text", config.self_wake_umo),
+      field("唯一唤醒目标（UMO 或 QQ 号，必填）", "self_wake_umo", "text", config.self_wake_umo, null, "完整 UMO（如 1:FriendMessage:1564303207）或纯 QQ 号（如 1564303207）都可以；填 QQ 号时只从已有私聊记录/最近事件解析，不会落到群聊。"),
       field("免打扰时段（如 23:00-08:00）", "self_wake_quiet_hours", "text", config.self_wake_quiet_hours),
       field("唤醒消息最大字符数", "self_wake_max_chars", "number", config.self_wake_max_chars),
       field("唤醒模型超时（秒）", "self_wake_timeout", "number", config.self_wake_timeout),
