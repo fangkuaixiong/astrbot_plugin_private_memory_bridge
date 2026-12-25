@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.5.19
+"""记忆心 v1.5.20
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -28,6 +28,13 @@ from astrbot.api.event import filter
 from astrbot.api.star import Context, Star, register
 from astrbot.api.event import AstrMessageEvent
 try:
+    from astrbot.api.event.filter import EventMessageType as _EventMessageType
+    _PRIVATE_MESSAGE_DECORATOR = filter.event_message_type(_EventMessageType.PRIVATE_MESSAGE)
+except Exception:
+    # 兼容不提供事件类型监听器的测试桩/旧环境；主功能仍可由 LLM 请求钩子兜底。
+    def _PRIVATE_MESSAGE_DECORATOR(func):
+        return func
+try:
     from astrbot.api.agents import TextPart as _TextPart
 except Exception:
     _TextPart = None
@@ -48,7 +55,7 @@ if _WAKE_TOOL_DECORATOR is None:
         return lambda f: f
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.5.19"
+_VERSION = "1.5.20"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 _WAKE_NOTICE_MARK = "<!--private-memory-bridge-wake-->"
 
@@ -489,6 +496,33 @@ def _current_text(event):
     except Exception:
         pass
     return str(getattr(event, "message_str", "") or "")
+
+
+def _event_message_id(event):
+    """读取平台原始消息 ID；不可用时返回空字符串。"""
+    try:
+        message_obj = getattr(event, "message_obj", None)
+        value = getattr(message_obj, "message_id", "") if message_obj is not None else ""
+        return str(value or "").strip()
+    except Exception:
+        return ""
+
+
+def _event_user_recorded(event):
+    try:
+        return bool(event.get_extra("_pmb_user_message_recorded", False))
+    except Exception:
+        return bool(getattr(event, "_pmb_user_message_recorded", False))
+
+
+def _mark_event_user_recorded(event):
+    try:
+        event.set_extra("_pmb_user_message_recorded", True)
+    except Exception:
+        try:
+            setattr(event, "_pmb_user_message_recorded", True)
+        except Exception:
+            pass
 
 
 @register(
@@ -976,6 +1010,14 @@ class PrivateMemoryBridge(Star):
                     if "conversation_id" not in columns:
                         # 旧版记录没有会话归属，保留原数据但不参与新检索，避免把当前会话内容当作跨会话记忆。
                         conn.execute("ALTER TABLE messages ADD COLUMN conversation_id TEXT")
+                    if "source_message_id" not in columns:
+                        # 新增平台消息 ID，令实时用户消息补记具备幂等性；旧记录保持 NULL，不改写历史。
+                        conn.execute("ALTER TABLE messages ADD COLUMN source_message_id TEXT")
+                    conn.execute(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_source_id_unique "
+                        "ON messages(conversation_id, source_message_id, role) "
+                        "WHERE source_message_id IS NOT NULL AND source_message_id != ''"
+                    )
                     conn.execute(
                         "CREATE INDEX IF NOT EXISTS idx_messages_conv_id_id "
                         "ON messages(conversation_id, id DESC)"
@@ -1014,8 +1056,8 @@ class PrivateMemoryBridge(Star):
         """导入时是否只取 text 块（跳过 think/tool）。默认开，可用开关关闭。"""
         return bool(self._cfg("import_text_only", True))
 
-    def _local_write(self, umo, conversation_id, role, text):
-        """实时记录消息；每 100 次写入才检查一次容量，避免每条消息全表 COUNT。"""
+    def _local_write(self, umo, conversation_id, role, text, source_message_id=""):
+        """实时记录消息；用户消息可用平台 ID 幂等去重。"""
         if not self._cfg("local_history_enabled", True):
             return
         text = _plain_text(text, skip_non_text=True)
@@ -1028,13 +1070,22 @@ class PrivateMemoryBridge(Star):
             if conn is None:
                 return
             try:
-                cur = conn.execute(
-                    "INSERT INTO messages(conversation_id, role, text, ts) VALUES(?,?,?,?)",
-                    (str(conversation_id), str(role), text[:2000], time.time()),
-                )
+                source_message_id = str(source_message_id or "").strip()
+                if source_message_id:
+                    cur = conn.execute(
+                        "INSERT OR IGNORE INTO messages"
+                        "(conversation_id, role, text, ts, source_message_id) VALUES(?,?,?,?,?)",
+                        (str(conversation_id), str(role), text[:2000], time.time(), source_message_id),
+                    )
+                else:
+                    cur = conn.execute(
+                        "INSERT INTO messages(conversation_id, role, text, ts) VALUES(?,?,?,?)",
+                        (str(conversation_id), str(role), text[:2000], time.time()),
+                    )
                 conn.commit()
                 try:
-                    self._last_write_ids[str(umo)] = int(cur.lastrowid or 0)
+                    if cur.rowcount:
+                        self._last_write_ids[str(umo)] = int(cur.lastrowid or 0)
                 except Exception:
                     pass
                 path = self._local_db_path(umo)
@@ -1048,8 +1099,10 @@ class PrivateMemoryBridge(Star):
                     conn.commit()
             finally:
                 conn.close()
+            return True
         except Exception as exc:
             logger.debug("[private-memory-bridge] 本地库写入失败: %s", exc)
+            return False
 
     def _local_import_records(self, umo, conversation_id, records):
         """批量导入一个会话，按会话+角色+文本去重。
@@ -2594,6 +2647,68 @@ class PrivateMemoryBridge(Star):
             return await self._load_history_singleflight(umo)
         return await self._read_history_uncached(umo, allow_cache=True)
 
+    @_PRIVATE_MESSAGE_DECORATOR
+    async def record_private_message(self, event):
+        """在消息入口记录私聊原始输入，覆盖会被 Agent 消费的 steering 消息。
+
+        该入口比 LLM 请求钩子更早，能看到被并入活动 Agent 回合后不再进入新请求的消息。
+        平台 message_id 用于与后续 LLM 请求兜底写入幂等去重。
+        """
+        try:
+            if not self._cfg("enabled", True) or not self._cfg("local_history_enabled", True):
+                return
+            try:
+                if event.get_group_id():
+                    return
+            except Exception:
+                return
+            umo = getattr(event, "unified_msg_origin", "")
+            if callable(umo):
+                try:
+                    umo = umo()
+                except Exception:
+                    umo = ""
+            umo = str(umo or "").strip()
+            if not umo:
+                return
+            if self._wake_umo_matches_config(umo):
+                self._wake_last_event = event
+                self._wake_last_event_umo = umo
+            text = _current_text(event)
+            if not text:
+                return
+            try:
+                st = self._wake_state()
+                activity = st.get("last_user_ts_by_umo")
+                if not isinstance(activity, dict):
+                    activity = {}
+                    st["last_user_ts_by_umo"] = activity
+                activity[umo] = time.time()
+                if len(activity) > 128:
+                    for old_umo, _ts in sorted(
+                        activity.items(), key=lambda item: float(item[1] or 0)
+                    )[:len(activity) - 128]:
+                        activity.pop(old_umo, None)
+                st["last_user_ts"] = activity[umo]
+                st["last_user_umo"] = umo
+                self._wake_state_save()
+            except Exception:
+                pass
+            conv = await self._current_conversation_id(umo)
+            if conv:
+                ok = await asyncio.get_running_loop().run_in_executor(
+                    None, self._local_write, umo, conv, "user", text, _event_message_id(event)
+                )
+                if ok:
+                    _mark_event_user_recorded(event)
+            if self._diag():
+                logger.info(
+                    "[pmb-diag] 私聊入口补记用户消息 umo=%s conv=%s msg_id=%s len=%d",
+                    umo[:60], str(conv)[:36], bool(_event_message_id(event)), len(text)
+                )
+        except Exception as exc:
+            logger.debug("[private-memory-bridge] 私聊入口记录失败: %s", exc)
+
     @filter.on_llm_request()
     async def inject_history(self, event, req):
         try:
@@ -2676,10 +2791,15 @@ class PrivateMemoryBridge(Star):
                 except Exception as snap_exc:
                     logger.debug("[private-memory-bridge] 上下文快照注入失败: %s", snap_exc)
 
-                # 快照读取完成后再记录当前输入，供后续轮次恢复。
-                await asyncio.get_running_loop().run_in_executor(
-                    None, self._local_write, str(umo), current_conv, "user", text
-                )
+                # 消息入口通常已记录；若入口时会话 ID 尚未就绪，则在此兜底。
+                # 同一 event 用 extra 标记，无平台 message_id 时也避免重复写入。
+                if not _event_user_recorded(event):
+                    ok = await asyncio.get_running_loop().run_in_executor(
+                        None, self._local_write, str(umo), current_conv, "user", text,
+                        _event_message_id(event)
+                    )
+                    if ok:
+                        _mark_event_user_recorded(event)
             try:
                 min_len = max(1, min(10, int(self._cfg("min_keyword_len", 2))))
                 max_entries = max(0, min(1000, int(self._cfg("max_entries", 8))))
@@ -2983,57 +3103,6 @@ class PrivateMemoryBridge(Star):
         except Exception as exc:
             # 插件故障不应阻断正常 LLM 请求。
             logger.debug("[private-memory-bridge] 注入失败: %s", exc)
-
-    @filter.on_waiting_llm_request()
-    async def inject_steering_history(self, event):
-        """AstrBot 4.30.5 的 steering（连发消息并入当前回合）只走 follow_up_text，
-        不触发 OnLLMRequestEvent。这里把用户连发的新消息与对应记忆补写进本地库，
-        并同步活动时间戳，避免「昨天种过菜、今天就忘了」这类漏记/漏检索。"""
-        try:
-            if not self._cfg("enabled", True) or not self._cfg("local_history_enabled", True):
-                return
-            try:
-                if event.get_group_id():
-                    return
-            except Exception:
-                return
-            umo = getattr(event, "unified_msg_origin", "")
-            if callable(umo):
-                try:
-                    umo = umo()
-                except Exception:
-                    umo = ""
-            umo = str(umo or "").strip()
-            if not umo:
-                return
-            text = _current_text(event)
-            if not text:
-                return
-            if self._wake_umo_matches_config(umo):
-                self._wake_last_event = event
-                self._wake_last_event_umo = umo
-            try:
-                st = self._wake_state()
-                activity = st.get("last_user_ts_by_umo")
-                if not isinstance(activity, dict):
-                    activity = {}
-                    st["last_user_ts_by_umo"] = activity
-                activity[umo] = time.time()
-                st["last_user_ts"] = activity[umo]
-                st["last_user_umo"] = umo
-                self._wake_state_save()
-            except Exception:
-                pass
-            conv = await self._current_conversation_id(umo)
-            if conv:
-                await asyncio.get_running_loop().run_in_executor(
-                    None, self._local_write, umo, conv, "user", text
-                )
-            if self._diag():
-                logger.info("[pmb-diag] steering 补记用户消息 umo=%s conv=%s len=%d",
-                            umo[:60], str(conv)[:36], len(text))
-        except Exception as exc:
-            logger.debug("[private-memory-bridge] steering 补记失败: %s", exc)
 
     @filter.on_llm_response()
     async def record_response(self, event, resp):

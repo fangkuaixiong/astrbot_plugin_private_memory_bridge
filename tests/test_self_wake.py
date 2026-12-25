@@ -8,6 +8,8 @@ import time
 import types
 
 
+DECORATOR_CALLS = []
+
 def load(path):
     m = types.ModuleType("astrbot")
     api = types.ModuleType("astrbot.api")
@@ -21,9 +23,15 @@ def load(path):
         def on_llm_request(self, *a, **k): return lambda f: f
         def on_llm_response(self, *a, **k): return lambda f: f
         def on_waiting_llm_request(self, *a, **k): return lambda f: f
+        def event_message_type(self, *a, **k):
+            DECORATOR_CALLS.append((a, k))
+            return lambda f: f
         def llm_tool(self, *a, **k): return lambda f: f
 
     ev.filter = DF()
+    evf = types.ModuleType("astrbot.api.event.filter")
+    evf.EventMessageType = types.SimpleNamespace(PRIVATE_MESSAGE="private")
+    evf.event_message_type = ev.filter.event_message_type
     ev.MessageChain = type("MessageChain", (), {"__init__": lambda self, *a, **k: None})
     ev.AstrMessageEvent = type("AstrMessageEvent", (), {})
     mc = types.ModuleType("astrbot.api.message_components")
@@ -33,7 +41,8 @@ def load(path):
     st.Context = object
     st.register = lambda *a, **k: (lambda c: c)
     sys.modules.update({"astrbot": m, "astrbot.api": api,
-                        "astrbot.api.event": ev, "astrbot.api.star": st,
+                        "astrbot.api.event": ev, "astrbot.api.event.filter": evf,
+                        "astrbot.api.star": st,
                         "astrbot.api.message_components": mc})
     spec = importlib.util.spec_from_file_location("pmb_wake_test", path)
     mod = importlib.util.module_from_spec(spec)
@@ -367,7 +376,7 @@ check("manual wake forces sending despite model decline", r.get("ok") and bool(r
 check("manual wake prompt explicitly requires sending", "should_wake=true" in manual_prompt.get("value", ""))
 
 check("status exposes default notice", True)  # _wake_status_data 已含 default_wake_notice 字段
-# steering（连发消息并入当前回合）必须补记用户消息与活动时间戳，避免漏记/漏检索。
+# steering 消息必须在私聊消息入口记录，即使 AstrBot 将其消费并并入活动 Agent 回合。
 p = make_plugin({"self_wake_enabled": True, "self_wake_umo": "default:FriendMessage:1",
                  "self_wake_words": "", "self_wake_interval_min": 60,
                  "self_wake_idle_min": 0, "self_wake_quiet_hours": "",
@@ -377,21 +386,81 @@ p._wake_state_save = lambda: None
 p._wake_target_umo = lambda: _coro("default:FriendMessage:1")
 p._diag = lambda: False
 p._current_conversation_id = lambda umo: _coro("conv-steer")
-written = []
-def fake_local_write(umo, conv, role, text):
-    written.append((umo, conv, role, text))
-p._local_write = fake_local_write
 p._wake_umo_matches_config = lambda umo: umo == "default:FriendMessage:1"
-
+written = []
+def fake_local_write(umo, conv, role, text, source_message_id=""):
+    written.append((umo, conv, role, text, source_message_id))
+    return True
+p._local_write = fake_local_write
 class SteerEvent:
     unified_msg_origin = "default:FriendMessage:1"
     message_str = "昨天晚上还种过菜"
+    message_obj = types.SimpleNamespace(message_id="platform-msg-001")
+    _extra = {}
     def get_group_id(self): return ""
+    def get_extra(self, key, default=None): return self._extra.get(key, default)
+    def set_extra(self, key, value): self._extra[key] = value
 
-run(p.inject_steering_history(SteerEvent()))
-check("steering hook records user message", written and written[0][2] == "user" and "种过菜" in written[0][3], str(written))
-check("steering hook updates activity timestamp", p._wake_cache["last_user_ts_by_umo"].get("default:FriendMessage:1", 0) > 0)
-check("steering hook caches target event", p._wake_last_event_umo == "default:FriendMessage:1")
+steer_event = SteerEvent()
+run(p.record_private_message(steer_event))
+check("private ingress records consumed steering message", written and written[0][2] == "user" and "种过菜" in written[0][3], str(written))
+check("steering message stores platform message id", written and written[0][4] == "platform-msg-001", str(written))
+check("private ingress updates activity timestamp", p._wake_cache["last_user_ts_by_umo"].get("default:FriendMessage:1", 0) > 0)
+check("private ingress caches target event", p._wake_last_event_umo == "default:FriendMessage:1")
+check("private ingress marks event to suppress later duplicate", steer_event.get_extra("_pmb_user_message_recorded") is True)
+check("old waiting-hook implementation removed", not hasattr(mod.PrivateMemoryBridge, "inject_steering_history"))
+check("message listener is registered for private messages",
+      bool(DECORATOR_CALLS) and DECORATOR_CALLS[0][0] == ("private",), str(DECORATOR_CALLS))
+
+# 本地库按平台 message_id 幂等：消息入口与 LLM 请求兜底重复写同一条时只保留一条。
+import tempfile as _tempfile, sqlite3 as _sqlite3
+p2 = mod.PrivateMemoryBridge.__new__(mod.PrivateMemoryBridge)
+p2.config = {"local_history_enabled": True, "local_history_max": 50000}
+p2.context = types.SimpleNamespace()
+p2._local_db_ready = set()
+p2._local_state_lock = __import__("threading").RLock()
+p2._local_write_ops = {}
+p2._last_write_ids = {}
+base2 = _tempfile.mkdtemp(prefix="pmb_idempotent_")
+def _base2():
+    path = os.path.join(base2, "histories")
+    os.makedirs(path, exist_ok=True)
+    return path
+p2._local_base_dir = _base2
+check("first source-id write succeeds", p2._local_write("umo", "conv", "user", "连发内容", "msg-unique-1") is True)
+check("duplicate source-id write is safely ignored", p2._local_write("umo", "conv", "user", "连发内容", "msg-unique-1") is True)
+conn = _sqlite3.connect(p2._local_db_path("umo"))
+row_count = conn.execute("SELECT COUNT(*) FROM messages WHERE conversation_id=? AND source_message_id=?", ("conv", "msg-unique-1")).fetchone()[0]
+conn.close()
+check("same platform message id persists exactly one row", row_count == 1, str(row_count))
+
+# 从 1.5.19 旧库升级时新增列/索引，不丢失原有消息。
+old_base = _tempfile.mkdtemp(prefix="pmb_old_schema_")
+old_hist = os.path.join(old_base, "histories")
+os.makedirs(old_hist, exist_ok=True)
+old_key = __import__("hashlib").md5("legacy-umo".encode("utf-8")).hexdigest()[:16]
+old_db_path = os.path.join(old_hist, f"history_{old_key}.db")
+old_conn = _sqlite3.connect(old_db_path)
+old_conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT, role TEXT NOT NULL, text TEXT NOT NULL, ts REAL NOT NULL)")
+old_conn.execute("INSERT INTO messages(conversation_id,role,text,ts) VALUES('legacy-conv','user','旧记录保留',123.0)")
+old_conn.commit(); old_conn.close()
+p3 = mod.PrivateMemoryBridge.__new__(mod.PrivateMemoryBridge)
+p3.config = {"local_history_enabled": True, "local_history_max": 50000}
+p3.context = types.SimpleNamespace()
+p3._local_db_ready = set()
+p3._local_state_lock = __import__("threading").RLock()
+p3._local_write_ops = {}
+p3._last_write_ids = {}
+def _old_base():
+    os.makedirs(old_hist, exist_ok=True)
+    return old_hist
+p3._local_base_dir = _old_base
+legacy_conn = p3._local_db("legacy-umo")
+legacy_columns = {row[1] for row in legacy_conn.execute("PRAGMA table_info(messages)")}
+legacy_row = legacy_conn.execute("SELECT text,ts FROM messages WHERE id=1").fetchone()
+legacy_conn.close()
+check("old local database migrates source_message_id column", "source_message_id" in legacy_columns)
+check("old local history row survives migration", legacy_row == ("旧记录保留", 123.0), str(legacy_row))
 
 
 print(f"SUMMARY fails={fails}")

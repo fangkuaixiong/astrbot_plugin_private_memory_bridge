@@ -1,3 +1,11 @@
+## 1.5.20
+
+- 修复 steering 连发消息补记入口：改为在私聊消息入口监听，覆盖被 AstrBot Agent 消费并直接并入当前回合、不会进入新 LLM 请求的 follow-up 消息。
+- 移除不完整的 `on_waiting_llm_request` 补记钩子，避免未消费 follow-up 在等待钩子和后续 LLM 请求钩子中重复写入。
+- 本地 `messages` 表新增可空 `source_message_id` 与部分唯一索引；实时用户消息按 `(conversation_id, source_message_id, role)` 幂等写入，旧记录不迁移、不删除。
+- `on_llm_request` 保留会话 ID 未就绪时的兜底写入，并使用事件标记及平台消息 ID 防止重复。
+- 补充真实入口、已消费 steering、普通消息去重和旧库迁移测试。
+
 ## 1.5.19
 
 - 修复 AstrBot 4.30.5 连发消息（steering 并入当前回合）绕过 `OnLLMRequestEvent` 导致的记忆心漏记/漏检索：新增 `on_waiting_llm_request` 钩子，把连发的用户消息与对应活动时间戳补写进本地库，并同步目标私聊事件上下文。
