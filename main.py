@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.6.28
+"""记忆心 v1.6.29
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -89,7 +89,7 @@ if _WAKE_TOOL_DECORATOR is None:
         return lambda f: f
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.6.28"
+_VERSION = "1.6.29"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 _WAKE_NOTICE_MARK = "<!--private-memory-bridge-wake-->"
 
@@ -2843,20 +2843,25 @@ class PrivateMemoryBridge(Star):
         """
         import hmac
         body = payload if isinstance(payload, dict) else {}
+        candidates = []
         token = str(body.get("access_token") or "").strip()
-        if not token and _web_request is not None:
+        if token:
+            candidates.append(token)
+        if _web_request is not None:
             try:
                 headers = getattr(_web_request, "headers", None)
                 if headers is not None:
+                    for key in ("X-API-Key", "X-MemoryChat-Token"):
+                        value = str(headers.get(key, "") or "").strip()
+                        if value:
+                            candidates.append(value)
                     authorization = str(headers.get("Authorization", "") or "").strip()
                     if authorization.lower().startswith("bearer "):
-                        token = authorization[7:].strip()
-                    if not token:
-                        token = str(headers.get("X-API-Key", "") or headers.get("X-MemoryChat-Token", "") or "").strip()
+                        candidates.append(authorization[7:].strip())
             except Exception:
-                token = ""
+                pass
         expected = str(self._cfg("mobile_chat_token", "") or "").strip()
-        return bool(expected and token) and hmac.compare_digest(token, expected)
+        return bool(expected) and any(hmac.compare_digest(c, expected) for c in candidates)
 
     async def api_mobile_chat(self, payload=None):
         """心意连：接收手机端消息，走 AstrBot 私聊管线（含记忆心注入）。"""

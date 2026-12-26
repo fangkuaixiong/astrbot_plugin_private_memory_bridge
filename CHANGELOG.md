@@ -1,5 +1,9 @@
 # 记忆心更新日志
 
+## v1.6.29
+
+- 修复心意连令牌校验：同时接受 JSON access_token、X-API-Key / X-MemoryChat-Token 请求头与 Bearer 令牌中的任一匹配项，兼容 Gateway 使用 Dashboard JWT 转发。
+
 ## v1.6.28
 
 - 记忆中心与对话档案室统一为与插件 LOGO 匹配的玫瑰粉 / 兰紫视觉主题。
