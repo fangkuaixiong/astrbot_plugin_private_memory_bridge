@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.6.22
+"""记忆心 v1.6.23
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -74,7 +74,7 @@ if _WAKE_TOOL_DECORATOR is None:
         return lambda f: f
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.6.22"
+_VERSION = "1.6.23"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 _WAKE_NOTICE_MARK = "<!--private-memory-bridge-wake-->"
 
@@ -2584,11 +2584,27 @@ class PrivateMemoryBridge(Star):
         msg.sender = MessageMember(user_id=target_id, nickname="记忆心插件")
         msg.message = [Plain(text=_IMMEDIATE_WAKE_NOTICE)]
         msg.message_str = _IMMEDIATE_WAKE_NOTICE
-        # QQ 官方适配器发送时会检查 raw_message 是否为 botpy 消息对象；
-        # 填一个最小 C2CMessage 占位，避免逐条发送插件（如 congling）触发
-        # "unsupported raw_message type NoneType" 后退回整条发送。
         msg.raw_message = None
-        if platform_id in ("qq_official", "qq_official_webhook"):
+        msg.timestamp = int(time.time())
+
+        event = None
+        matched_meta = None
+        try:
+            platform_manager = getattr(self.context, "platform_manager", None)
+            for inst in (getattr(platform_manager, "platform_insts", None) or []):
+                meta = inst.meta() if callable(getattr(inst, "meta", None)) else None
+                if meta is not None and (getattr(meta, "id", "") == platform_id or getattr(meta, "name", "") == platform_id):
+                    matched_meta = meta
+                    event = inst.create_event(msg)
+                    break
+        except Exception as exc:
+            logger.debug("[private-memory-bridge] 获取平台适配器失败: %s", exc)
+        if event is None:
+            return False, "未找到目标私聊对应的平台适配器"
+        # 用匹配到的平台 meta.name 判断是否为 QQ 官方适配器；UMO 首段是实例 ID
+        # (如 default_1906309026)，不能直接用它比对 "qq_official"。
+        if str(getattr(matched_meta, "name", "") or "").startswith("qq_official"):
+            msg.raw_message = None
             try:
                 from botpy.message import C2CMessage as _C2CMessage
                 msg.raw_message = _C2CMessage(
@@ -2597,20 +2613,6 @@ class PrivateMemoryBridge(Star):
                 )
             except Exception as exc:
                 logger.debug("[private-memory-bridge] 构造 QQ 官方 raw_message 占位失败: %s", exc)
-        msg.timestamp = int(time.time())
-
-        event = None
-        try:
-            platform_manager = getattr(self.context, "platform_manager", None)
-            for inst in (getattr(platform_manager, "platform_insts", None) or []):
-                meta = inst.meta() if callable(getattr(inst, "meta", None)) else None
-                if meta is not None and (getattr(meta, "id", "") == platform_id or getattr(meta, "name", "") == platform_id):
-                    event = inst.create_event(msg)
-                    break
-        except Exception as exc:
-            logger.debug("[private-memory-bridge] 获取平台适配器失败: %s", exc)
-        if event is None:
-            return False, "未找到目标私聊对应的平台适配器"
 
         try:
             event.unified_msg_origin = umo

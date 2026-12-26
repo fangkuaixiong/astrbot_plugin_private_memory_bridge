@@ -1,3 +1,8 @@
+## v1.6.23
+
+- 修复 QQ 官方立即唤醒 `raw_message` 占位未生效的问题：UMO 首段是平台实例 ID（如 `default_1906309026`）而非 `qq_official`，改为按匹配到的平台 `meta.name` 判断，才构造 `botpy.message.C2CMessage` 占位，消除 congling 逐条发送的 `unsupported raw_message type NoneType` 警告。
+- 更新对应测试，使用真实形态的实例 ID 与 `meta.name`，并断言合成事件携带 C2CMessage 占位。
+
 ## v1.6.22
 
 - 立即唤醒提示改为主人最终文案：「你被记忆心唤醒了……做你自己就好。」，去掉「主人或亲近之人 ID」的说明，明确「这不是提问，不需要解释或汇报，也不必向记忆心回复」。

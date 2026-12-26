@@ -503,7 +503,7 @@ class FakeQueue:
     def q(self): return self.items
 
 class FakePlatformInst:
-    def meta(self): return types.SimpleNamespace(id="default", name="qq_official")
+    def meta(self): return types.SimpleNamespace(id="default_1906309026", name="qq_official")
     def create_event(self, msg): return types.SimpleNamespace(
         message_str=msg.message_str, message_obj=msg, _extra={},
         unified_msg_origin="default:FriendMessage:1",
@@ -519,7 +519,7 @@ p._AstrBotMessage = lambda: types.SimpleNamespace()
 p._MessageMember = lambda user_id, nickname: types.SimpleNamespace(user_id=user_id, nickname=nickname)
 p._MessageType = types.SimpleNamespace(FRIEND_MESSAGE="FriendMessage")
 # 直接验证 _immediate_wake_send_to_model 的队列投递与提示文本
-ok, err = run(p._immediate_wake_send_to_model("default:FriendMessage:1", "wake-1"))
+ok, err = run(p._immediate_wake_send_to_model("default_1906309026:FriendMessage:1", "wake-1"))
 check("immediate wake queues synthetic model event", ok and not err, err)
 check("immediate wake sends notice to model", fake_queue.items[0].message_str == IMMEDIATE_NOTICE)
 check("immediate wake sender uses numeric QQ for aiocqhttp routing",
@@ -529,6 +529,14 @@ check("immediate wake sender uses numeric QQ for aiocqhttp routing",
 check("immediate wake still routes to target session",
       fake_queue.items[0].message_obj.session_id == "1")
 check("immediate wake does not send plugin message on queue", not sent_immediate)
+# QQ 官方平台（实例 ID 与 meta.name 不同）应构造 botpy C2CMessage 占位
+try:
+    from botpy.message import C2CMessage as _TestC2C
+    check("qq_official synthetic event has botpy C2CMessage raw_message",
+          isinstance(fake_queue.items[0].message_obj.raw_message, _TestC2C),
+          str(type(fake_queue.items[0].message_obj.raw_message)))
+except ImportError:
+    pass
 
 # 模型回应 -> 标记成功，不发送兜底
 with p._immediate_wake_lock:
@@ -585,7 +593,7 @@ check("synthetic wake turn is excluded from memory candidates", not p._memory.ca
 # 同一 UMO 有任务时拒绝第二次触发；并且队列投递前 pending 已登记。
 p.config["self_wake_enabled"] = True
 p._dashboard_authenticated = lambda: True
-p._wake_target_umo = lambda: _coro("default:FriendMessage:1")
+p._wake_target_umo = lambda: _coro("default_1906309026:FriendMessage:1")
 p._wake_state_save = lambda *a, **k: None
 class InspectQueue:
     def __init__(self): self.items = []; self.pending_seen = False
