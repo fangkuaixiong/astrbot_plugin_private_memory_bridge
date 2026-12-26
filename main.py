@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.6.31
+"""记忆心 v1.6.34
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -89,7 +89,7 @@ if _WAKE_TOOL_DECORATOR is None:
         return lambda f: f
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.6.31"
+_VERSION = "1.6.34"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 _WAKE_NOTICE_MARK = "<!--private-memory-bridge-wake-->"
 
@@ -137,7 +137,9 @@ _MEMORY_CONFIG_KEYS = [
     "memory_model_id", "memory_model_timeout",
     "memory_semantic_enabled", "memory_embedding_provider_id", "memory_semantic_timeout",
     "memory_semantic_backfill_batch", "memory_relation_recall_enabled", "memory_relation_limit",
-    "memory_time_aware_enabled",
+    "memory_relation_max_depth", "memory_rerank_enabled", "memory_source_context_enabled",
+    "memory_source_context_radius", "memory_source_context_limit", "memory_fact_update_auto",
+    "memory_retrieval_debug", "memory_time_aware_enabled",
 ]
 _MEMORY_CONFIG_DEFAULTS = {
     "memory_center_enabled": True,
@@ -163,13 +165,21 @@ _MEMORY_CONFIG_DEFAULTS = {
     "memory_semantic_backfill_batch": 8,
     "memory_relation_recall_enabled": True,
     "memory_relation_limit": 3,
+    "memory_relation_max_depth": 2,
+    "memory_rerank_enabled": True,
+    "memory_source_context_enabled": True,
+    "memory_source_context_radius": 0,
+    "memory_source_context_limit": 1,
+    "memory_fact_update_auto": True,
+    "memory_retrieval_debug": False,
     "memory_time_aware_enabled": True,
 }
 _MEMORY_CONFIG_BOOLS = {
     "memory_center_enabled", "memory_extract_enabled", "memory_organize_enabled",
     "memory_tools_read_enabled", "memory_tools_write_enabled", "memory_tool_delete_enabled",
     "memory_inject_enabled", "memory_semantic_enabled", "memory_relation_recall_enabled",
-    "memory_time_aware_enabled",
+    "memory_time_aware_enabled", "memory_rerank_enabled", "memory_source_context_enabled",
+    "memory_fact_update_auto", "memory_retrieval_debug",
 }
 
 
@@ -746,6 +756,15 @@ class PrivateMemoryBridge(Star):
                 )
                 context.register_web_api(
                     f"/{_PLUGIN_NAME}/memory_topics", self.api_memory_topics, ["POST"], "主题记忆列表"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/memory_items", self.api_memory_items, ["POST"], "原子记忆条目列表"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/memory_item_save", self.api_memory_item_save, ["POST"], "编辑原子记忆条目"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/memory_item_action", self.api_memory_item_action, ["POST"], "归档/恢复/删除原子记忆"
                 )
                 context.register_web_api(
                     f"/{_PLUGIN_NAME}/memory_topic_detail", self.api_memory_topic_detail, ["POST"], "主题记忆详情"
@@ -4761,6 +4780,56 @@ class PrivateMemoryBridge(Star):
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
+    async def api_memory_items(self, payload=None):
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            mem = getattr(self, "_memory", None)
+            if mem is None:
+                return {"ok": False, "error": "长期记忆模块未加载"}
+            body = await self._memory_api_body(payload)
+            owner = self._memory_owner_arg(body)
+            if not owner:
+                return {"ok": False, "error": "缺少 owner 参数"}
+            return await asyncio.get_running_loop().run_in_executor(
+                None, mem.list_memory_items, owner, body.get("topic_key"), body.get("topic_id"),
+                int(body.get("limit") or 100), int(body.get("offset") or 0), str(body.get("status") or "active")
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def api_memory_item_save(self, payload=None):
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            mem = getattr(self, "_memory", None)
+            body = await self._memory_api_body(payload)
+            owner = self._memory_owner_arg(body)
+            item_id = body.get("item_id") or body.get("id")
+            if mem is None or not owner or item_id is None or "content" not in body:
+                return {"ok": False, "error": "缺少参数或长期记忆模块未加载"}
+            return await asyncio.get_running_loop().run_in_executor(
+                None, mem.save_memory_item, owner, int(item_id), str(body.get("content") or "")
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def api_memory_item_action(self, payload=None):
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            mem = getattr(self, "_memory", None)
+            body = await self._memory_api_body(payload)
+            owner = self._memory_owner_arg(body)
+            item_id = body.get("item_id") or body.get("id")
+            if mem is None or not owner or item_id is None:
+                return {"ok": False, "error": "缺少参数或长期记忆模块未加载"}
+            return await asyncio.get_running_loop().run_in_executor(
+                None, mem.action_memory_item, owner, int(item_id), str(body.get("action") or "")
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
     async def api_memory_topic_detail(self, payload=None):
         try:
             if not self._dashboard_authenticated():
@@ -4773,9 +4842,16 @@ class PrivateMemoryBridge(Star):
             topic_id = body.get("topic_id") or body.get("id")
             if not owner or topic_id is None:
                 return {"ok": False, "error": "缺少参数"}
-            return await asyncio.get_running_loop().run_in_executor(
+            detail = await asyncio.get_running_loop().run_in_executor(
                 None, mem.topic_detail, owner, int(topic_id)
             )
+            if detail and detail.get("ok"):
+                topic = detail.get("topic") or {}
+                item_result = await asyncio.get_running_loop().run_in_executor(
+                    None, mem.list_memory_items, owner, topic.get("topic_key"), int(topic_id), 100, 0, "all"
+                )
+                detail["items"] = item_result.get("items", []) if item_result.get("ok") else []
+            return detail
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -4897,9 +4973,7 @@ class PrivateMemoryBridge(Star):
             q = str(body.get("q") or body.get("query") or "").strip()
             if not owner or not q:
                 return {"ok": False, "error": "缺少参数"}
-            return await asyncio.get_running_loop().run_in_executor(
-                None, mem.search, owner, q, int(body.get("limit") or 20)
-            )
+            return await mem.search_async(owner, q, int(body.get("limit") or 20))
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -5100,14 +5174,22 @@ class PrivateMemoryBridge(Star):
             return json.dumps({"ok": False, "error": "缺少 query"}, ensure_ascii=False)
         try:
             limit = max(1, min(8, int(kwargs.get("limit") or 4)))
-            res = await asyncio.get_running_loop().run_in_executor(None, mem.search, owner, query, limit)
+            res = await mem.search_async(owner, query, limit)
             if not res.get("ok"):
                 return json.dumps(res, ensure_ascii=False)
             topics = [{"topic_key": t.get("topic_key"), "topic_name": t.get("topic_name"),
                        "content": t.get("content"), "importance": t.get("importance"),
-                       "confidence": t.get("confidence"), "score": t.get("score")}
+                       "confidence": t.get("confidence"), "score": t.get("score"),
+                       "reasons": t.get("reasons", []),
+                       "relation_depth": t.get("relation_depth", 0),
+                       "source_count": t.get("source_count", 0),
+                       "evidence_quality": t.get("evidence_quality", 0),
+                       "sources": t.get("sources", [])}
                       for t in (res.get("topics") or [])[:limit]]
-            return json.dumps({"ok": True, "topics": topics}, ensure_ascii=False)
+            return json.dumps({"ok": True, "topics": topics,
+                               "raw_messages": res.get("messages", [])[:limit],
+                               "notice": "主题记忆是整理后的索引；原始聊天片段是证据。关联路径不代表事实证明。"},
+                              ensure_ascii=False)
         except Exception as exc:
             return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
 
@@ -5119,6 +5201,8 @@ class PrivateMemoryBridge(Star):
 
         Args:
             topic_key(string): 主题键（如 projects、preferences）。
+            limit(number): 返回条目数量，默认 50，最大 100。
+            offset(number): 分页偏移量，默认 0。
         """
         owner, err = self._memory_tool_context(event)
         if err:
@@ -5146,8 +5230,14 @@ class PrivateMemoryBridge(Star):
             if not detail.get("ok"):
                 return json.dumps(detail, ensure_ascii=False)
             topic = detail.get("topic") or {}
+            item_result = await asyncio.get_running_loop().run_in_executor(
+                None, mem.list_memory_items, owner, topic.get("topic_key"), int(topic.get("id") or 0),
+                max(1, min(100, int(kwargs.get("limit") or 50))), max(0, int(kwargs.get("offset") or 0)), "active"
+            )
             return json.dumps({
-                "ok": True, "topic_key": topic.get("topic_key"), "topic_name": topic.get("topic_name"),
+                "ok": True, "topic_key": topic.get("topic_key"),
+                "items": (item_result.get("items") or []) if item_result.get("ok") else [],
+                "legacy_content": topic.get("content"), "topic_name": topic.get("topic_name"),
                 "content": topic.get("content"), "summary": topic.get("summary"),
                 "importance": topic.get("importance"), "confidence": topic.get("confidence"),
                 "status": topic.get("status"), "updated_at": topic.get("updated_at"),
@@ -5159,6 +5249,7 @@ class PrivateMemoryBridge(Star):
                              "detail": s.get("detail", "")[:120], "created_at": s.get("created_at"),
                              "original_available": bool(s.get("original_available"))}
                             for s in (detail.get("sources") or [])[:5]],
+                "source_context": detail.get("source_context", [])[:5],
                 "related_topics": [
                     {"topic_key": (r.get("target_key") if int(r.get("source_memory_id") or 0) == int(topic.get("id") or 0) else r.get("source_key")),
                      "topic_name": (r.get("target_name") if int(r.get("source_memory_id") or 0) == int(topic.get("id") or 0) else r.get("source_name")),

@@ -73,6 +73,7 @@ def validate_candidate(item, default_topic_key="other"):
       action         add | update | conflict | ignore（默认 add）
       reason         变更原因（可空）
       source_message_id  可选原始消息 ID
+      source_candidate_id  本批待整理候选 ID，用于精确关联来源会话
     """
     if not isinstance(item, dict):
         raise ValueError("candidate must be a dict")
@@ -108,6 +109,14 @@ def validate_candidate(item, default_topic_key="other"):
     except (TypeError, ValueError):
         src_msg = None
 
+    src_candidate = item.get("source_candidate_id")
+    try:
+        src_candidate = int(src_candidate) if src_candidate is not None else None
+        if src_candidate is not None and src_candidate <= 0:
+            src_candidate = None
+    except (TypeError, ValueError):
+        src_candidate = None
+
     return {
         "topic_key": topic_key,
         "topic_name": topic_name,
@@ -118,4 +127,5 @@ def validate_candidate(item, default_topic_key="other"):
         "action": action,
         "reason": reason,
         "source_message_id": src_msg,
+        "source_candidate_id": src_candidate,
     }

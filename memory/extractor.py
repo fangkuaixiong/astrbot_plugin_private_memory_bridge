@@ -17,32 +17,46 @@ _EXTRACT_SYSTEM_RULES = (
     '  "source_type": 只能是 "explicit"（主人明确说出）/ "observed"（多次聊天可观察到）/ "inferred"（你推测的，不确定）；\n'
     '  "importance": 0~1 小数，越长期重要越高；\n'
     '  "confidence": 0~1 小数；\n'
-    '  "action": "add"（新信息）/ "conflict"（与已有记忆可能矛盾，需要确认）；\n'
+    '  "action": "add"（补充一条不同的新信息）/ "update"（主人明确纠正或更新同一事实）/ '
+    '"conflict"（有矛盾但无法判断新旧或是否为同一事实）/ "ignore"（不值得保存）；\n'
     '  "reason": 一句话说明为什么这样归类或为什么算冲突。\n'
+    '  "source_candidate_id": 对应聊天片段标注的候选ID（必须原样返回）。\n'
     "硬性要求：\n"
     "1. 不要把推测写成主人明确说过的事实：不确定就用 inferred，且 confidence 不高于 0.6。\n"
     "2. 主人明确说过的话才能标 explicit。\n"
     "3. 没有值得长期保存的信息时，输出 []。\n"
-    "4. 只输出 JSON 数组本身，不要解释、不要 markdown 代码块。\n"
+    "4. add 只用于可并存的新事实；不要把新事实误判为对旧事实的替代。\n"
+    "5. 只有主人明确表达‘现在改为/之前说错了/已经不再/以后以……为准’等更新或纠正时，才使用 update。\n"
+    "6. update 的 content 必须写成更新后的完整当前事实，不要只写补丁；旧版本会由系统单独保留。\n"
+    "7. 如果新旧说法看似矛盾，但主人没有明确说明是更新、纠正或替代，使用 conflict，不要擅自覆盖。\n"
+    "8. 临时尝试、假设、计划草案与一次性情绪通常不要写成稳定长期事实；不确定时 ignore 或 inferred。\n"
+    "9. 只输出 JSON 数组本身，不要解释、不要 markdown 代码块。\n"
 )
 
 
 def build_extract_prompt(turns, existing_topics=None):
-    """turns: [(role, text), ...]；existing_topics: [{topic_key, topic_name, summary}]"""
+    """turns: [(role, text) 或 (role, text, candidate_id)]；主题列表包含完整正文摘要。"""
     lines = ["【已有主题摘要（用于判断 add 还是 conflict）】"]
     if existing_topics:
         for t in existing_topics[:40]:
             lines.append("- %s(%s)：%s" % (
                 str(t.get("topic_name") or ""), str(t.get("topic_key") or ""),
-                str(t.get("summary") or "")[:120],
+                str(t.get("content") or t.get("summary") or "")[:360],
             ))
     else:
         lines.append("（暂无）")
     lines.append("")
     lines.append("【待整理聊天片段】")
-    for role, text in turns:
+    for turn in turns:
+        if len(turn) >= 3:
+            role, text, candidate_id = turn[0], turn[1], turn[2]
+        else:
+            role, text = turn[0], turn[1]
+            candidate_id = "未知"
         who = "主人" if role == "user" else "助手"
-        lines.append("%s：%s" % (who, str(text or "")[:600]))
+        lines.append("[%s] %s：%s" % (candidate_id, who, str(text or "")[:600]))
+    lines.append("")
+    lines.append("每条记忆都必须返回它依据的候选ID；如果综合多个候选，source_candidate_id 选择最直接支持该事实的一条。")
     return _EXTRACT_SYSTEM_RULES + "\n" + "\n".join(lines)
 
 
@@ -86,11 +100,12 @@ def parse_extract_result(raw, max_items=16):
 
 
 def build_reorganize_prompt(topic, source_excerpts=None):
-    """单主题重新整理：把当前内容、历史版本与来源片段交给模型，输出合并后的正文。"""
+    """单主题重新整理：把当前内容、历史版本与来源片段交给模型，输出合并后的原子条目。"""
     parts = [
         "请根据下面同一个主题的「当前记忆」「历史版本摘要」「原始聊天摘录」重新整理这个主题的长期记忆。",
         "要求：保留仍然有效的信息；合并重复内容；把被新信息取代的旧内容精简为「历史：…」一句或删除；",
-        "只输出 JSON 对象：{\"content\": \"整理后的正文\", \"summary\": \"一句话摘要\", "
+        "每条原子记忆只写一个独立、完整、可单独确认或修改的事实，不要把多个事实挤进同一条，最多 30 条。",
+        "只输出 JSON 对象：{\"items\": [\"原子事实1\", \"原子事实2\"], \"summary\": \"一句话摘要\", "
         "\"importance\": 0到1小数, \"confidence\": 0到1小数}，不要 markdown 代码块。",
         "",
         "【主题】%s（%s）" % (str(topic.get("topic_name") or ""), str(topic.get("topic_key") or "")),
@@ -131,11 +146,27 @@ def _find_json_object(raw):
 
 
 def parse_reorganize_result(raw):
-    """解析单主题整理结果；失败返回 None。"""
+    """解析单主题整理结果；支持 items 数组，也兼容旧版只返回 content 的模型输出。"""
     data = _find_json_object(raw)
     if not data:
         return None
-    content = " ".join(str(data.get("content") or "").split()).strip()
+    items = []
+    raw_items = data.get("items")
+    if isinstance(raw_items, list):
+        for value in raw_items:
+            line = " ".join(str(value or "").split()).strip()
+            if line and line not in items:
+                items.append(line[:500])
+    if not items:
+        raw_content = str(data.get("content") or "")
+        lines = [" ".join(x.split()).strip() for x in raw_content.splitlines() if x.strip()]
+        lines = [x for x in lines if x]
+        if len(lines) > 1:
+            items = [x[:500] for x in lines]
+        elif lines:
+            items = [lines[0][:4000]]
+    items = items[:30]
+    content = "\n".join(items).strip()
     if not content:
         return None
 
@@ -149,6 +180,7 @@ def parse_reorganize_result(raw):
     summary = " ".join(str(data.get("summary") or "").split()).strip()[:120]
     return {
         "content": content[:4000],
+        "items": items,
         "summary": summary,
         "importance": clamp(data.get("importance"), None),
         "confidence": clamp(data.get("confidence"), None),

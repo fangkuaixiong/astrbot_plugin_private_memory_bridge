@@ -498,17 +498,65 @@
   },
   "memory_relation_recall_enabled": {
     "description": "关联主题扩展召回",
-    "hint": "默认开启。找到一个主题后，最多沿着已建立的关系边额外读取一跳相关主题；关联结果会降低分数，不能取代直接命中。",
+    "hint": "默认开启。找到直接命中的主题后，可沿关系边扩展 1–3 跳（具体深度见下方设置）；关联路径逐层降权，只用于导航，不能取代直接命中或作为事实证明。",
     "type": "bool",
     "default": true
   },
   "memory_relation_limit": {
     "description": "关联主题扩展数量",
-    "hint": "每轮最多从多少个种子主题扩展关系，默认 3，范围 1–8。",
+    "hint": "每轮最多从多少个直接命中主题扩展关系，默认 3，范围 1–8。",
     "type": "int",
     "default": 3,
     "minimum": 1,
     "maximum": 8
+  },
+  "memory_relation_max_depth": {
+    "description": "关联检索最大跳数",
+    "hint": "默认 2 跳，范围 1–3。越远的关联会逐跳衰减并受节点上限约束；关联只用于导航，不作为事实证明。",
+    "type": "int",
+    "default": 2,
+    "minimum": 1,
+    "maximum": 3
+  },
+  "memory_rerank_enabled": {
+    "description": "启用检索证据二次排序",
+    "hint": "默认开启。先按关键词/语义/时间/关联召回，再轻量考虑来源类型与来源数量；来源质量只占较小权重，不能让无关记忆靠高来源数排到前面。",
+    "type": "bool",
+    "default": true
+  },
+  "memory_source_context_enabled": {
+    "description": "注入原始聊天来源上下文",
+    "hint": "默认开启。对命中的主题读取少量真实来源消息及同一会话前后文，帮助模型核对事实；严格限制在同一 conversation_id，不修改或删除原始聊天。",
+    "type": "bool",
+    "default": true
+  },
+  "memory_source_context_radius": {
+    "description": "原始来源前后文轮数",
+    "hint": "每个来源消息前后各读取多少条同会话消息，默认 0，仅引用来源原文；需要前后文时可调为 1–2。",
+    "type": "int",
+    "default": 0,
+    "minimum": 0,
+    "maximum": 2
+  },
+  "memory_source_context_limit": {
+    "description": "每个主题最多引用来源数",
+    "hint": "默认 1 个来源，范围 1–3；总长度仍受每轮记忆注入字数预算限制。",
+    "type": "int",
+    "default": 1,
+    "minimum": 1,
+    "maximum": 3
+  },
+  "memory_fact_update_auto": {
+    "description": "自动应用明确的事实更新",
+    "hint": "默认开启。只有提取模型判断为 update、来源为主人明确表达且置信度至少 75% 时才考虑自动替换；如果当前主题包含多条并存事实，或来源/内容不够明确，会转入待确认冲突，避免误删同主题其它信息。旧版本进入版本历史。",
+    "type": "bool",
+    "default": true
+  },
+  "memory_retrieval_debug": {
+    "description": "记忆检索诊断信息",
+    "hint": "默认关闭。开启后在调试日志中记录本轮命中的主题、相关分数、召回原因和关联跳数，不记录完整原始聊天正文。",
+    "type": "bool",
+    "default": false
   },
   "memory_time_aware_enabled": {
     "description": "启用时间线索检索",

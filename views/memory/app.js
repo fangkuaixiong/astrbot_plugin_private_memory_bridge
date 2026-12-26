@@ -1,4 +1,4 @@
-// 记忆心 v1.6.31 · MEMORY COSMOS 记忆中心前端
+// 记忆心 v1.6.34 · MEMORY COSMOS 记忆中心前端
 const $ = (id) => document.getElementById(id);
 
 function getBridge() {
@@ -55,7 +55,9 @@ const SETTINGS_GROUPS = [
   { id:"memory", title:"长期记忆", desc:"候选采集、模型读写权限以及冲突处理方式。", icon:"brain", keys:["memory_center_enabled","memory_extract_enabled","memory_organize_enabled","memory_conflict_mode","memory_tools_read_enabled","memory_tools_write_enabled","memory_tool_delete_enabled"] },
   { id:"organize", title:"自动整理", desc:"后台批量整理、候选队列上限与整理模型。", icon:"sparkles", keys:["memory_organize_batch","memory_organize_min_candidates","memory_organize_interval_min","memory_candidates_max","memory_model_id","memory_model_timeout"] },
   { id:"injection", title:"记忆注入", desc:"控制每轮召回多少条主题记忆，以及注入长度与相关度。", icon:"book-open", keys:["memory_inject_enabled","memory_inject_top_k","memory_inject_max_chars","memory_min_score"] },
-  { id:"semantic", title:"语义与关联检索", desc:"可选 Embedding 语义召回、时间线索和关联主题导航；关闭语义检索时继续使用本地 FTS5。", icon:"brain", keys:["memory_semantic_enabled","memory_embedding_provider_id","memory_semantic_timeout","memory_semantic_backfill_batch","memory_relation_recall_enabled","memory_relation_limit","memory_time_aware_enabled"] },
+  { id:"semantic", title:"语义与关联检索", desc:"可选 Embedding、时间线索、有界多跳主题关联、证据二次排序和原始聊天来源回溯；关闭语义检索时继续使用本地 FTS5。", icon:"brain", keys:["memory_semantic_enabled","memory_embedding_provider_id","memory_semantic_timeout","memory_semantic_backfill_batch","memory_relation_recall_enabled","memory_relation_limit","memory_relation_max_depth","memory_rerank_enabled","memory_source_context_enabled","memory_source_context_radius","memory_source_context_limit","memory_time_aware_enabled"] },
+  { id:"fact_evolution", title:"事实演变管理", desc:"自动处理主人明确纠正的事实；含糊冲突保留为待确认记录，旧版本可恢复。", icon:"git-branch", keys:["memory_fact_update_auto"] },
+  { id:"retrieval_debug", title:"检索诊断", desc:"查看命中原因、评分与关联路径；仅输出诊断元数据，不记录完整聊天正文。", icon:"activity", keys:["memory_retrieval_debug"] },
   { id:"experimental", title:"实验功能与诊断", desc:"实验功能默认关闭；开启总开关后才能使用 Single-Flight。", icon:"flask-conical", keys:["experimental_enabled","singleflight_enabled","singleflight_timeout","singleflight_pending_max","debug_logging"] },
 ];
 
@@ -503,12 +505,48 @@ async function openTopicModal(id) {
 }
 
 function renderModalDetail(d, isActive) {
+  const atomItems = d.items || [];
+  const atomBox = $("tmItems");
+  atomBox.innerHTML = atomItems.length ? atomItems.map((it) => `
+    <div class="list-item" data-atom-row="${Number(it.id)}">
+      <div class="row between"><span class="badge">${esc(it.item_type || "fact")} · ${esc(it.status || "active")}</span><span class="muted">${esc(fmtTime(it.updated_at))} · 可信 ${pct(it.confidence)}% · 来源 ${(it.sources || []).length} · 版本 ${(it.revisions || []).length}</span></div>
+      ${(it.sources || []).slice(0, 2).map((src) => `<div class="muted" style="margin-top:4px;">来源：${esc(SOURCE_LABEL[src.source_type] || src.source_type || "未知")} ${src.message_id ? "· 消息 #" + Number(src.message_id) : "· 手动记录"}</div>`).join("")}
+      <textarea data-atom-content="${Number(it.id)}" rows="2" style="width:100%;margin-top:7px;">${esc(it.content || "")}</textarea>
+      <div class="row" style="gap:6px;margin-top:6px;">
+        <button class="btn sm" data-atom-save="${Number(it.id)}">保存条目</button>
+        ${it.status === "pending" || it.status === "conflict" ? `<button class="btn sm" data-atom-action="confirm" data-atom-id="${Number(it.id)}">确认</button>` : ""}
+        <button class="btn sm" data-atom-action="${it.pinned ? "unpin" : "pin"}" data-atom-id="${Number(it.id)}">${it.pinned ? "取消固定" : "固定"}</button>
+        <button class="btn sm" data-atom-action="${it.muted ? "unmute" : "mute"}" data-atom-id="${Number(it.id)}">${it.muted ? "取消静音" : "静音"}</button>
+        <button class="btn sm" data-atom-action="${it.status === "archived" || it.status === "deleted" ? "restore" : "archive"}" data-atom-id="${Number(it.id)}">${it.status === "archived" || it.status === "deleted" ? "恢复" : "归档"}</button>
+      </div>
+    </div>`).join("") : "<div class='empty'>暂无原子条目（复杂旧主题会保留为兼容正文）</div>";
+  atomBox.querySelectorAll("[data-atom-save]").forEach((b) => b.addEventListener("click", async () => {
+    const id = Number(b.dataset.atomSave);
+    const field = atomBox.querySelector(`[data-atom-content="${id}"]`);
+    b.disabled = true;
+    const res = await apiPost("memory_item_save", { owner: curOwner, item_id: id, content: field ? field.value : "" });
+    b.disabled = false;
+    setMsg($("tmMsg"), res && res.ok ? "原子记忆已保存" : ("保存失败：" + ((res && res.error) || "未知错误")), !!(res && res.ok));
+  }));
+  atomBox.querySelectorAll("[data-atom-action]").forEach((b) => b.addEventListener("click", async () => {
+    b.disabled = true;
+    const res = await apiPost("memory_item_action", { owner: curOwner, item_id: Number(b.dataset.atomId), action: b.dataset.atomAction });
+    if (res && res.ok) await openTopicModal(modalTopic.id);
+    else setMsg($("tmMsg"), "操作失败：" + ((res && res.error) || "未知错误"), false);
+    b.disabled = false;
+  }));
   const sources = d.sources || [];
-  $("tmSources").innerHTML = sources.length ? sources.map((s) => `
+  const sourceCards = sources.length ? sources.map((s) => `
     <div class="src">
       <div class="row between"><span class="badge ${esc(s.source_type)}">${esc(SOURCE_LABEL[s.source_type] || s.source_type || "")}</span><span class="muted">${esc(fmtTime(s.created_at))}</span></div>
       ${s.excerpt ? `<div style="margin-top:5px;">「${esc(s.excerpt)}」</div>` : `<div class="muted" style="margin-top:5px;">${s.original_available === false ? "（原始聊天已不存在，仅保留来源记录）" : esc(s.detail || "（手动写入，无原始消息）")}</div>`}
     </div>`).join("") : "<div class='empty'>暂无来源记录</div>";
+  const sourceContexts = (d.source_context || []).map((g) => `
+    <div class="src" style="margin-top:8px;">
+      <div class="row between"><b>原始消息 #${Number(g.message_id) || 0}</b><span class="muted">${esc(g.source_type || "来源")} · ${esc(fmtTime(g.created_at))}</span></div>
+      ${(g.messages || []).map((m) => `<div class="muted" style="margin-top:4px;line-height:1.55;${m.is_source ? "color:var(--text);font-weight:600;" : ""}">${m.is_source ? "原文" : "上下文"} · ${esc(m.role_label || m.role || "消息")}：${esc(m.text || "")}</div>`).join("")}
+    </div>`).join("");
+  $("tmSources").innerHTML = sourceCards + (sourceContexts ? `<div class="muted" style="margin-top:12px;">原始对话前后文（只展示同一会话的相邻消息）</div>${sourceContexts}` : "");
   const revs = d.revisions || [];
   $("tmRevisions").innerHTML = revs.length ? revs.map((r) => `
     <div class="list-item">
@@ -625,6 +663,7 @@ async function doSearch() {
     <div class="list-item">
       <div class="row between"><b>${esc(t.topic_name)}</b><span class="badge active">相关度 ${pct(t.score)}%</span></div>
       <div class="muted" style="margin:3px 0;"><code>${esc(t.topic_key)}</code> · 重要度 ${pct(t.importance)}% · 可信度 ${pct(t.confidence)}%</div>
+      <div class="muted" style="font-size:11px;margin:3px 0;">召回原因：${esc((t.reasons || []).join(" · ") || "未标注")} · 来源 ${Number(t.source_count) || 0} 条 · 证据质量 ${pct(t.evidence_quality)}%</div>
       <div style="line-height:1.6;">${esc(t.content || "")}</div>
       <a href="javascript:void(0)" data-open-search="${t.id}" style="color:var(--accent);font-size:12px;">打开主题</a>
     </div>`).join("") : "<div class='empty'>没有命中的主题记忆</div>";

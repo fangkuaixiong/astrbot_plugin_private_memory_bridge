@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""MemoryManager：记忆心 v1.6.30 长期记忆的总入口。
+"""MemoryManager：记忆心 v1.6.34 长期记忆的总入口。
 
 职责：
 - 收集聊天轮次候选（不调用模型，不阻塞聊天）
@@ -18,6 +18,7 @@ import hashlib
 import inspect
 import json
 import os
+import re
 import sqlite3
 import sys
 import threading
@@ -529,8 +530,7 @@ class MemoryManager:
                 return stats
             conflict_mode = str(self._cfg("memory_conflict_mode", "cautious") or "cautious").lower()
             first = rows[0] if rows else {}
-            conv_id = str(first.get("conversation_id") or "")
-            msg_id = _normalize_local_message_id(conn, first.get("message_id"))
+            row_by_id = {int(r.get("id") or 0): r for r in rows if r.get("id") is not None}
             ts = store.now_ts()
             for item in items:
                 action = item.get("action") or "add"
@@ -538,6 +538,26 @@ class MemoryManager:
                     stats["ignored"] += 1
                     continue
                 try:
+                    # 每条提取结果按模型返回的候选 ID 绑定到对应聊天来源。
+                    try:
+                        source_row = row_by_id.get(int(item.get("source_candidate_id") or 0), first)
+                    except (TypeError, ValueError):
+                        source_row = first
+                    conv_id = str(source_row.get("conversation_id") or "")
+                    msg_id = _normalize_local_message_id(conn, source_row.get("message_id"))
+                    # 候选行本身是来源权威；模型额外返回的消息 ID 只有在同一会话内可解析时才接受。
+                    item_msg_id = msg_id
+                    requested_msg_id = _normalize_local_message_id(conn, item.get("source_message_id"))
+                    if requested_msg_id:
+                        requested_row = _resolve_message_row(conn, requested_msg_id)
+                        requested_conv = str(requested_row[2] or "") if requested_row else ""
+                        if requested_row is not None and (not conv_id or requested_conv == conv_id):
+                            item_msg_id = requested_msg_id
+                    source_message_row = _resolve_message_row(conn, item_msg_id) if item_msg_id else None
+                    try:
+                        source_ts = int(float(source_message_row[3])) if source_message_row and source_message_row[3] else ts
+                    except (TypeError, ValueError, IndexError):
+                        source_ts = ts
                     conn.execute("BEGIN IMMEDIATE")
                     existing = store.get_topic(conn, owner, topic_key=item["topic_key"])
                     if existing is None:
@@ -545,10 +565,10 @@ class MemoryManager:
                             conn, owner, item["topic_key"], item["topic_name"], item["content"],
                             importance=item["importance"], confidence=item["confidence"],
                             source_type=item["source_type"],
-                            message_id=_normalize_local_message_id(conn, item.get("source_message_id") or msg_id),
+                            message_id=item_msg_id,
                             conversation_id=conv_id,
                             reason=("extract:" + (item.get("reason") or action))[:200],
-                            changed_by="extractor", ts=ts,
+                            changed_by="extractor", ts=ts, source_ts=source_ts,
                         )
                         if created:
                             self._link_related_topics(conn, owner, mid, ts=ts)
@@ -560,7 +580,7 @@ class MemoryManager:
                         store.add_candidate(
                             conn, owner, item["content"], candidate_type="conflict",
                             importance=item["importance"], status="conflict",
-                            conversation_id=conv_id, message_id=msg_id,
+                            conversation_id=conv_id, message_id=item_msg_id,
                             payload=json.dumps(item, ensure_ascii=False), ts=ts,
                         )
                         conn.commit()
@@ -568,9 +588,53 @@ class MemoryManager:
                         continue
                     old_content = str(existing.get("content") or "")
                     new_content = item["content"]
-                    if new_content in old_content or (old_content and old_content in new_content):
-                        conn.rollback()
-                        stats["duplicates"] += 1
+                    if action == "update":
+                        if new_content.strip() == old_content.strip():
+                            conn.rollback()
+                            stats["duplicates"] += 1
+                            continue
+                        # 事实演变：仅对主人明确表达且置信度足够的更新自动生效。
+                        # update_topic 会将旧正文写入 memory_revisions，来源也会独立保留。
+                        old_lines = [part.strip(" -•*\t") for part in re.split(r"[\r\n;；]+", old_content)
+                                     if part.strip(" -•*\t")]
+                        can_auto_update = (
+                            bool(self._cfg("memory_fact_update_auto", True))
+                            and item["source_type"] == "explicit"
+                            and float(item["confidence"]) >= 0.75
+                            # 一个主题可能累积多条并存事实；无法可靠定位被替换行时转人工确认，避免丢失其它内容。
+                            and len(old_lines) <= 1
+                        )
+                        if not can_auto_update:
+                            pending_item = dict(item)
+                            pending_item["action"] = "update"
+                            pending_item["reason"] = (str(item.get("reason") or "")
+                                                      + "；事实更新需要主人确认")[:200]
+                            store.add_candidate(
+                                conn, owner, new_content, candidate_type="conflict",
+                                importance=item["importance"], status="conflict",
+                                conversation_id=conv_id, message_id=item_msg_id,
+                                payload=json.dumps(pending_item, ensure_ascii=False), ts=ts,
+                            )
+                            conn.commit()
+                            stats["conflicts"] += 1
+                            continue
+                        changed = store.update_topic(
+                            conn, owner, int(existing["id"]), new_content,
+                            reason=("fact-update:" + (item.get("reason") or "explicit correction"))[:200],
+                            changed_by="extractor", source_type=item["source_type"],
+                            message_id=item_msg_id,
+                            conversation_id=conv_id, ts=ts,
+                            importance=item["importance"], confidence=item["confidence"],
+                            source_ts=source_ts,
+                        )
+                        if changed:
+                            store.replace_topic_atom(conn, owner, int(existing["id"]), new_content,
+                                                     source_type=item["source_type"], message_id=item_msg_id,
+                                                     conversation_id=conv_id, source_ts=source_ts,
+                                                     reason="explicit_fact_update")
+                            self._link_related_topics(conn, owner, int(existing["id"]), ts=ts)
+                        conn.commit()
+                        stats["updated" if changed else "duplicates"] += 1
                         continue
                     if action == "conflict":
                         auto_ok = (conflict_mode == "auto" and item["source_type"] == "explicit"
@@ -579,7 +643,7 @@ class MemoryManager:
                             store.add_candidate(
                                 conn, owner, new_content, candidate_type="conflict",
                                 importance=item["importance"], status="conflict",
-                                conversation_id=conv_id, message_id=msg_id,
+                                conversation_id=conv_id, message_id=item_msg_id,
                                 payload=json.dumps(item, ensure_ascii=False), ts=ts,
                             )
                             conn.commit()
@@ -589,7 +653,8 @@ class MemoryManager:
                             conn, owner, int(existing["id"]), new_content,
                             reason=("conflict-auto:" + (item.get("reason") or ""))[:200],
                             changed_by="extractor", source_type=item["source_type"],
-                            message_id=msg_id, conversation_id=conv_id, ts=ts,
+                            message_id=item_msg_id, conversation_id=conv_id, ts=ts,
+                            source_ts=source_ts,
                         )
                         if changed:
                             self._link_related_topics(conn, owner, int(existing["id"]), ts=ts)
@@ -599,9 +664,10 @@ class MemoryManager:
                     # 默认 add：在主内容后追加新的一条，保留旧内容并记录版本
                     res = store.append_to_topic(
                         conn, owner, int(existing["id"]), new_content,
-                        source_type=item["source_type"], message_id=msg_id,
+                        source_type=item["source_type"], message_id=item_msg_id,
                         conversation_id=conv_id,
-                        reason=("extract:" + (item.get("reason") or "append"))[:200], ts=ts,
+                        reason=("extract:" + (item.get("reason") or "append"))[:200],
+                        ts=ts, source_ts=source_ts,
                     )
                     if res == "appended":
                         self._link_related_topics(conn, owner, int(existing["id"]), ts=ts)
@@ -666,13 +732,13 @@ class MemoryManager:
                     data = json.loads(r.get("content") or "{}")
                     if isinstance(data, dict):
                         if data.get("user"):
-                            turns.append(("user", data.get("user")))
+                            turns.append(("user", data.get("user"), int(r.get("id") or 0)))
                         if data.get("assistant"):
-                            turns.append(("assistant", data.get("assistant")))
+                            turns.append(("assistant", data.get("assistant"), int(r.get("id") or 0)))
                         continue
                 except Exception:
                     pass
-                turns.append(("user", str(r.get("content") or "")))
+                turns.append(("user", str(r.get("content") or ""), int(r.get("id") or 0)))
             prompt = extractor.build_extract_prompt(turns, existing_topics=topics)
             raw, err = await self._call_model(owner, prompt)
             if raw is None:
@@ -959,19 +1025,35 @@ class MemoryManager:
                 related_enabled=bool(self._cfg("memory_relation_recall_enabled", True)),
                 related_limit=self._cfg_int("memory_relation_limit", 3, 1, 8),
                 time_aware=bool(self._cfg("memory_time_aware_enabled", True)),
+                related_depth=self._cfg_int("memory_relation_max_depth", 2, 1, 3),
+                rerank_enabled=bool(self._cfg("memory_rerank_enabled", True)),
+                source_context_enabled=bool(self._cfg("memory_source_context_enabled", True)),
+                source_context_radius=self._cfg_int("memory_source_context_radius", 0, 0, 2),
+                source_context_limit=self._cfg_int("memory_source_context_limit", 1, 1, 3),
             )
             if not hits:
                 return "", []
+            if bool(self._cfg("memory_retrieval_debug", False)):
+                for hit in hits:
+                    self._log(
+                        "debug",
+                        "[private-memory-bridge] 检索命中 topic=%s score=%.4f initial=%.4f reasons=%s depth=%s sources=%s",
+                        str(hit.get("topic_key") or ""), float(hit.get("score") or 0),
+                        float(hit.get("initial_score") or 0), ",".join(hit.get("reasons") or []),
+                        int(hit.get("relation_depth") or 0), int(hit.get("source_count") or 0),
+                    )
             self._note_retrieval(conn, owner, hits)
             conn.commit()
             return retriever.format_injection(hits), [
                 {"id": h["id"], "topic_key": h["topic_key"], "topic_name": h["topic_name"],
                  "score": h["score"], "semantic_score": h.get("semantic_score", 0),
-                 "temporal_score": h.get("temporal_score", 0), "related": h.get("related", False)}
+                 "temporal_score": h.get("temporal_score", 0), "related": h.get("related", False),
+                 "relation_depth": h.get("relation_depth", 0), "source_count": h.get("source_count", 0),
+                 "reasons": h.get("reasons", [])}
                 for h in hits
             ]
         except Exception as exc:
-            self._log("debug", "[private-memory-bridge] 混合记忆检索失败，回退本地: %s", exc)
+            self._log("debug", "[private-memory-bridge] 记忆检索失败，尝试本地回退: %s", exc)
             # A malformed or stale vector record must never break local retrieval.
             try:
                 if conn is not None:
@@ -986,12 +1068,19 @@ class MemoryManager:
                         related_enabled=bool(self._cfg("memory_relation_recall_enabled", True)),
                         related_limit=self._cfg_int("memory_relation_limit", 3, 1, 8),
                         time_aware=bool(self._cfg("memory_time_aware_enabled", True)),
+                        related_depth=self._cfg_int("memory_relation_max_depth", 2, 1, 3),
+                        rerank_enabled=bool(self._cfg("memory_rerank_enabled", True)),
+                        source_context_enabled=bool(self._cfg("memory_source_context_enabled", True)),
+                        source_context_radius=self._cfg_int("memory_source_context_radius", 0, 0, 2),
+                        source_context_limit=self._cfg_int("memory_source_context_limit", 1, 1, 3),
                     )
                     if hits:
                         return retriever.format_injection(hits), [
                             {"id": h["id"], "topic_key": h["topic_key"], "topic_name": h["topic_name"],
                              "score": h["score"], "semantic_score": 0,
-                             "temporal_score": h.get("temporal_score", 0), "related": h.get("related", False)}
+                             "temporal_score": h.get("temporal_score", 0), "related": h.get("related", False),
+                             "relation_depth": h.get("relation_depth", 0),
+                             "source_count": h.get("source_count", 0), "reasons": h.get("reasons", [])}
                             for h in hits
                         ]
             except Exception:
@@ -1092,41 +1181,8 @@ class MemoryManager:
     # ---------------- 检索与注入 ----------------
 
     def retrieve_for_injection(self, owner, query):
-        """（线程池）检索相关主题并返回注入文本；没有命中返回空串。"""
-        if not owner or not str(query or "").strip():
-            return "", []
-        if not self._cfg("memory_inject_enabled", True):
-            return "", []
-        try:
-            top_k = max(1, min(10, int(self._cfg("memory_inject_top_k", 4))))
-            max_chars = max(200, min(4000, int(self._cfg("memory_inject_max_chars", 800))))
-            min_score = max(0.0, min(1.0, float(self._cfg("memory_min_score", 0.15))))
-        except (TypeError, ValueError):
-            top_k, max_chars, min_score = 4, 800, 0.15
-        conn = None
-        try:
-            conn = self._db(owner)
-            if conn is None:
-                return "", []
-            hits = retriever.retrieve(
-                conn, owner, query, top_k=top_k, max_chars=max_chars, min_score=min_score,
-                related_enabled=bool(self._cfg("memory_relation_recall_enabled", True)),
-                related_limit=self._cfg_int("memory_relation_limit", 3, 1, 8),
-                time_aware=bool(self._cfg("memory_time_aware_enabled", True)),
-            )
-            if not hits:
-                return "", []
-            self._note_retrieval(conn, owner, hits)
-            conn.commit()
-            return retriever.format_injection(hits), [
-                {"id": h["id"], "topic_key": h["topic_key"], "topic_name": h["topic_name"],
-                 "score": h["score"]} for h in hits
-            ]
-        except Exception as exc:
-            self._log("debug", "[private-memory-bridge] 主题记忆检索失败: %s", exc)
-            return "", []
-        finally:
-            self._close(conn)
+        """同步回退入口；与异步 Embedding 路径共用同一套检索配置。"""
+        return self._retrieve_for_injection_sync(owner, query)
 
     def _note_retrieval(self, conn, owner, hits):
         try:
@@ -1318,9 +1374,16 @@ class MemoryManager:
                     s["excerpt"] = str(row[1] or "")[:300]
                     s["conversation_id"] = s.get("conversation_id") or row[2]
                     s["message_ts"] = row[3]
+                    s["recorded_at"] = s.get("created_at")
+                    s["created_at"] = row[3] or s.get("created_at")
                     s["original_available"] = True
                 else:
                     s["original_available"] = False
+            # 详情页提供来源消息的前后文，方便从摘要直接回到真实对话语境。
+            try:
+                source_context = store.source_contexts(conn, mid, limit=5, radius=1, max_chars=360)
+            except Exception:
+                source_context = []
             revisions = store.list_revisions(conn, memory_id=mid, limit=50)
             rels = store.list_topic_relations(conn, owner, mid, limit=20)
             conn.commit()
@@ -1331,7 +1394,7 @@ class MemoryManager:
                                        else "aging" if age_days <= 180 else "review_due")
             topic["review_hint"] = ("较久未更新，建议向主人确认；不能仅凭时间判定过期。"
                                     if topic["review_status"] == "review_due" else "")
-            return {"ok": True, "topic": topic, "sources": sources,
+            return {"ok": True, "topic": topic, "sources": sources, "source_context": source_context,
                     "revisions": revisions, "relations": rels}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -1353,6 +1416,10 @@ class MemoryManager:
                 return {"ok": False, "error": "主题记忆不存在"}
 
             content = str(payload.get("content") or row.get("content") or "").strip()
+            active_atoms = store.list_memory_items(conn, owner, topic_id=int(topic_id), statuses=("active",), limit=3)
+            if content != str(row.get("content") or "") and len(active_atoms) > 1:
+                conn.rollback()
+                return {"ok": False, "error": "该主题已有多条原子记忆，请在条目列表中逐条编辑；整段覆盖已阻止，以免条目元数据与主题正文不一致。"}
             kwargs = {}
             for key in ("summary", "importance", "confidence"):
                 if key in payload and payload.get(key) not in (None, ""):
@@ -1370,6 +1437,9 @@ class MemoryManager:
                 **kwargs,
             )
             if changed:
+                store.replace_topic_atom(conn, owner, int(topic_id), content,
+                                         source_type=str(payload.get("source_type") or "explicit"),
+                                         reason="manual_topic_edit")
                 self._link_related_topics(conn, owner, int(topic_id), ts=store.now_ts())
             conn.commit()
             topic = store.get_topic(conn, owner, topic_id=topic_id)
@@ -1501,6 +1571,11 @@ class MemoryManager:
             conn.execute("BEGIN IMMEDIATE")
             existing = store.get_topic(conn, owner, topic_key=item["topic_key"])
             resolved_msg_id = _normalize_local_message_id(conn, rec.get("message_id"))
+            source_message_row = _resolve_message_row(conn, resolved_msg_id) if resolved_msg_id else None
+            try:
+                source_ts = int(float(source_message_row[3])) if source_message_row and source_message_row[3] else store.now_ts()
+            except (TypeError, ValueError, IndexError):
+                source_ts = store.now_ts()
             if existing is None:
                 mid, created = store.create_topic(
                     conn, owner, item["topic_key"], item["topic_name"], item["content"],
@@ -1509,6 +1584,7 @@ class MemoryManager:
                     conversation_id=str(rec.get("conversation_id") or ""),
                     message_id=resolved_msg_id,
                     reason="conflict_accepted:" + item["reason"], changed_by="user",
+                    source_ts=source_ts,
                 )
             else:
                 if existing.get("status") != "active":
@@ -1516,16 +1592,64 @@ class MemoryManager:
                                            reason="conflict accepted", changed_by="user")
                 mid = int(existing["id"])
                 old = str(existing.get("content") or "")
-                new_content = item["content"] if item["content"] not in old and old not in item["content"] else (
-                    old + "\n- " + item["content"] if item["content"] not in old else old
-                )
+                # 原子层全面接管前，旧主题可能包含多条事实。人工接受 update
+                # 不得整桶覆盖：仅当旧主题确认为单条内容时替换；否则保留旧文并追加更新候选。
+                if str(item.get("action") or "") == "update":
+                    old_lines = [x.strip() for x in old.splitlines() if x.strip()]
+                    if len(old_lines) <= 1:
+                        new_content = item["content"]
+                    else:
+                        normalized_old = {"".join(x.lower().split()) for x in old_lines}
+                        normalized_new = "".join(str(item["content"]).lower().split())
+                        matched = []
+                        new_tokens = set(store.query_tokens(item["content"], limit=32))
+                        for old_line in old_lines:
+                            old_norm = "".join(old_line.lower().split())
+                            if normalized_new and (normalized_new in old_norm or old_norm in normalized_new):
+                                matched.append(old_line)
+                                continue
+                            old_tokens = set(store.query_tokens(old_line, limit=32))
+                            overlap = len(new_tokens & old_tokens) / float(max(1, min(len(new_tokens), len(old_tokens))))
+                            # 仅在共享信息词占较高比例且唯一匹配时，才将更新定位到某一原子事实。
+                            if len(new_tokens) >= 2 and len(old_tokens) >= 2 and overlap >= 0.60:
+                                matched.append(old_line)
+                        if len(matched) == 1:
+                            target = matched[0]
+                            new_content = "\n".join(item["content"] if x == target else x for x in old_lines)
+                        else:
+                            new_content = old + "\n- 更新候选（待核对）：" + item["content"]
+                else:
+                    new_content = item["content"] if item["content"] not in old and old not in item["content"] else (
+                        old + "\n- " + item["content"] if item["content"] not in old else old
+                    )
                 store.update_topic(
                     conn, owner, mid, new_content,
                     reason="conflict_accepted:" + item["reason"], changed_by="user",
                     source_type=item["source_type"],
                     conversation_id=str(rec.get("conversation_id") or ""),
-                    message_id=resolved_msg_id,
+                    message_id=resolved_msg_id, source_ts=source_ts,
                 )
+                if str(item.get("action") or "") == "update":
+                    if len(old_lines) <= 1:
+                        store.replace_topic_atom(conn, owner, mid, item["content"],
+                                                 source_type=item["source_type"], message_id=resolved_msg_id,
+                                                 conversation_id=str(rec.get("conversation_id") or ""),
+                                                 source_ts=source_ts, reason="manual_conflict_update")
+                    elif len(matched) == 1:
+                        atoms = store.list_memory_items(conn, owner, topic_id=mid, statuses=("active",), limit=100)
+                        target_norm = "".join(matched[0].lower().split())
+                        atom_matches = [a for a in atoms if "".join(str(a.get("content") or "").lower().split()) == target_norm]
+                        if len(atom_matches) == 1:
+                            store.replace_memory_item(conn, owner, int(atom_matches[0]["id"]), item["content"],
+                                                      source_type=item["source_type"], message_id=resolved_msg_id,
+                                                      conversation_id=str(rec.get("conversation_id") or ""),
+                                                      source_ts=source_ts, reason="manual_conflict_update")
+                        elif not atom_matches:
+                            # 旧多行主题可能尚未拆分；只为已人工确认的新事实建 atom，其他旧正文原样保留。
+                            store.create_memory_item(conn, owner, mid, item["content"],
+                                                     source_type=item["source_type"], message_id=resolved_msg_id,
+                                                     conversation_id=str(rec.get("conversation_id") or ""),
+                                                     source_ts=source_ts, topic_key=item.get("topic_key"))
             self._link_related_topics(conn, owner, mid, ts=store.now_ts())
             conn.execute(
                 "UPDATE memory_candidates SET status='accepted', processed_at=? WHERE id=?",
@@ -1538,6 +1662,95 @@ class MemoryManager:
                 conn.rollback()
             except Exception:
                 pass
+            return {"ok": False, "error": str(exc)}
+        finally:
+            self._close(conn)
+
+    def list_memory_items(self, owner, topic_key=None, topic_id=None, limit=100, offset=0, status="active"):
+
+        conn = None
+        try:
+            conn = self._db(owner)
+            if conn is None:
+                return {"ok": False, "error": "无法打开本地记忆库"}
+            status_map = {"active": ("active",), "archived": ("archived",),
+                          "deleted": ("deleted",), "superseded": ("superseded",),
+                          "all": ("active", "pending", "conflict", "archived", "deleted", "superseded")}
+            rows = store.list_memory_items(conn, owner, topic_id=topic_id, topic_key=topic_key,
+                                           statuses=status_map.get(str(status or "active"), ("active",)),
+                                           limit=limit, offset=offset)
+            for atom in rows:
+                atom["sources"] = store._rows_to_dicts(conn.execute(
+                    "SELECT * FROM memory_item_sources WHERE item_id=? ORDER BY id DESC LIMIT 5",
+                    (int(atom["id"]),)))
+                atom["revisions"] = store._rows_to_dicts(conn.execute(
+                    "SELECT * FROM memory_item_revisions WHERE item_id=? ORDER BY id DESC LIMIT 5",
+                    (int(atom["id"]),)))
+            return {"ok": True, "items": rows, "count": len(rows), "limit": int(limit), "offset": int(offset)}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        finally:
+            self._close(conn)
+
+    def save_memory_item(self, owner, item_id, content):
+        conn = None
+        try:
+            conn = self._db(owner)
+            if conn is None:
+                return {"ok": False, "error": "无法打开本地记忆库"}
+            row = conn.execute(
+                "SELECT topic_id FROM memory_items WHERE id=? AND owner_umo=?",
+                (int(item_id), str(owner)),
+            ).fetchone()
+            store.update_memory_item(conn, owner, int(item_id), content, reason="manual_edit", changed_by="user")
+            # 条目内容变了，同步重建主题正文镜像，避免后续整段编辑/恢复拿到旧正文。
+            if row is not None and row[0] is not None:
+                store.refresh_topic_from_items(conn, owner, int(row[0]), changed_by="user",
+                                               reason="manual_item_edit")
+            conn.commit()
+            return {"ok": True, "item_id": int(item_id)}
+        except Exception as exc:
+            if conn:
+                conn.rollback()
+            return {"ok": False, "error": str(exc)}
+        finally:
+            self._close(conn)
+
+    def action_memory_item(self, owner, item_id, action):
+        conn = None
+        try:
+            conn = self._db(owner)
+            if conn is None:
+                return {"ok": False, "error": "无法打开本地记忆库"}
+            row = conn.execute("SELECT topic_id FROM memory_items WHERE id=? AND owner_umo=?",
+                               (int(item_id), str(owner))).fetchone()
+            topic_id = int(row[0]) if row is not None and row[0] is not None else None
+            action = str(action or "").lower()
+            mapping = {"archive": "archived", "restore": "active", "confirm": "active", "delete": "deleted"}
+            if action in ("pin", "unpin", "mute", "unmute"):
+                field = "pinned" if action in ("pin", "unpin") else "muted"
+                value = 1 if action in ("pin", "mute") else 0
+                cur = conn.execute("UPDATE memory_items SET " + field + "=?,updated_at=? WHERE id=? AND owner_umo=?",
+                                   (value, store.now_ts(), int(item_id), str(owner)))
+                if action in ("mute", "unmute") and topic_id is not None and cur.rowcount:
+                    # 静音/取消静音后重建正文镜像，保证旧正文不再夹带被静音的事实。
+                    store.refresh_topic_from_items(conn, owner, topic_id, changed_by="user",
+                                                   reason="item_" + action)
+                conn.commit()
+                return {"ok": True, "changed": cur.rowcount > 0, field: bool(value)}
+            status = mapping.get(action)
+            if not status:
+                return {"ok": False, "error": "不支持的条目操作"}
+            cur = conn.execute("UPDATE memory_items SET status=?,updated_at=? WHERE id=? AND owner_umo=?",
+                               (status, store.now_ts(), int(item_id), str(owner)))
+            if topic_id is not None and cur.rowcount:
+                store.refresh_topic_from_items(conn, owner, topic_id, changed_by="user",
+                                               reason="item_" + action)
+            conn.commit()
+            return {"ok": True, "changed": cur.rowcount > 0, "status": status}
+        except Exception as exc:
+            if conn:
+                conn.rollback()
             return {"ok": False, "error": str(exc)}
         finally:
             self._close(conn)
@@ -1587,7 +1800,7 @@ class MemoryManager:
         finally:
             self._close(conn)
 
-    def search(self, owner, query, limit=20):
+    def search(self, owner, query, limit=20, query_vector=None, provider_id="", model_fingerprint=""):
         conn = None
         try:
             conn = self._db(owner)
@@ -1595,10 +1808,24 @@ class MemoryManager:
                 return {"ok": False, "error": "无法打开本地记忆库"}
             limit = max(1, min(50, int(limit or 20)))
             q_tokens = store.query_tokens(query, limit=32)
+            time_window = (retriever.parse_time_window(query)
+                           if self._cfg("memory_time_aware_enabled", True) else None)
             topic_hits = []
-            if q_tokens:
-                topic_hits = retriever.retrieve(conn, owner, query, top_k=limit, max_chars=100000,
-                                                min_score=0.05, max_per_topic=4000)
+            if q_tokens or query_vector is not None or time_window is not None:
+                topic_hits = retriever.retrieve(
+                    conn, owner, query, top_k=limit, max_chars=100000,
+                    min_score=0.05, max_per_topic=4000,
+                    query_vector=query_vector, provider_id=provider_id,
+                    model_fingerprint=model_fingerprint,
+                    related_enabled=bool(self._cfg("memory_relation_recall_enabled", True)),
+                    related_limit=self._cfg_int("memory_relation_limit", 3, 1, 8),
+                    related_depth=self._cfg_int("memory_relation_max_depth", 2, 1, 3),
+                    time_aware=bool(self._cfg("memory_time_aware_enabled", True)),
+                    rerank_enabled=bool(self._cfg("memory_rerank_enabled", True)),
+                    source_context_enabled=bool(self._cfg("memory_source_context_enabled", True)),
+                    source_context_radius=self._cfg_int("memory_source_context_radius", 0, 0, 2),
+                    source_context_limit=self._cfg_int("memory_source_context_limit", 1, 1, 3),
+                )
             raw_hits = store.search_raw_messages(conn, query, limit=limit)
             raw_out = []
             for r in raw_hits:
@@ -1612,6 +1839,36 @@ class MemoryManager:
             return {"ok": False, "error": str(exc)}
         finally:
             self._close(conn)
+
+    async def search_async(self, owner, query, limit=20):
+        """面向 WebUI/LLM 工具的语义搜索入口；Embedding 失败时安全回退 FTS5。"""
+        loop = asyncio.get_running_loop()
+        if self._shutting_down or not self._cfg("memory_semantic_enabled", False):
+            return await loop.run_in_executor(None, self.search, owner, query, limit)
+        try:
+            provider_id, fingerprint, provider = await self._get_embedding_provider()
+            if provider is None:
+                return await loop.run_in_executor(None, self.search, owner, query, limit)
+            timeout = max(0.5, min(15.0, float(self._cfg("memory_semantic_timeout", 2.5))))
+            raw = await asyncio.wait_for(
+                self._call_embedding_method(provider.get_embedding, str(query or "")[:1200]),
+                timeout=timeout,
+            )
+            try:
+                expected_dim = int(provider.get_dim())
+            except Exception:
+                expected_dim = 0
+            vector = self._valid_embedding(raw, expected_dim)
+            if vector is None:
+                raise ValueError("Embedding 返回空向量或维度不匹配")
+            return await loop.run_in_executor(
+                None, self.search, owner, query, limit, vector, provider_id, fingerprint
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._log("debug", "[private-memory-bridge] 记忆搜索 Embedding 不可用，回退 FTS5: %s", exc)
+            return await loop.run_in_executor(None, self.search, owner, query, limit)
 
     def graph(self, owner):
         conn = None
@@ -1739,6 +1996,19 @@ class MemoryManager:
         now = int(now or store.now_ts())
         limit = max(4, min(30, int(limit or 16)))
         all_topics = store.list_topics(conn, owner, statuses=("active",), limit=5000)
+        all_items = store.list_memory_items(conn, owner, statuses=("active",), limit=5000)
+        items_by_topic = {}
+        atom_topic_ids = set()
+        for atom in all_items:
+            tid = int(atom.get("topic_id") or 0)
+            atom_topic_ids.add(tid)
+            # 静音或已过有效期的原子不进入画像摘要，避免被静音的事实从画像泄露。
+            if int(atom.get("muted") or 0):
+                continue
+            valid_to = atom.get("valid_to")
+            if valid_to is not None and int(valid_to) < now:
+                continue
+            items_by_topic.setdefault(tid, []).append(atom)
 
         def freshness(topic):
             updated = int(topic.get("updated_at") or 0)
@@ -1777,6 +2047,9 @@ class MemoryManager:
 
         for topic in selected:
             mid = int(topic["id"])
+            if mid in atom_topic_ids and not items_by_topic.get(mid):
+                # 该主题的原子条目全部被静音/过期：不要退回主题正文，否则画像会泄露被静音的事实。
+                continue
             fresh = freshness(topic)
             refs = []
             for src in store.list_sources(conn, mid, limit=2):
@@ -1798,6 +2071,8 @@ class MemoryManager:
                             ref["excerpt"] = str(raw[1] or "")[:140]
                             ref["conversation_id"] = ref["conversation_id"] or str(raw[2] or "")
                             ref["message_ts"] = raw[3]
+                            ref["recorded_at"] = ref.get("created_at")
+                            ref["created_at"] = raw[3] or ref.get("created_at")
                             ref["original_available"] = True
                         else:
                             ref["original_available"] = False
@@ -1809,11 +2084,20 @@ class MemoryManager:
             source_count = conn.execute(
                 "SELECT COUNT(*) FROM memory_sources WHERE memory_id=?", (mid,)
             ).fetchone()[0]
+            topic_items = items_by_topic.get(mid, [])
             item = {
                 "id": mid,
+                "items": [{"id": a.get("id"), "content": a.get("content"),
+                           "item_type": a.get("item_type"), "importance": a.get("importance"),
+                           "confidence": a.get("confidence"), "pinned": bool(a.get("pinned")),
+                           "muted": bool(a.get("muted")), "valid_from": a.get("valid_from"),
+                           "valid_to": a.get("valid_to"), "status": a.get("status")}
+                          for a in topic_items[:50]],
                 "topic_key": topic.get("topic_key"),
                 "topic_name": topic.get("topic_name"),
-                "summary": str(topic.get("summary") or topic.get("content") or "")[:240],
+                "summary": ("；".join(str(a.get("content") or "") for a in topic_items[:3])
+                            if topic_items else ("" if mid in atom_topic_ids
+                                                 else str(topic.get("summary") or topic.get("content") or "")))[:240],
                 "importance": topic.get("importance"),
                 "confidence": topic.get("confidence"),
                 "updated_at": topic.get("updated_at"),
@@ -1872,6 +2156,45 @@ class MemoryManager:
 
     # ---------------- 单主题重新整理（模型） ----------------
 
+    def _save_reorganized(self, owner, topic_id, parsed):
+        """保存模型整理结果：走 update_topic 的原子同步，多条原子主题也能安全重写。"""
+        conn = None
+        try:
+            conn = self._db(owner)
+            if conn is None:
+                return {"ok": False, "error": "无法打开本地记忆库"}
+            conn.execute("BEGIN IMMEDIATE")
+            items = []
+            for raw in (parsed.get("items") or []):
+                line = " ".join(str(raw or "").split()).strip()
+                if line and line not in items:
+                    items.append(line)
+            content = "\n".join(items) if items else str(parsed.get("content") or "").strip()
+            if not content:
+                conn.rollback()
+                return {"ok": False, "error": "模型整理结果为空"}
+            changed = store.update_topic(
+                conn, owner, int(topic_id), content[:4000],
+                reason="model_reorganize", changed_by="model", source_type="observed",
+                detail="reorganized by model",
+                summary=parsed.get("summary") or None,
+                importance=parsed.get("importance"), confidence=parsed.get("confidence"),
+                ts=store.now_ts(),
+            )
+            if changed:
+                self._link_related_topics(conn, owner, int(topic_id), ts=store.now_ts())
+            conn.commit()
+            return {"ok": True, "changed": bool(changed), "items_count": len(items) if items else 1}
+        except Exception as exc:
+            try:
+                if conn:
+                    conn.rollback()
+            except Exception:
+                pass
+            return {"ok": False, "error": str(exc)}
+        finally:
+            self._close(conn)
+
     async def reorganize_topic(self, owner, topic_id):
         loop = asyncio.get_running_loop()
 
@@ -1883,6 +2206,11 @@ class MemoryManager:
                 topic = store.get_topic(conn, owner, topic_id=topic_id)
                 if topic is None:
                     return None
+                # 已原子化主题交给模型的是“当前有效且未静音”的条目，不把静音/归档/被替换内容送进整理提示词。
+                atoms = store.active_items_for_topic(conn, owner, topic_id, limit=200)
+                if atoms:
+                    topic = dict(topic)
+                    topic["content"] = "\n".join(str(a.get("content") or "") for a in atoms)
                 revs = store.list_revisions(conn, memory_id=topic_id, limit=10)
                 old_contents = []
                 for r in revs:
@@ -1913,17 +2241,7 @@ class MemoryManager:
         parsed = extractor.parse_reorganize_result(raw)
         if not parsed:
             return {"ok": False, "error": "模型输出无法解析为整理后的记忆"}
-        payload = {"content": parsed["content"], "reason": "model_reorganize",
-                   "source_type": "observed", "detail": "reorganized by model"}
-        if parsed.get("summary"):
-            payload["summary"] = parsed["summary"]
-        if parsed.get("importance") is not None:
-            payload["importance"] = parsed["importance"]
-        if parsed.get("confidence") is not None:
-            payload["confidence"] = parsed["confidence"]
-        res = await loop.run_in_executor(None, self.save_topic, owner, topic_id, payload,
-                                         "model", "model_reorganize")
-        return res
+        return await loop.run_in_executor(None, self._save_reorganized, owner, int(topic_id), parsed)
 
     # ---------------- 导出 / 备份 ----------------
 
@@ -1934,8 +2252,8 @@ class MemoryManager:
             if conn is None:
                 return {"ok": False, "error": "无法打开本地记忆库"}
             topics = store.list_topics(conn, owner, statuses=("active", "archived", "deleted"), limit=1000)
-            data = {"version": "1.6.30", "owner_umo": str(owner), "exported_at": store.now_ts(),
-                    "topics": []}
+            data = {"version": "1.6.34", "owner_umo": str(owner), "exported_at": store.now_ts(),
+                    "topics": [], "items": []}
             for t in topics:
                 mid = int(t["id"])
                 item = dict(t)
@@ -1943,6 +2261,22 @@ class MemoryManager:
                 item["sources"] = store.list_sources(conn, mid, limit=100)
                 item["revisions"] = store.list_revisions(conn, memory_id=mid, limit=50)
                 data["topics"].append(item)
+            # 原子层（条目、条目来源、条目版本）一并导出，否则恢复备份会丢新架构下的记忆。
+            try:
+                all_items = store._rows_to_dicts(conn.execute(
+                    "SELECT * FROM memory_items WHERE owner_umo=? ORDER BY id", (str(owner),)
+                ))
+            except Exception:
+                all_items = []
+            for atom in all_items:
+                atom.pop("owner_umo", None)
+                atom["sources"] = store._rows_to_dicts(conn.execute(
+                    "SELECT * FROM memory_item_sources WHERE item_id=? ORDER BY id", (int(atom["id"]),)
+                ))
+                atom["revisions"] = store._rows_to_dicts(conn.execute(
+                    "SELECT * FROM memory_item_revisions WHERE item_id=? ORDER BY id", (int(atom["id"]),)
+                ))
+                data["items"].append(atom)
             data["relations"] = store.list_relations(conn, owner, limit=500)
             data["working"] = store.get_working(conn, owner)
             return {"ok": True, "data": data}
