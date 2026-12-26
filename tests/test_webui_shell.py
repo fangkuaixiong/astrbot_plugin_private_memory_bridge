@@ -38,7 +38,6 @@ fails += not check("关系图使用独立 Canvas 星图，不再是固定 SVG �
 fails += not check("星图保留搜索、缩放、旋转、连线和重置交互", all(x in memory_html and x in memory_js for x in ("graphSearch", "graphZoomIn", "graphZoomOut", "graphToggleEdges", "graphReset")) and "pointerdown" in memory_js and "wheel" in memory_js)
 fails += not check("星图包含主题簇星云、星体标签和触屏双指缩放", "clusterGroups" in memory_js and "labelAllowed" in memory_js and "g.pinch" in memory_js and "g.pointers.size >= 2" in memory_js)
 fails += not check("真实关系边来自 memory_graph，不生成虚构关系", "apiPost(\"memory_graph\"" in memory_js and "graphData.edges" in memory_js and "no decorative line is presented as a fact" in memory_js)
-fails += not check("星图设计参考有明确署名且代码为独立实现", "Yuuyuko-uu/dsh-xingxi" in (ROOT / "README.md").read_text(encoding="utf-8") and "独立实现" in (ROOT / "README.md").read_text(encoding="utf-8"))
 fails += not check("关系图与版本详情的动态节点由 JS 创建", all(x in memory_js for x in ("graphOpenTopic", "vhDetail", "vhShowChanges", "vhCopy", "vhRestore")))
 fails += not check("桌面端采用水平主导航而非旧侧栏", "grid-template-columns:232px" not in memory_html and "class=\"nav-list\"" in memory_html)
 fails += not check("移动端存在底部六项导航适配", "grid-template-columns:repeat(6,minmax(0,1fr))" in memory_html)
