@@ -535,5 +535,65 @@ res_to = p._immediate_wake_finish("wake-3", "timeout")
 check("timeout marks immediate wake failure", not res_to["ok"])
 run(asyncio.sleep(0))
 check("timeout sends exact fallback text", sent_immediate and sent_immediate[0][0] == "记忆心唤醒失败，请私聊唤醒", str(sent_immediate))
+
+# 已结算任务不能被迟到/重复回调再次写入历史或再次触发兜底。
+finished_count = len(p._wake_state()["history"])
+late = p._immediate_wake_finish("wake-3", "model_replied", "迟到回复")
+check("late immediate reply cannot overwrite timeout terminal state", late.get("ignored") and len(p._wake_state()["history"]) == finished_count)
+
+# 本地历史关闭时，模型回复仍必须结算立即唤醒。
+p.config["local_history_enabled"] = False
+with p._immediate_wake_lock:
+    p._immediate_wakes["wake-no-history"] = {"umo": "default:FriendMessage:1", "ts": time.time()}
+event_no_history = types.SimpleNamespace(
+    unified_msg_origin="default:FriendMessage:1",
+    get_extra=lambda key: "wake-no-history" if key == mod._IMMEDIATE_WAKE_EXTRA else None,
+    get_group_id=lambda: None,
+)
+run(p.record_response(event_no_history, types.SimpleNamespace(completion_text="历史关闭也能成功")))
+check("immediate wake completes when local history is disabled", p._wake_state()["history"][-1]["ok"] and p._wake_state()["history"][-1]["text"] == "历史关闭也能成功")
+
+# 本地历史开启时只写模型真实回复，不把合成提示生成的回合送入长期记忆候选。
+p.config["local_history_enabled"] = True
+p._current_conversation_id = lambda umo: _coro("conv-immediate")
+written = []
+p._local_write = lambda *args: written.append(args) or True
+class FakeMemory:
+    def __init__(self): self.calls = []
+    def collect_turn(self, *args): self.calls.append(args)
+p._memory = FakeMemory()
+with p._immediate_wake_lock:
+    p._immediate_wakes["wake-history"] = {"umo": "default:FriendMessage:1", "ts": time.time()}
+event_history = types.SimpleNamespace(
+    unified_msg_origin="default:FriendMessage:1",
+    get_extra=lambda key: "wake-history" if key == mod._IMMEDIATE_WAKE_EXTRA else None,
+    get_group_id=lambda: None,
+)
+run(p.record_response(event_history, types.SimpleNamespace(completion_text="模型真实回复")))
+check("immediate model reply is stored as assistant history", any(len(x) >= 4 and x[2] == "assistant" and x[3] == "模型真实回复" for x in written), repr(written))
+check("synthetic wake turn is excluded from memory candidates", not p._memory.calls)
+
+# 同一 UMO 有任务时拒绝第二次触发；并且队列投递前 pending 已登记。
+p.config["self_wake_enabled"] = True
+p._dashboard_authenticated = lambda: True
+p._wake_target_umo = lambda: _coro("default:FriendMessage:1")
+p._wake_state_save = lambda *a, **k: None
+class InspectQueue:
+    def __init__(self): self.items = []; self.pending_seen = False
+    def put_nowait(self, item):
+        self.pending_seen = bool(p._immediate_wakes)
+        self.items.append(item)
+inspect_queue = InspectQueue()
+p.context = types.SimpleNamespace(
+    get_event_queue=lambda: inspect_queue,
+    platform_manager=types.SimpleNamespace(platform_insts=[FakePlatformInst()]),
+)
+first_api = run(p.api_immediate_wake())
+second_api = run(p.api_immediate_wake())
+check("immediate wake is registered before queue delivery", first_api.get("ok") and inspect_queue.pending_seen)
+check("duplicate immediate wake for same UMO is rejected", second_api.get("busy") and len(inspect_queue.items) == 1)
+# 清理测试任务，避免遗留 watcher 状态。
+p._immediate_wake_finish(first_api.get("wake_id"), "model_replied", "测试完成")
+
 print(f"SUMMARY fails={fails}")
 sys.exit(1 if fails else 0)

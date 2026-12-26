@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.6.18
+"""记忆心 v1.6.19
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -74,7 +74,7 @@ if _WAKE_TOOL_DECORATOR is None:
         return lambda f: f
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.6.18"
+_VERSION = "1.6.19"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 _WAKE_NOTICE_MARK = "<!--private-memory-bridge-wake-->"
 
@@ -2513,12 +2513,16 @@ class PrivateMemoryBridge(Star):
             return dict(self._immediate_wakes)
 
     def _immediate_wake_finish(self, wake_id, reason, text=""):
-        entry = None
+        """以原子方式结算一次立即唤醒；重复/迟到回调不得改写终态。"""
         with self._immediate_wake_lock:
             entry = self._immediate_wakes.pop(wake_id, None)
+        if entry is None:
+            return {"ok": False, "mode": "immediate", "wake_id": wake_id,
+                    "reason": "already_finished", "ignored": True, "text": text}
+
         state = self._wake_state()
         state["history"].append({
-            "ts": time.time(), "umo": (entry or {}).get("umo", ""),
+            "ts": time.time(), "umo": entry.get("umo", ""),
             "text": str(text or "")[:120], "mode": "immediate",
             "ok": reason == "model_replied", "error": reason,
             "planned_minutes": float(self._wake_num("self_wake_interval_min", 60, 1, 1440)),
@@ -2528,12 +2532,12 @@ class PrivateMemoryBridge(Star):
         if reason == "timeout":
             try:
                 asyncio.get_running_loop().create_task(
-                    self._immediate_wake_timeout_fallback((entry or {}).get("umo", ""))
+                    self._immediate_wake_timeout_fallback(entry.get("umo", ""))
                 )
             except RuntimeError:
                 # 无运行中的事件循环（例如测试里直接调用）时仍执行兜底发送。
                 try:
-                    asyncio.run(self._wake_send(_IMMEDIATE_WAKE_FALLBACK, (entry or {}).get("umo", "")))
+                    asyncio.run(self._wake_send(_IMMEDIATE_WAKE_FALLBACK, entry.get("umo", "")))
                 except Exception as exc:
                     logger.debug("[private-memory-bridge] 立即唤醒兜底发送失败: %s", exc)
             except Exception as exc:
@@ -2618,11 +2622,17 @@ class PrivateMemoryBridge(Star):
             if not umo:
                 return {"ok": False, "error": "请先配置有效的私聊目标 UMO 或 QQ 号"}
             wake_id = self._immediate_wake_mark()
+            # 先登记再投递，避免队列消费者极快时模型响应早于 pending 登记。
+            with self._immediate_wake_lock:
+                if any(str(item.get("umo", "")) == str(umo)
+                       for item in self._immediate_wakes.values()):
+                    return {"ok": False, "busy": True, "error": "该私聊已有立即唤醒任务正在处理"}
+                self._immediate_wakes[wake_id] = {"umo": umo, "ts": time.time()}
             queued, err = await self._immediate_wake_send_to_model(umo, wake_id)
             if not queued:
+                with self._immediate_wake_lock:
+                    self._immediate_wakes.pop(wake_id, None)
                 return {"ok": False, "error": err}
-            with self._immediate_wake_lock:
-                self._immediate_wakes[wake_id] = {"umo": umo, "ts": time.time()}
             interval = float(self._wake_num("self_wake_interval_min", 60, 1, 1440))
             state = self._wake_state()
             state["next_wake_ts"] = time.time() + interval * 60
@@ -3449,10 +3459,12 @@ class PrivateMemoryBridge(Star):
 
     @filter.on_llm_response()
     async def record_response(self, event, resp):
-        """记录机器人回复到本地历史库。"""
+        """记录机器人回复，并独立结算立即唤醒状态。"""
         try:
-            if not self._cfg("local_history_enabled", True):
-                return
+            try:
+                wake_id = event.get_extra(_IMMEDIATE_WAKE_EXTRA)
+            except Exception:
+                wake_id = None
             umo = getattr(event, "unified_msg_origin", "")
             if callable(umo):
                 try:
@@ -3472,25 +3484,20 @@ class PrivateMemoryBridge(Star):
                 text = str(getattr(resp, "completion_text", "") or "")
             except Exception:
                 pass
-            try:
-                wake_id = event.get_extra(_IMMEDIATE_WAKE_EXTRA)
-                if wake_id and text.strip():
-                    self._immediate_wake_finish(str(wake_id), "model_replied", text)
-                elif wake_id:
-                    return
-            except Exception:
-                pass
+            if wake_id and text.strip():
+                # 立即唤醒状态结算不依赖本地历史开关；迟到回复不会改写已超时终态。
+                self._immediate_wake_finish(str(wake_id), "model_replied", text)
+            if not self._cfg("local_history_enabled", True):
+                return
             if text.strip():
-                try:
-                    if event.get_extra(_IMMEDIATE_WAKE_EXTRA):
-                        return
-                except Exception:
-                    pass
                 current_conv = await self._current_conversation_id(str(umo))
                 if current_conv:
                     await asyncio.get_running_loop().run_in_executor(
                         None, self._local_write, str(umo), current_conv, "assistant", text
                     )
+                    # 合成唤醒提示不是主人真实输入，不将该回合加入长期记忆候选。
+                    if wake_id:
+                        return
                     # v1.6.0：把这一轮对话放进长期记忆候选队列（纯本地写，不调用模型）
                     mem = getattr(self, "_memory", None)
                     if mem is not None and self._cfg("memory_extract_enabled", True):
