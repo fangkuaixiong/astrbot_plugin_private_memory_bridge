@@ -554,5 +554,22 @@ def run_all(base):
             pass
 
 
+
+    # 25. 关系图：日星（原始聊天按天聚合）与真实来源连线
+    import sqlite3 as _sq
+    conn8 = plugin._local_db(owner)
+    conn8.execute("INSERT INTO messages(conversation_id, role, text, ts) VALUES('conv-g','user','测试日星消息',strftime('%s','now'))")
+    conn8.commit()
+    g = mem.graph(owner)
+    check("关系图包含日星", g.get("ok") and any(n.get("kind") == "day" for n in g.get("nodes", [])),
+          str(len(g.get("nodes", []))))
+    check("关系图日星来自真实原始聊天", any(n.get("kind") == "day" and n.get("message_count", 0) >= 1 for n in g.get("nodes", [])))
+    check("来源日连线只来自 memory_sources", all(e.get("relation_type") != "source_day" or str(e.get("target_memory_id", "")).startswith("day:")
+                                               for e in g.get("edges", [])))
+    try:
+        conn8.close()
+    except Exception:
+        pass
+
 if __name__ == "__main__":
     sys.exit(main())

@@ -1245,7 +1245,63 @@ class MemoryManager:
                     ).fetchone()[0],
                 })
             edges = store.list_relations(conn, owner, limit=400)
-            return {"ok": True, "nodes": nodes, "edges": edges}
+
+            # 星历：原始聊天按本地日期聚合为「日星」，让星图不只是少数主题星。
+            # 日星与主题星之间的连线只来自 memory_sources.message_id 的真实来源，不虚构关系。
+            topic_ids = {int(t["id"]) for t in topics}
+            day_nodes = []
+            try:
+                day_rows = conn.execute(
+                    "SELECT strftime('%Y-%m-%d', ts, 'unixepoch', 'localtime') AS d, "
+                    "COUNT(*) AS n, "
+                    "SUM(CASE WHEN role='user' THEN 1 ELSE 0 END) AS u, "
+                    "SUM(CASE WHEN role='assistant' THEN 1 ELSE 0 END) AS a, "
+                    "MIN(ts) AS first_ts, MAX(ts) AS last_ts "
+                    "FROM messages WHERE ts>0 GROUP BY d ORDER BY d DESC LIMIT 180"
+                ).fetchall()
+            except Exception:
+                day_rows = []
+            for d, n, u, a, first_ts, last_ts in reversed(day_rows):
+                if not d:
+                    continue
+                day_nodes.append({
+                    "id": "day:" + str(d), "kind": "day", "date": str(d),
+                    "topic_key": "day_" + str(d), "name": str(d),
+                    "importance": 0.35, "confidence": 0.8,
+                    "updated_at": last_ts or 0, "source_count": int(n or 0),
+                    "message_count": int(n or 0), "user_count": int(u or 0),
+                    "assistant_count": int(a or 0), "first_ts": first_ts or 0,
+                })
+            day_edges = []
+            try:
+                link_rows = conn.execute(
+                    "SELECT DISTINCT ms.memory_id AS mid, "
+                    "strftime('%Y-%m-%d', m.ts, 'unixepoch', 'localtime') AS d "
+                    "FROM memory_sources ms JOIN messages m ON m.id = ms.message_id "
+                    "WHERE m.ts>0"
+                ).fetchall()
+            except Exception:
+                link_rows = []
+            seen_links = set()
+            for mid, d in link_rows:
+                try:
+                    mid = int(mid)
+                except (TypeError, ValueError):
+                    continue
+                if mid not in topic_ids or not d:
+                    continue
+                key = (mid, str(d))
+                if key in seen_links:
+                    continue
+                seen_links.add(key)
+                day_edges.append({
+                    "source_memory_id": mid, "target_memory_id": "day:" + str(d),
+                    "relation_type": "source_day", "confidence": 0.6,
+                })
+            nodes = nodes + day_nodes
+            edges = edges + day_edges
+            return {"ok": True, "nodes": nodes, "edges": edges,
+                    "day_count": len(day_nodes), "source_day_edges": len(day_edges)}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
         finally:

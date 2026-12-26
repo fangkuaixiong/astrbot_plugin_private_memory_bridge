@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""v1.6.13 WebUI 星图与设置工作台静态回归检查。"""
+"""v1.6.14 WebUI 星图与设置工作台静态回归检查。"""
 from html.parser import HTMLParser
 from pathlib import Path
 import re
@@ -33,7 +33,7 @@ arc_doc = Doc(); arc_doc.feed(archive_html)
 mem_ids = set(mem_doc.ids); arc_ids = set(arc_doc.ids)
 fails += not check("记忆中心 HTML 可解析且 ID 无重复", len(mem_doc.ids) == len(mem_ids))
 fails += not check("记忆中心六个页面容器完整", all(f"page-{x}" in mem_ids for x in ("overview", "topics", "search", "graph", "history", "settings")))
-fails += not check("记忆中心 JS 静态 DOM 依赖完整", set(re.findall(r'\$\([\"\']([^\"\']+)[\"\']\)', memory_js)) - {"workspaceOwner", "graphOpenTopic", "vhDetail", "vhShowChanges", "vhCopy", "vhRestore"} <= mem_ids)
+fails += not check("记忆中心 JS 静态 DOM 依赖完整", set(re.findall(r'\$\([\"\']([^\"\']+)[\"\']\)', memory_js)) - {"workspaceOwner", "graphOpenTopic", "graphOpenDaySearch", "vhDetail", "vhShowChanges", "vhCopy", "vhRestore"} <= mem_ids)
 fails += not check("关系图使用独立 Canvas 星图，不再是固定 SVG 环形图", "id=\"graphCanvas\"" in memory_html and "id=\"graphSvg\"" not in memory_html and "function drawGalaxy()" in memory_js)
 fails += not check("星图保留搜索、缩放、旋转、连线和重置交互", all(x in memory_html and x in memory_js for x in ("graphSearch", "graphZoomIn", "graphZoomOut", "graphToggleEdges", "graphReset")) and "pointerdown" in memory_js and "wheel" in memory_js)
 fails += not check("星图包含主题簇星云、星体标签和触屏双指缩放", "clusterGroups" in memory_js and "labelAllowed" in memory_js and "g.pinch" in memory_js and "g.pointers.size >= 2" in memory_js)
@@ -52,6 +52,9 @@ fails += not check("对话档案室所有既有功能锚点完整", archive_requ
 fails += not check("对话档案室清理二次确认语义保留", "是否删除插件自带的聊天记录？" in archive_html and ">确定删除<" in archive_html)
 fails += not check("对话档案室 JS 所需控件均存在", set(re.findall(r'\$\([\"\']([^\"\']+)[\"\']\)', archive_js)) <= arc_ids)
 fails += not check("两页都保留 AstrBot 页面桥接脚本", "AstrBotPluginView" in memory_js and "AstrBotPluginView" in archive_js)
+fails += not check("星图包含日星（原始聊天按天聚合）与来源连线", "graphDayCount" in memory_html and 'kind === "day"' in memory_js and "source_day" in (ROOT / "memory" / "manager.py").read_text(encoding="utf-8"))
+fails += not check("日星按月份着色并沿外圈时间环排布", "GALAXY_MONTH_COLORS" in memory_js and "isDay: true" in memory_js)
+fails += not check("日星详情可跳转探索按日期搜索", "renderDayStarDetail" in memory_js and "graphOpenDaySearch" in memory_js)
 
 print(f"SUMMARY fails={fails}")
 sys.exit(1 if fails else 0)

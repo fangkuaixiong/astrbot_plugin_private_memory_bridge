@@ -1,4 +1,4 @@
-// 记忆心 v1.6.13 · MEMORY COSMOS 记忆中心前端
+// 记忆心 v1.6.14 · MEMORY COSMOS 记忆中心前端
 const $ = (id) => document.getElementById(id);
 
 function getBridge() {
@@ -650,9 +650,12 @@ async function loadGraph() {
   selNodeId = null;
   const nodes = graphData.nodes;
   const edges = graphData.edges;
-  $("graphNodeCount").textContent = nodes.length.toLocaleString();
+  const dayNodes = nodes.filter((n) => n.kind === "day");
+  const topicNodes = nodes.filter((n) => n.kind !== "day");
+  $("graphNodeCount").textContent = topicNodes.length.toLocaleString();
+  $("graphDayCount").textContent = dayNodes.length.toLocaleString();
   $("graphEdgeCount").textContent = edges.length.toLocaleString();
-  $("graphClusterCount").textContent = galaxyComponents(nodes, edges).length.toLocaleString();
+  $("graphClusterCount").textContent = galaxyComponents(topicNodes, edges.filter((e) => !String(e.target_memory_id).startsWith("day:"))).length.toLocaleString();
   $("graphEmpty").hidden = nodes.length > 0;
   $("graphHint").textContent = nodes.length ? "拖动旋转 · 滚轮缩放 · 点击星体" : "等待第一条长期记忆被整理成星体";
   $("graphSide").innerHTML = `<div class="graph-side-empty"><span class="side-orbit">✦</span><div class="eyebrow">STAR INSPECTOR</div><h3>选择一颗星</h3><p>点击星图中的主题星体。这里会显示它的记忆内容、来源可信度、更新时间，以及与它相连的其他主题。</p><div class="side-tip">从一颗星出发，沿真实关联继续探索。</div></div>`;
@@ -703,7 +706,17 @@ const GALAXY_GEM_PALETTE = [
   "#a9ce32", "#708d20", "#d8e87d",
 ];
 
+const GALAXY_MONTH_COLORS = {
+  1: "#58a6ff", 2: "#35d0a1", 3: "#b0d847", 4: "#ffc247",
+  5: "#ff7b4f", 6: "#f15d76", 7: "#dd66c7", 8: "#ab78ff",
+  9: "#686cf2", 10: "#45c6dc", 11: "#168f8a", 12: "#cc4365",
+};
+
 function galaxyStarColor(node) {
+  if (node && node.kind === "day") {
+    const month = Number(String(node.date || "").slice(5, 7));
+    return GALAXY_MONTH_COLORS[month] || "#35c7ad";
+  }
   const key = String(node.topic_key || node.id || "");
   let h = 2166136261;
   for (let i = 0; i < key.length; i++) h = Math.imul(h ^ key.charCodeAt(i), 16777619) >>> 0;
@@ -740,7 +753,6 @@ let galaxyTimeRange = { min: 0, max: 0 };
 function createGalaxyLayout() {
   const nodes = graphData.nodes || [];
   const edges = graphData.edges || [];
-  const groups = galaxyComponents(nodes, edges);
   const degree = new Map(nodes.map((n) => [String(n.id), 0]));
   edges.forEach((e) => {
     const a = String(e.source_memory_id), b = String(e.target_memory_id);
@@ -750,11 +762,15 @@ function createGalaxyLayout() {
   const times = nodes.map((n) => Number(n.updated_at) || 0).filter((t) => t > 0).sort((a, b) => a - b);
   galaxyTimeRange = { min: times[0] || 0, max: times[times.length - 1] || 0 };
 
+  const topicNodes = nodes.filter((n) => n.kind !== "day");
+  const dayNodes = nodes.filter((n) => n.kind === "day")
+    .sort((a, b) => String(a.date || "").localeCompare(String(b.date || "")));
+  const topicGroups = galaxyComponents(topicNodes, edges.filter((e) => !String(e.target_memory_id).startsWith("day:")));
   const result = new Map();
   const golden = Math.PI * (3 - Math.sqrt(5));
-  groups.forEach((group, gi) => {
+  topicGroups.forEach((group, gi) => {
     // Connected components form real star clusters; isolated topics remain visible as lone stars.
-    const outerR = groups.length <= 1 ? 0 : 0.08 + Math.sqrt((gi + 0.5) / groups.length) * 0.38;
+    const outerR = topicGroups.length <= 1 ? 0 : 0.08 + Math.sqrt((gi + 0.5) / topicGroups.length) * 0.38;
     const outerA = gi * golden + hashFloat(group[0]?.topic_key) * 0.7;
     const cx = Math.cos(outerA) * outerR;
     const cz = Math.sin(outerA) * outerR * 0.72;
@@ -778,7 +794,32 @@ function createGalaxyLayout() {
       });
     });
   });
-  return { stars: [...result.values()], groups };
+
+  // 星历：日星沿外圈时间环排布，越近的日期越靠前；月份色相区分。
+  if (dayNodes.length) {
+    const ring = 0.62 + Math.min(0.16, dayNodes.length * 0.004);
+    dayNodes.forEach((n, di) => {
+      const t = dayNodes.length === 1 ? 0.5 : di / (dayNodes.length - 1);
+      const angle = -Math.PI * 0.95 + t * Math.PI * 1.9;
+      const wobble = (hashFloat(String(n.id) + "y") - 0.5) * 0.10;
+      const count = Math.max(1, Number(n.message_count) || Number(n.source_count) || 1);
+      result.set(String(n.id), {
+        node: n,
+        x: Math.cos(angle) * ring,
+        y: wobble,
+        z: Math.sin(angle) * ring,
+        degree: edges.filter((e) => String(e.target_memory_id) === String(n.id)).length,
+        cluster: topicGroups.length,
+        color: galaxyStarColor(n),
+        size: 2.2 + Math.min(3.2, Math.log2(count + 1) * 0.9),
+        seed: hashFloat(String(n.id) + "day"),
+        recency: 0.6,
+        isDay: true,
+      });
+    });
+  }
+  const groups = topicGroups.concat(dayNodes.length ? [dayNodes] : []);
+  return { stars: [...result.values()], groups, topicGroups };
 }
 
 function renderGraph() {
@@ -861,7 +902,9 @@ function bindGalaxyCanvas(g) {
         tip.hidden = false;
         tip.style.left = Math.min(g.width - 220, Math.max(10, p.x + 14)) + "px";
         tip.style.top = Math.min(g.height - 60, Math.max(66, p.y - 8)) + "px";
-        tip.innerHTML = `<b>${esc(hit.node.name || hit.node.topic_key)}</b><span>重要度 ${pct(hit.node.importance)}% · ${hit.degree} 条关联</span>`;
+        tip.innerHTML = hit.node.kind === "day"
+          ? `<b>${esc(hit.node.date)}</b><span>${Number(hit.node.message_count || 0)} 条原始聊天 · ${hit.degree} 个关联主题</span>`
+          : `<b>${esc(hit.node.name || hit.node.topic_key)}</b><span>重要度 ${pct(hit.node.importance)}% · ${hit.degree} 条关联</span>`;
       } else tip.hidden = true;
       g.needsDraw = true;
     }
@@ -877,7 +920,7 @@ function bindGalaxyCanvas(g) {
       canvas.classList.remove("dragging");
       if (!wasDrag && start) {
         const hit = hitGalaxyStar(p.x, p.y);
-        if (hit) selectGraphNode(Number(hit.node.id));
+        if (hit) selectGraphNode(hit.node.id);
       }
     }
     g.needsDraw = true;
@@ -986,6 +1029,7 @@ function drawGalaxy() {
   });
   c.save(); c.globalCompositeOperation = "screen";
   clusterGroups.forEach((items) => {
+    if (items.length && items.every((s) => s.isDay)) return;
     const cx = items.reduce((sum, s) => sum + s.screen.x, 0) / items.length;
     const cy = items.reduce((sum, s) => sum + s.screen.y, 0) / items.length;
     const spread = items.reduce((max, s) => Math.max(max, Math.hypot(s.screen.x-cx, s.screen.y-cy)), 0);
@@ -1007,7 +1051,7 @@ function drawGalaxy() {
     });
   }
   const query = g.query;
-  const match = (s) => !query || (String(s.node.name || "") + " " + String(s.node.topic_key || "")).toLocaleLowerCase().includes(query);
+  const match = (s) => !query || (String(s.node.name || "") + " " + String(s.node.topic_key || "") + " " + String(s.node.date || "")).toLocaleLowerCase().includes(query);
 
   // 星座底纹：同一星群内按几何最近邻连淡线，纯氛围，不冒充真实关联；
   // 真实关系由下方 memory_relations 的独立曲线绘制，二者线型和透明度明显不同。
@@ -1032,10 +1076,28 @@ function drawGalaxy() {
     c.restore();
   }
 
+  // 日星—主题星来源连线：来自 memory_sources 的真实 message_id 归属，用虚线表示，与主题间关联区分。
+  if (g.showEdges) {
+    c.save();
+    c.setLineDash([3, 4]);
+    (graphData.edges || []).forEach((e) => {
+      if (!String(e.target_memory_id).startsWith("day:")) return;
+      const a = projected.get(String(e.source_memory_id)), b = projected.get(String(e.target_memory_id));
+      if (!a || !b) return;
+      const focused = !focusNeighbors || focusNeighbors.has(String(a.node.id)) || focusNeighbors.has(String(b.node.id));
+      c.globalAlpha = focusNeighbors ? (focused ? .42 : .04) : .10;
+      c.strokeStyle = "#f0b26b";
+      c.lineWidth = focused ? .9 : .5;
+      c.beginPath(); c.moveTo(a.screen.x, a.screen.y); c.lineTo(b.screen.x, b.screen.y); c.stroke();
+    });
+    c.setLineDash([]);
+    c.restore();
+  }
+
   // Only persisted memory_relations are rendered as lines: no decorative line is presented as a fact.
   if (g.showEdges) {
     c.save();
-    (graphData.edges || []).forEach((e) => {
+    (graphData.edges || []).filter((e) => !String(e.target_memory_id).startsWith("day:")).forEach((e) => {
       const a = projected.get(String(e.source_memory_id)), b = projected.get(String(e.target_memory_id));
       if (!a || !b) return;
       const focused = !focusNeighbors || focusNeighbors.has(String(a.node.id)) && focusNeighbors.has(String(b.node.id));
@@ -1080,7 +1142,7 @@ function drawGalaxy() {
       c.globalAlpha = dim * .6; c.strokeStyle = s.color; c.lineWidth = .7;
       c.beginPath(); c.moveTo(p.x-r*2.3,p.y); c.lineTo(p.x+r*2.3,p.y); c.moveTo(p.x,p.y-r*2.3); c.lineTo(p.x,p.y+r*2.3); c.stroke();
     }
-    const labelAllowed = g.stars.length <= 22 || selected || hovered || (g.zoom > 1.08 && searched);
+    const labelAllowed = s.isDay ? (selected || hovered || g.zoom > 1.25) : (g.stars.length <= 22 || selected || hovered || (g.zoom > 1.08 && searched));
     if (labelAllowed && (searched || selected || hovered)) {
       const title = String(s.node.name || s.node.topic_key || "未命名主题");
       const label = title.length > 15 ? title.slice(0,14)+"…" : title;
@@ -1153,12 +1215,13 @@ function stopGalaxy() {
 function selectGraphNode(id) {
   selNodeId = id;
   if (galaxyState) { galaxyState.selectedId = String(id); galaxyState.needsDraw = true; }
-  const n = (graphData.nodes || []).find((x) => Number(x.id) === Number(id));
+  const n = (graphData.nodes || []).find((x) => String(x.id) === String(id));
+  if (n && n.kind === "day") { renderDayStarDetail(n); return; }
   if (!n) return;
-  const rel = (graphData.edges || []).filter((e) => Number(e.source_memory_id) === Number(id) || Number(e.target_memory_id) === Number(id));
+  const rel = (graphData.edges || []).filter((e) => String(e.source_memory_id) === String(id) || String(e.target_memory_id) === String(id));
   const relHtml = rel.length ? rel.map((e) => {
-    const otherId = Number(e.source_memory_id) === Number(id) ? e.target_memory_id : e.source_memory_id;
-    const other = Number(e.source_memory_id) === Number(id) ? (e.target_name || e.target_key || ("#" + e.target_memory_id)) : (e.source_name || e.source_key || ("#" + e.source_memory_id));
+    const otherId = String(e.source_memory_id) === String(id) ? e.target_memory_id : e.source_memory_id;
+    const other = String(e.source_memory_id) === String(id) ? (e.target_name || e.target_key || ("#" + e.target_memory_id)) : (e.source_name || e.source_key || ("#" + e.source_memory_id));
     return `<div class="list-item"><a href="javascript:void(0)" data-gnode="${Number(otherId)}">${esc(other)}</a><span class="muted"> · ${esc(e.relation_type || "相关")} · 可信 ${pct(e.confidence)}%</span></div>`;
   }).join("") : "<div class='muted'>这颗星目前还没有已记录的关联。</div>";
   $("graphSide").innerHTML = `
@@ -1173,6 +1236,32 @@ function selectGraphNode(id) {
     <button class="btn primary graph-node-open" id="graphOpenTopic" type="button">打开完整记忆档案　→</button>`;
   $("graphSide").querySelectorAll("[data-gnode]").forEach((a) => a.addEventListener("click", () => selectGraphNode(Number(a.dataset.gnode))));
   $("graphOpenTopic").addEventListener("click", () => openTopicModal(id));
+}
+
+function renderDayStarDetail(n) {
+  const rel = (graphData.edges || []).filter((e) => String(e.target_memory_id) === String(n.id));
+  const relHtml = rel.length ? rel.map((e) => {
+    const topic = (graphData.nodes || []).find((x) => Number(x.id) === Number(e.source_memory_id));
+    const label = topic ? (topic.name || topic.topic_key) : ("#" + e.source_memory_id);
+    return `<div class="list-item"><a href="javascript:void(0)" data-gnode="${Number(e.source_memory_id)}">${esc(label)}</a><span class="muted"> · 当天来源 · 可信 ${pct(e.confidence)}%</span></div>`;
+  }).join("") : "<div class='muted'>这一天还没有被整理成主题记忆，原始聊天仍保留在记忆库中。</div>";
+  $("graphSide").innerHTML = `
+    <div class="graph-node-hero"><div class="node-kicker">DAY RECORD / ${esc(n.date)}</div><h3>${esc(n.date)}</h3><code>原始聊天日星</code></div>
+    <div class="graph-node-stats">
+      <div class="graph-node-stat"><b>${Number(n.message_count || 0)}</b><span>当天消息</span></div>
+      <div class="graph-node-stat"><b>${Number(n.user_count || 0)}</b><span>主人发言</span></div>
+      <div class="graph-node-stat"><b>${Number(n.assistant_count || 0)}</b><span>角色回复</span></div>
+      <div class="graph-node-stat"><b>${rel.length}</b><span>关联主题</span></div>
+    </div>
+    <div class="graph-node-relations"><div class="eyebrow" style="margin:7px 0 4px">SOURCE MEMORY</div>${relHtml}
+      <div class="list-item"><span class="muted">这一天在「探索」里可按日期搜索原文</span></div></div>
+    <button class="btn primary graph-node-open" id="graphOpenDaySearch" type="button">去探索里查这一天　→</button>`;
+  $("graphSide").querySelectorAll("[data-gnode]").forEach((a) => a.addEventListener("click", () => selectGraphNode(Number(a.dataset.gnode))));
+  $("graphOpenDaySearch").addEventListener("click", () => {
+    switchPage("search");
+    $("searchQ").value = n.date || "";
+    doSearch();
+  });
 }
 
 // ---------------- 历史（版本列表 + 差异视图） ----------------
