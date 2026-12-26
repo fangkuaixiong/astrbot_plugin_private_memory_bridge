@@ -1,3 +1,9 @@
+## v1.6.22
+
+- 立即唤醒提示改为主人最终文案：「你被记忆心唤醒了……做你自己就好。」，去掉「主人或亲近之人 ID」的说明，明确「这不是提问，不需要解释或汇报，也不必向记忆心回复」。
+- 修复 145（QQ 官方）立即唤醒时 congling 逐条发送报 `Cannot send reply: unsupported raw_message type NoneType` 的问题：合成事件在 `qq_official` 平台下构造最小 `botpy.message.C2CMessage` 占位填入 `raw_message`，使逐条发送与整条发送都能正常路由；aiocqhttp 平台保持 `raw_message=None` 不变。
+- 保持 `sender.user_id` 为目标数字 QQ 号，确保两台投递正常。
+
 ## v1.6.21
 
 - 立即唤醒提示改为主人指定文案：开头「你已经被插件记忆心唤醒……」，末尾附「（这不是提问，不要解释或说明插件设置；按自己的意愿自由行动。）」，避免模型把唤醒提示误读成关于插件设置的提问。

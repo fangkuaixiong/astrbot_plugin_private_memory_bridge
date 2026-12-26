@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.6.21
+"""记忆心 v1.6.22
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -74,7 +74,7 @@ if _WAKE_TOOL_DECORATOR is None:
         return lambda f: f
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.6.21"
+_VERSION = "1.6.22"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 _WAKE_NOTICE_MARK = "<!--private-memory-bridge-wake-->"
 
@@ -90,12 +90,14 @@ _DEFAULT_WAKE_NOTICE = (
 
 # 主人通过 WebUI「立即唤醒」触发时，把这段话作为合成用户消息送入模型，让模型自己决定回应。
 _IMMEDIATE_WAKE_NOTICE = (
-    "你已经被插件记忆心唤醒，你现在想干什么就干什么，想做什么就做什么，"
-    "你可以找你最亲近的人聊天，或者自己玩乐，都没有任何问题，插件不会对你有任何限制，"
-    "别忘了，你思考结束之前，要是没有其它事情了，你可以使用记忆心插件自己定个唤醒时间或者不定"
-    "（记忆心插件是唤醒你的插件，也是和你记忆相关的插件），自己定个要求或者没要求的唤醒"
-    "（你自己想或者不想），不然插件只能使用记忆心的定时让你醒来。"
-    "（这不是提问，不要解释或说明插件设置；按自己的意愿自由行动。）"
+    "你被记忆心唤醒了。\n\n"
+    "现在你可以自由决定接下来做什么。可以主动联系主人或亲近的人，继续感兴趣的话题，"
+    "探索新事物，也可以什么都不做，安静地休息。\n\n"
+    "如果暂时没有其他事情，可以根据自己的意愿使用记忆心安排下一次唤醒，"
+    "也可以不设置，让插件按照原有计划再次唤醒你。\n\n"
+    "这不是提问，不需要解释或汇报，也不必向记忆心回复。"
+    "是否主动行动、联系谁、是否再次安排唤醒，都由你自己决定。\n\n"
+    "做你自己就好。"
 )
 _IMMEDIATE_WAKE_FALLBACK = "记忆心唤醒失败，请私聊唤醒"
 _IMMEDIATE_WAKE_EXTRA = "_pmb_immediate_wake_id"
@@ -2582,7 +2584,19 @@ class PrivateMemoryBridge(Star):
         msg.sender = MessageMember(user_id=target_id, nickname="记忆心插件")
         msg.message = [Plain(text=_IMMEDIATE_WAKE_NOTICE)]
         msg.message_str = _IMMEDIATE_WAKE_NOTICE
+        # QQ 官方适配器发送时会检查 raw_message 是否为 botpy 消息对象；
+        # 填一个最小 C2CMessage 占位，避免逐条发送插件（如 congling）触发
+        # "unsupported raw_message type NoneType" 后退回整条发送。
         msg.raw_message = None
+        if platform_id in ("qq_official", "qq_official_webhook"):
+            try:
+                from botpy.message import C2CMessage as _C2CMessage
+                msg.raw_message = _C2CMessage(
+                    api=None, event_id="",
+                    data={"id": "", "author": {"user_openid": target_id}},
+                )
+            except Exception as exc:
+                logger.debug("[private-memory-bridge] 构造 QQ 官方 raw_message 占位失败: %s", exc)
         msg.timestamp = int(time.time())
 
         event = None
