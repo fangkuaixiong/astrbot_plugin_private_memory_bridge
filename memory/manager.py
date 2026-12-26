@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""MemoryManager：记忆心 v1.6.28 长期记忆的总入口。
+"""MemoryManager：记忆心 v1.6.30 长期记忆的总入口。
 
 职责：
 - 收集聊天轮次候选（不调用模型，不阻塞聊天）
@@ -14,9 +14,12 @@ organize / reorganize_topic 是 async，内部用 run_in_executor 做 DB 读写�
 """
 
 import asyncio
+import hashlib
+import inspect
 import json
 import os
 import sqlite3
+import sys
 import threading
 import time
 
@@ -71,15 +74,36 @@ class MemoryManager:
     def __init__(self, plugin):
         self.plugin = plugin
         self._organize_lock = asyncio.Lock()
+        self._semantic_index_lock = asyncio.Lock()
+        self._semantic_tasks = set()
+        self._shutting_down = False
         self._last_tick_error = ""
 
     # ---------------- 基础工具 ----------------
+
+    async def shutdown(self):
+        """停止插件时取消语义索引任务，避免卸载后继续触碰用户数据库。"""
+        self._shutting_down = True
+        tasks = list(self._semantic_tasks)
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._semantic_tasks.clear()
 
     def _cfg(self, key, default=None):
         try:
             return self.plugin._cfg(key, default)
         except Exception:
             return default
+
+    def _cfg_int(self, key, default, minimum, maximum):
+        try:
+            value = int(self._cfg(key, default))
+        except (TypeError, ValueError):
+            value = int(default)
+        return max(int(minimum), min(int(maximum), value))
 
     def _log(self, level, msg, *args):
         try:
@@ -667,6 +691,316 @@ class MemoryManager:
             self._log("info", "[private-memory-bridge] 记忆整理完成: %s", result)
             return result
 
+    # ---------------- 可选语义检索 ----------------
+
+    async def _get_embedding_provider(self):
+        """按配置获取 AstrBot 原生 EmbeddingProvider；不存在时不影响本地 FTS。"""
+        provider_id = str(self._cfg("memory_embedding_provider_id", "") or "").strip()
+        if not provider_id:
+            return "", "", None
+        ctx = getattr(self.plugin, "context", None)
+        if ctx is None:
+            return provider_id, "", None
+        provider = None
+        # Prefer the public Context resolver; the manager resolver is retained
+        # only as a compatibility fallback for older AstrBot builds.
+        for manager in (ctx, getattr(ctx, "provider_manager", None)):
+            getter = getattr(manager, "get_provider_by_id", None) if manager else None
+            if not callable(getter):
+                continue
+            try:
+                candidate = getter(provider_id)
+                provider = await candidate if inspect.isawaitable(candidate) else candidate
+            except Exception:
+                provider = None
+            if provider is not None:
+                break
+        if provider is None or not callable(getattr(provider, "get_embedding", None)):
+            return provider_id, "", None
+        try:
+            dim_getter = getattr(provider, "get_dim", None)
+            dimension = int(dim_getter()) if callable(dim_getter) else 0
+        except Exception:
+            dimension = 0
+        if dimension < 1 or dimension > 8192:
+            # get_dim 某些 provider 可能尚未报告维度；允许首次 query 通过向量长度推断。
+            dimension = 0
+        config = getattr(provider, "provider_config", None)
+        if not isinstance(config, dict):
+            config = {}
+        model = str(config.get("model") or getattr(provider, "model", "") or "")
+        source_type = str(config.get("type") or provider.__class__.__module__)
+        fingerprint_raw = "%s|%s|%s|%s" % (
+            provider_id, source_type, model, dimension or "auto",
+        )
+        fingerprint = hashlib.sha256(fingerprint_raw.encode("utf-8", "replace")).hexdigest()[:32]
+        return provider_id, fingerprint, provider
+
+    @staticmethod
+    def _valid_embedding(raw, expected_dim=0):
+        try:
+            if not isinstance(raw, (list, tuple)) or not raw or len(raw) > 8192:
+                return None
+            vec = [float(x) for x in raw]
+            if expected_dim and len(vec) != expected_dim:
+                return None
+            if any(not (x == x and abs(x) != float("inf")) for x in vec):
+                return None
+            if sum(x * x for x in vec) <= 1e-20:
+                return None
+            return vec
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    def _semantic_missing_batch(self, owner, provider_id, fingerprint, limit):
+        conn = None
+        try:
+            conn = self._db(owner)
+            if conn is None:
+                return []
+            topics = store.list_topics(conn, owner, statuses=("active",), limit=5000)
+            existing = {
+                int(row["topic_id"]): row
+                for row in store.list_embedding_records(conn, owner, provider_id, fingerprint)
+            }
+            out = []
+            for topic in topics:
+                tid = int(topic.get("id") or 0)
+                if not tid:
+                    continue
+                digest = store.topic_content_hash(topic)
+                old = existing.get(tid)
+                if old and old.get("content_hash") == digest:
+                    continue
+                text = " ".join([
+                    str(topic.get("topic_name") or ""),
+                    str(topic.get("summary") or ""),
+                    str(topic.get("content") or ""),
+                ]).strip()[:1800]
+                if text:
+                    out.append((tid, digest, text))
+                if len(out) >= max(1, min(64, int(limit))):
+                    break
+            return out
+        except Exception as exc:
+            self._log("debug", "[private-memory-bridge] 读取语义索引待处理主题失败: %s", exc)
+            return []
+        finally:
+            self._close(conn)
+
+    def _save_semantic_batch(self, owner, provider_id, fingerprint, items):
+        if self._shutting_down:
+            return 0
+        conn = None
+        saved = 0
+        try:
+            conn = self._db(owner)
+            if conn is None:
+                return 0
+            for tid, digest, vector in items:
+                if self._shutting_down:
+                    conn.rollback()
+                    return 0
+                topic = store.get_topic(conn, owner, topic_id=tid)
+                if not topic or topic.get("status") != "active":
+                    continue
+                if store.topic_content_hash(topic) != digest:
+                    # 主题在 Embedding 请求期间已经变化，不保存过期向量。
+                    continue
+                store.upsert_embedding(
+                    conn, owner, tid, provider_id, fingerprint, len(vector),
+                    digest, vector,
+                )
+                saved += 1
+            if self._shutting_down:
+                conn.rollback()
+                return 0
+            conn.commit()
+            return saved
+        except Exception as exc:
+            try:
+                if conn is not None:
+                    conn.rollback()
+            except Exception:
+                pass
+            self._log("debug", "[private-memory-bridge] 写入语义索引失败: %s", exc)
+            return 0
+        finally:
+            self._close(conn)
+
+    async def _call_embedding_method(self, method, *args):
+        """兼容 AstrBot EmbeddingProvider 的同步/异步实现，避免同步网络调用阻塞事件循环。"""
+        if inspect.iscoroutinefunction(method):
+            return await method(*args)
+        result = await asyncio.get_running_loop().run_in_executor(
+            None, lambda: method(*args)
+        )
+        if inspect.isawaitable(result):
+            return await result
+        return result
+
+    async def _index_semantic_topics(self, owner, provider_id, fingerprint, provider):
+        """惰性增量建索引；每次最多处理少量主题，不阻塞聊天主流程。"""
+        if self._shutting_down or not provider or not self._cfg("memory_semantic_enabled", False):
+            return 0
+        if self._semantic_index_lock.locked():
+            return 0
+        async with self._semantic_index_lock:
+            if self._shutting_down:
+                return 0
+            try:
+                batch_size = max(1, min(32, int(self._cfg("memory_semantic_backfill_batch", 8))))
+                missing = await asyncio.get_running_loop().run_in_executor(
+                    None, self._semantic_missing_batch,
+                    owner, provider_id, fingerprint, batch_size,
+                )
+                if not missing:
+                    return 0
+                texts = [item[2] for item in missing]
+                timeout = max(0.5, min(15.0, float(self._cfg("memory_semantic_timeout", 2.5))))
+                vectors = None
+                batch_method = getattr(provider, "get_embeddings", None)
+                if callable(batch_method):
+                    vectors = await asyncio.wait_for(self._call_embedding_method(batch_method, texts), timeout=timeout)
+                else:
+                    semaphore = asyncio.Semaphore(2)
+                    async def one(text):
+                        async with semaphore:
+                            return await asyncio.wait_for(self._call_embedding_method(provider.get_embedding, text), timeout=timeout)
+                    vectors = await asyncio.gather(*(one(text) for text in texts))
+                if not isinstance(vectors, (list, tuple)) or len(vectors) != len(missing):
+                    return 0
+                try:
+                    provider_dim = int(provider.get_dim()) if callable(getattr(provider, "get_dim", None)) else 0
+                except Exception:
+                    provider_dim = 0
+                valid = []
+                for (tid, digest, _text), raw in zip(missing, vectors):
+                    vector = self._valid_embedding(raw, provider_dim)
+                    if vector is None:
+                        continue
+                    valid.append((tid, digest, vector))
+                if not valid or self._shutting_down:
+                    return 0
+                return await asyncio.get_running_loop().run_in_executor(
+                    None, self._save_semantic_batch,
+                    owner, provider_id, fingerprint, valid,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._log("debug", "[private-memory-bridge] 语义索引暂不可用，保留本地检索: %s", exc)
+                return 0
+
+    async def retrieve_for_injection_async(self, owner, query):
+        """聊天主钩子使用的异步入口：Embedding 失败/超时自动退回 FTS5。"""
+        if self._shutting_down:
+            return "", []
+        if not self._cfg("memory_semantic_enabled", False):
+            return await asyncio.get_running_loop().run_in_executor(
+                None, self.retrieve_for_injection, owner, query
+            )
+        try:
+            provider_id, fingerprint, provider = await self._get_embedding_provider()
+        except Exception as exc:
+            self._log("debug", "[private-memory-bridge] 获取 Embedding Provider 失败，回退本地检索: %s", exc)
+            provider_id, fingerprint, provider = "", "", None
+        if provider is None:
+            return await asyncio.get_running_loop().run_in_executor(
+                None, self.retrieve_for_injection, owner, query
+            )
+        try:
+            timeout = max(0.5, min(15.0, float(self._cfg("memory_semantic_timeout", 2.5))))
+            raw = await asyncio.wait_for(self._call_embedding_method(provider.get_embedding, str(query)[:1200]), timeout=timeout)
+            try:
+                expected_dim = int(provider.get_dim())
+            except Exception:
+                expected_dim = 0
+            query_vector = self._valid_embedding(raw, expected_dim)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._log("debug", "[private-memory-bridge] 查询 Embedding 失败，回退本地检索: %s", exc)
+            query_vector = None
+        if query_vector is None:
+            return await asyncio.get_running_loop().run_in_executor(
+                None, self.retrieve_for_injection, owner, query
+            )
+        # 首轮不等待建库：先用现有索引召回，后台逐批补齐旧主题向量。
+        task = asyncio.create_task(
+            self._index_semantic_topics(owner, provider_id, fingerprint, provider)
+        )
+        self._semantic_tasks.add(task)
+        task.add_done_callback(self._semantic_tasks.discard)
+        return await asyncio.get_running_loop().run_in_executor(
+            None, self._retrieve_for_injection_sync, owner, query,
+            query_vector, provider_id, fingerprint,
+        )
+
+    def _retrieve_for_injection_sync(self, owner, query, query_vector=None,
+                                     provider_id="", model_fingerprint=""):
+        if not owner or not str(query or "").strip() or not self._cfg("memory_inject_enabled", True):
+            return "", []
+        try:
+            top_k = max(1, min(10, int(self._cfg("memory_inject_top_k", 4))))
+            max_chars = max(200, min(4000, int(self._cfg("memory_inject_max_chars", 800))))
+            min_score = max(0.0, min(1.0, float(self._cfg("memory_min_score", 0.15))))
+        except (TypeError, ValueError):
+            top_k, max_chars, min_score = 4, 800, 0.15
+        conn = None
+        try:
+            conn = self._db(owner)
+            if conn is None:
+                return "", []
+            hits = retriever.retrieve(
+                conn, owner, query, top_k=top_k, max_chars=max_chars,
+                min_score=min_score, query_vector=query_vector,
+                provider_id=provider_id, model_fingerprint=model_fingerprint,
+                related_enabled=bool(self._cfg("memory_relation_recall_enabled", True)),
+                related_limit=self._cfg_int("memory_relation_limit", 3, 1, 8),
+                time_aware=bool(self._cfg("memory_time_aware_enabled", True)),
+            )
+            if not hits:
+                return "", []
+            self._note_retrieval(conn, owner, hits)
+            conn.commit()
+            return retriever.format_injection(hits), [
+                {"id": h["id"], "topic_key": h["topic_key"], "topic_name": h["topic_name"],
+                 "score": h["score"], "semantic_score": h.get("semantic_score", 0),
+                 "temporal_score": h.get("temporal_score", 0), "related": h.get("related", False)}
+                for h in hits
+            ]
+        except Exception as exc:
+            self._log("debug", "[private-memory-bridge] 混合记忆检索失败，回退本地: %s", exc)
+            # A malformed or stale vector record must never break local retrieval.
+            try:
+                if conn is not None:
+                    conn.rollback()
+            except Exception:
+                pass
+            try:
+                if conn is not None:
+                    hits = retriever.retrieve(
+                        conn, owner, query, top_k=top_k, max_chars=max_chars,
+                        min_score=min_score, query_vector=None,
+                        related_enabled=bool(self._cfg("memory_relation_recall_enabled", True)),
+                        related_limit=self._cfg_int("memory_relation_limit", 3, 1, 8),
+                        time_aware=bool(self._cfg("memory_time_aware_enabled", True)),
+                    )
+                    if hits:
+                        return retriever.format_injection(hits), [
+                            {"id": h["id"], "topic_key": h["topic_key"], "topic_name": h["topic_name"],
+                             "score": h["score"], "semantic_score": 0,
+                             "temporal_score": h.get("temporal_score", 0), "related": h.get("related", False)}
+                            for h in hits
+                        ]
+            except Exception:
+                pass
+            return "", []
+        finally:
+            self._close(conn)
+
+
     # ---------------- 后台循环支持 ----------------
 
     def _pending_owners(self):
@@ -687,11 +1021,16 @@ class MemoryManager:
             try:
                 conn = sqlite3.connect(path, timeout=3)
                 conn.execute("PRAGMA busy_timeout=3000")
-                rows = conn.execute(
+                pending_rows = conn.execute(
                     "SELECT owner_umo, COUNT(*) FROM memory_candidates WHERE status='pending' "
                     "GROUP BY owner_umo"
                 ).fetchall()
-                for owner, cnt in rows:
+                owner_counts = {str(owner): int(cnt or 0) for owner, cnt in pending_rows}
+                for (owner,) in conn.execute(
+                    "SELECT DISTINCT owner_umo FROM memory_topics WHERE status='active'"
+                ).fetchall():
+                    owner_counts.setdefault(str(owner), 0)
+                for owner, cnt in owner_counts.items():
                     last = store.get_meta(conn, owner, "last_organize", "0")
                     try:
                         last_ts = float(last or 0)
@@ -709,8 +1048,10 @@ class MemoryManager:
         return out
 
     async def organize_tick(self):
-        """后台定时检查：达到条数阈值或距上次整理超过间隔就整理一批。"""
-        if not self._cfg("memory_organize_enabled", True):
+        """后台维护：语义索引和长期记忆整理。"""
+        organize_enabled = bool(self._cfg("memory_organize_enabled", True))
+        semantic_enabled = bool(self._cfg("memory_semantic_enabled", False))
+        if not (organize_enabled or semantic_enabled):
             return None
         try:
             min_c = max(1, min(200, int(self._cfg("memory_organize_min_candidates", 20))))
@@ -726,8 +1067,15 @@ class MemoryManager:
         now = time.time()
         last_result = None
         for owner, pending, last_ts in owners:
-            if self._organize_lock.locked():
-                break
+            if semantic_enabled:
+                try:
+                    provider_id, fingerprint, provider = await self._get_embedding_provider()
+                    if provider is not None:
+                        await self._index_semantic_topics(owner, provider_id, fingerprint, provider)
+                except Exception as exc:
+                    self._log("debug", "[private-memory-bridge] 语义索引 tick 异常: %s", exc)
+            if not organize_enabled or self._organize_lock.locked():
+                continue
             due = pending >= min_c
             if not due and pending > 0 and interval_min > 0 and (now - float(last_ts or 0)) >= interval_min * 60:
                 due = True
@@ -738,7 +1086,7 @@ class MemoryManager:
             except Exception as exc:
                 self._last_tick_error = str(exc)
                 self._log("debug", "[private-memory-bridge] 后台整理异常: %s", exc)
-            break  # 每轮 tick 最多整理一个用户的一批，避免占满弱机
+            break
         return last_result
 
     # ---------------- 检索与注入 ----------------
@@ -760,8 +1108,12 @@ class MemoryManager:
             conn = self._db(owner)
             if conn is None:
                 return "", []
-            hits = retriever.retrieve(conn, owner, query, top_k=top_k, max_chars=max_chars,
-                                      min_score=min_score)
+            hits = retriever.retrieve(
+                conn, owner, query, top_k=top_k, max_chars=max_chars, min_score=min_score,
+                related_enabled=bool(self._cfg("memory_relation_recall_enabled", True)),
+                related_limit=self._cfg_int("memory_relation_limit", 3, 1, 8),
+                time_aware=bool(self._cfg("memory_time_aware_enabled", True)),
+            )
             if not hits:
                 return "", []
             self._note_retrieval(conn, owner, hits)
@@ -1582,7 +1934,7 @@ class MemoryManager:
             if conn is None:
                 return {"ok": False, "error": "无法打开本地记忆库"}
             topics = store.list_topics(conn, owner, statuses=("active", "archived", "deleted"), limit=1000)
-            data = {"version": "1.6.28", "owner_umo": str(owner), "exported_at": store.now_ts(),
+            data = {"version": "1.6.30", "owner_umo": str(owner), "exported_at": store.now_ts(),
                     "topics": []}
             for t in topics:
                 mid = int(t["id"])

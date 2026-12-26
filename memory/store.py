@@ -148,13 +148,34 @@ _SCHEMA_STATEMENTS = [
         value TEXT NOT NULL DEFAULT '',
         PRIMARY KEY(owner_umo, key)
     )""",
+    """CREATE TABLE IF NOT EXISTS memory_embeddings (
+        topic_id INTEGER PRIMARY KEY,
+        owner_umo TEXT NOT NULL,
+        provider_id TEXT NOT NULL,
+        model_fingerprint TEXT NOT NULL,
+        dimension INTEGER NOT NULL,
+        content_hash TEXT NOT NULL,
+        vector_json TEXT NOT NULL,
+        indexed_at INTEGER NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS memory_companion_sync (
+        topic_id INTEGER PRIMARY KEY,
+        owner_umo TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
+        memory_id TEXT NOT NULL DEFAULT '',
+        synced_at INTEGER NOT NULL,
+        last_error TEXT NOT NULL DEFAULT ''
+    )""",
     "CREATE INDEX IF NOT EXISTS idx_mem_topics_owner_status ON memory_topics(owner_umo, status)",
     "CREATE INDEX IF NOT EXISTS idx_mem_topics_owner_updated ON memory_topics(owner_umo, updated_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_mem_sources_mem ON memory_sources(memory_id)",
+    "CREATE INDEX IF NOT EXISTS idx_mem_sources_time ON memory_sources(created_at, memory_id)",
     "CREATE INDEX IF NOT EXISTS idx_mem_revisions_mem ON memory_revisions(memory_id, id DESC)",
     "CREATE INDEX IF NOT EXISTS idx_mem_revisions_time ON memory_revisions(changed_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_mem_candidates_owner_status ON memory_candidates(owner_umo, status, id)",
     "CREATE INDEX IF NOT EXISTS idx_mem_relations_owner ON memory_relations(owner_umo, source_memory_id)",
+    "CREATE INDEX IF NOT EXISTS idx_mem_embeddings_owner_provider ON memory_embeddings(owner_umo, provider_id, model_fingerprint)",
+    "CREATE INDEX IF NOT EXISTS idx_mem_companion_sync_owner ON memory_companion_sync(owner_umo, synced_at)",
 ]
 
 
@@ -280,6 +301,30 @@ def list_topics(conn, owner, statuses=None, scope_type=None, q="", limit=500):
     return _rows_to_dicts(cur)
 
 
+def list_topics_by_ids(conn, owner, topic_ids, statuses=("active",)):
+    """按明确 ID 批量读取主题，避免语义检索每轮扫描整个主题表。"""
+    ids = sorted({int(x) for x in topic_ids if x is not None})
+    if not ids:
+        return []
+    out = []
+    allowed = tuple(statuses or ())
+    for offset in range(0, len(ids), 400):
+        chunk = ids[offset:offset + 400]
+        clauses = ["owner_umo=?"]
+        args = [str(owner)]
+        if allowed:
+            clauses.append("status IN (%s)" % ",".join("?" for _ in allowed))
+            args.extend(allowed)
+        clauses.append("id IN (%s)" % ",".join("?" for _ in chunk))
+        args.extend(chunk)
+        cur = conn.execute(
+            "SELECT * FROM memory_topics WHERE " + " AND ".join(clauses) + " ORDER BY updated_at DESC, id DESC",
+            args,
+        )
+        out.extend(_rows_to_dicts(cur))
+    return out
+
+
 def get_topic(conn, owner, topic_id=None, topic_key=None, scope_type="user", scope_id=""):
     return _topic_row(conn, owner, topic_id=topic_id, topic_key=topic_key,
                       scope_type=scope_type, scope_id=scope_id)
@@ -357,6 +402,12 @@ def update_topic(conn, owner, topic_id, new_content, reason="update", changed_by
         (int(topic_id), message_id, str(conversation_id or ""), source_type or "explicit", str(detail or "")[:500], ts),
     )
     _fts_upsert(conn, topic_id, owner, new_name, new_content, new_summary)
+    # 内容变更后旧向量立即失效；新向量由后台/查询时惰性重建。
+    try:
+        conn.execute("DELETE FROM memory_embeddings WHERE topic_id=? AND owner_umo=?",
+                     (int(topic_id), str(owner)))
+    except Exception:
+        pass
     return True
 
 
@@ -406,6 +457,11 @@ def set_topic_status(conn, owner, topic_id, status, reason="", changed_by="plugi
             "(source_memory_id=? OR target_memory_id=?)",
             (str(owner), int(topic_id), int(topic_id)),
         )
+        try:
+            conn.execute("DELETE FROM memory_embeddings WHERE topic_id=? AND owner_umo=?",
+                         (int(topic_id), str(owner)))
+        except Exception:
+            pass
     else:
         _fts_upsert(conn, topic_id, owner, row.get("topic_name"), row.get("content"), row.get("summary"))
     return True
@@ -687,6 +743,134 @@ def set_meta(conn, owner, key, value):
         "INSERT OR REPLACE INTO memory_meta(owner_umo, key, value) VALUES(?,?,?)",
         (str(owner), str(key), str(value)),
     )
+
+
+# ---------------- 语义索引 / 外部桥接状态 ----------------
+
+def topic_content_hash(topic):
+    """主题语义索引与外部同步共用的稳定内容指纹。"""
+    import hashlib
+    body = "\0".join([
+        str(topic.get("topic_name") or ""),
+        str(topic.get("topic_key") or ""),
+        str(topic.get("summary") or ""),
+        str(topic.get("content") or ""),
+        str(topic.get("importance") or ""),
+        str(topic.get("confidence") or ""),
+    ])
+    return hashlib.sha256(body.encode("utf-8", "replace")).hexdigest()
+
+
+def list_embedding_records(conn, owner, provider_id, model_fingerprint, limit=None):
+    sql = (
+        "SELECT e.topic_id, e.dimension, e.content_hash, e.vector_json FROM memory_embeddings e "
+        "JOIN memory_topics t ON t.id=e.topic_id AND t.owner_umo=e.owner_umo AND t.status='active' "
+        "WHERE e.owner_umo=? AND e.provider_id=? AND e.model_fingerprint=? "
+        "ORDER BY t.importance DESC, t.updated_at DESC, e.indexed_at DESC"
+    )
+    args = [str(owner), str(provider_id), str(model_fingerprint)]
+    if limit is not None:
+        sql += " LIMIT ?"
+        args.append(max(1, min(5000, int(limit))))
+    return _rows_to_dicts(conn.execute(sql, args))
+
+
+def upsert_embedding(conn, owner, topic_id, provider_id, model_fingerprint,
+                     dimension, content_hash, vector, ts=None):
+    import json as _json
+    values = [float(v) for v in vector]
+    if not values or len(values) > 8192:
+        raise ValueError("invalid embedding dimension")
+    if any(not (v == v and abs(v) != float("inf")) for v in values):
+        raise ValueError("embedding contains non-finite values")
+    conn.execute(
+        "INSERT INTO memory_embeddings(topic_id, owner_umo, provider_id, model_fingerprint, "
+        "dimension, content_hash, vector_json, indexed_at) VALUES(?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(topic_id) DO UPDATE SET owner_umo=excluded.owner_umo, "
+        "provider_id=excluded.provider_id, model_fingerprint=excluded.model_fingerprint, "
+        "dimension=excluded.dimension, content_hash=excluded.content_hash, "
+        "vector_json=excluded.vector_json, indexed_at=excluded.indexed_at",
+        (int(topic_id), str(owner), str(provider_id), str(model_fingerprint),
+         len(values), str(content_hash), _json.dumps(values, separators=(",", ":")),
+         int(ts or now_ts())),
+    )
+
+
+def list_pending_companion_topics(conn, owner, limit=12):
+    """只返回新增/修改过的 active 主题；归档项不向外部恢复。"""
+    import json as _json
+    topics = list_topics(conn, owner, statuses=("active",), limit=5000)
+    now = now_ts()
+    synced = {
+        int(r[0]): (str(r[1] or ""), int(r[2] or 0), str(r[3] or ""))
+        for r in conn.execute(
+            "SELECT topic_id, content_hash, synced_at, last_error "
+            "FROM memory_companion_sync WHERE owner_umo=?",
+            (str(owner),),
+        ).fetchall()
+    }
+    pending = []
+    for topic in topics:
+        tid = int(topic.get("id") or 0)
+        digest = topic_content_hash(topic)
+        if not tid:
+            continue
+        previous = synced.get(tid)
+        if previous and previous[0] == digest:
+            # Permission/configuration failures are retried slowly instead of
+            # calling the external bridge on every 60-second maintenance tick.
+            if previous[2] and now - previous[1] >= 600:
+                pending.append((topic, digest))
+            else:
+                continue
+        else:
+            pending.append((topic, digest))
+        if len(pending) >= max(1, min(100, int(limit))):
+            break
+    return pending
+
+
+def mark_companion_synced(conn, owner, topic_id, content_hash, memory_id="", error="", ts=None):
+    conn.execute(
+        "INSERT INTO memory_companion_sync(topic_id, owner_umo, content_hash, memory_id, synced_at, last_error) "
+        "VALUES(?,?,?,?,?,?) ON CONFLICT(topic_id) DO UPDATE SET owner_umo=excluded.owner_umo, "
+        "content_hash=excluded.content_hash, memory_id=excluded.memory_id, "
+        "synced_at=excluded.synced_at, last_error=excluded.last_error",
+        (int(topic_id), str(owner), str(content_hash), str(memory_id or ""),
+         int(ts or now_ts()), str(error or "")[:300]),
+    )
+
+
+def topic_ids_with_sources_in_window(conn, owner, start_ts, end_ts):
+    """返回指定时间窗内确有来源消息的 active 主题 ID，避免只按 min/max 产生时间假阳性。"""
+    rows = conn.execute(
+        "SELECT DISTINCT s.memory_id FROM memory_sources s "
+        "JOIN memory_topics t ON t.id=s.memory_id AND t.owner_umo=? AND t.status='active' "
+        "WHERE s.created_at>=? AND s.created_at<?",
+        (str(owner), int(start_ts), int(end_ts)),
+    ).fetchall()
+    return {int(row[0]) for row in rows if row and row[0] is not None}
+
+
+def topic_source_time_ranges(conn, owner, topic_ids):
+    """返回主题来源记录时间范围；只读、owner 限定。"""
+    ids = [int(x) for x in topic_ids if x is not None]
+    if not ids:
+        return {}
+    out = {}
+    for offset in range(0, len(ids), 400):
+        chunk = ids[offset:offset + 400]
+        ph = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            "SELECT s.memory_id, MIN(s.created_at), MAX(s.created_at) "
+            "FROM memory_sources s JOIN memory_topics t ON t.id=s.memory_id "
+            "WHERE t.owner_umo=? AND s.memory_id IN (" + ph + ") "
+            "GROUP BY s.memory_id",
+            [str(owner)] + chunk,
+        ).fetchall()
+        for row in rows:
+            out[int(row[0])] = (int(row[1] or 0), int(row[2] or 0))
+    return out
 
 
 # ---------------- 检索 ----------------

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.6.29
+"""记忆心 v1.6.31
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -89,7 +89,7 @@ if _WAKE_TOOL_DECORATOR is None:
         return lambda f: f
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.6.29"
+_VERSION = "1.6.31"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 _WAKE_NOTICE_MARK = "<!--private-memory-bridge-wake-->"
 
@@ -135,6 +135,9 @@ _MEMORY_CONFIG_KEYS = [
     "memory_inject_max_chars", "memory_min_score", "memory_organize_batch",
     "memory_organize_min_candidates", "memory_organize_interval_min", "memory_candidates_max",
     "memory_model_id", "memory_model_timeout",
+    "memory_semantic_enabled", "memory_embedding_provider_id", "memory_semantic_timeout",
+    "memory_semantic_backfill_batch", "memory_relation_recall_enabled", "memory_relation_limit",
+    "memory_time_aware_enabled",
 ]
 _MEMORY_CONFIG_DEFAULTS = {
     "memory_center_enabled": True,
@@ -154,11 +157,19 @@ _MEMORY_CONFIG_DEFAULTS = {
     "memory_candidates_max": 500,
     "memory_model_id": "",
     "memory_model_timeout": 20,
+    "memory_semantic_enabled": False,
+    "memory_embedding_provider_id": "",
+    "memory_semantic_timeout": 2.5,
+    "memory_semantic_backfill_batch": 8,
+    "memory_relation_recall_enabled": True,
+    "memory_relation_limit": 3,
+    "memory_time_aware_enabled": True,
 }
 _MEMORY_CONFIG_BOOLS = {
     "memory_center_enabled", "memory_extract_enabled", "memory_organize_enabled",
     "memory_tools_read_enabled", "memory_tools_write_enabled", "memory_tool_delete_enabled",
-    "memory_inject_enabled",
+    "memory_inject_enabled", "memory_semantic_enabled", "memory_relation_recall_enabled",
+    "memory_time_aware_enabled",
 }
 
 
@@ -3416,8 +3427,8 @@ class PrivateMemoryBridge(Star):
             if (mem is not None and text and self._cfg("memory_center_enabled", True)
                     and self._cfg("memory_inject_enabled", True)):
                 try:
-                    topic_injection, topic_hits = await asyncio.get_running_loop().run_in_executor(
-                        None, mem.retrieve_for_injection, str(umo), text
+                    topic_injection, topic_hits = await mem.retrieve_for_injection_async(
+                        str(umo), text
                     )
                     if topic_injection:
                         ok_t = _inject_temp(req, topic_injection)
@@ -4125,7 +4136,53 @@ class PrivateMemoryBridge(Star):
                     schema = {}
             model_field = schema.get("keyword_model_id", {}) if isinstance(schema, dict) else {}
             models = list(model_field.get("options", []))
+            embedding_providers = []
+            try:
+                # Prefer AstrBot's public Context API. Keep the provider-manager
+                # fallback for older supported AstrBot releases.
+                instances = None
+                public_getter = getattr(self.context, "get_all_embedding_providers", None)
+                if callable(public_getter):
+                    instances = public_getter()
+                    if inspect.isawaitable(instances):
+                        instances = await instances
+                if instances is None:
+                    provider_manager = getattr(self.context, "provider_manager", None)
+                    instances = getattr(provider_manager, "embedding_provider_insts", {}) if provider_manager else {}
+
+                if isinstance(instances, Mapping):
+                    candidates = list(instances.items())
+                elif isinstance(instances, (list, tuple, set)):
+                    candidates = [("", item) for item in instances]
+                else:
+                    candidates = []
+
+                for key, provider in candidates:
+                    provider_id = str(key or "").strip()
+                    if not provider_id and provider is not None:
+                        try:
+                            meta_getter = getattr(provider, "meta", None)
+                            meta = meta_getter() if callable(meta_getter) else None
+                            if isinstance(meta, Mapping):
+                                provider_id = str(meta.get("id") or meta.get("provider_id") or "").strip()
+                            else:
+                                provider_id = str(getattr(meta, "id", "") or "").strip()
+                        except Exception:
+                            provider_id = ""
+                        if not provider_id:
+                            config = getattr(provider, "provider_config", None)
+                            if isinstance(config, Mapping):
+                                provider_id = str(config.get("id") or config.get("provider_id") or "").strip()
+                        if not provider_id:
+                            provider_id = str(getattr(provider, "id", "") or "").strip()
+                    if provider_id:
+                        embedding_providers.append(provider_id)
+                embedding_providers = sorted(set(embedding_providers))
+            except Exception as provider_exc:
+                logger.debug("[private-memory-bridge] 读取 Embedding Provider 列表失败: %s", provider_exc)
+                embedding_providers = []
             return {"ok": True, "config": values, "models": models,
+                    "embedding_providers": embedding_providers,
                     "settings_schema": schema if isinstance(schema, dict) else {}}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -5263,8 +5320,17 @@ class PrivateMemoryBridge(Star):
         if mem_task is not None:
             try:
                 mem_task.cancel()
+                if mem_task is not asyncio.current_task():
+                    await asyncio.gather(mem_task, return_exceptions=True)
             except Exception:
                 pass
+        memory_manager = getattr(self, "_memory", None)
+        shutdown_memory = getattr(memory_manager, "shutdown", None) if memory_manager is not None else None
+        if callable(shutdown_memory):
+            try:
+                await shutdown_memory()
+            except Exception as exc:
+                logger.debug("[private-memory-bridge] 关闭语义索引任务失败: %s", exc)
         wake_task = getattr(self, "_wake_task", None)
         if wake_task is not None:
             try:

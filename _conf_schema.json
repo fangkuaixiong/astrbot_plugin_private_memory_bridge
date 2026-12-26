@@ -467,5 +467,53 @@
     "default": 20,
     "minimum": 3,
     "maximum": 60
+  },
+  "memory_semantic_enabled": {
+    "description": "启用可选语义检索（Embedding）",
+    "hint": "默认关闭。开启后使用下方指定的 AstrBot Embedding Provider 对查询与长期主题生成向量；首次查询不等待旧记忆全部建索引，后台分批补齐。Provider 不可用、超时或向量维度不匹配时自动退回 FTS5 本地检索。会增加 Embedding 调用和少量数据库空间。",
+    "type": "bool",
+    "default": false
+  },
+  "memory_embedding_provider_id": {
+    "description": "AstrBot Embedding Provider ID",
+    "hint": "填写 AstrBot 提供商管理中的 Embedding 模型实例 ID（不是聊天模型 ID）。需要支持 get_embedding；留空或找不到提供商时自动使用 FTS5。不同向量模型会建立独立索引，不会混用向量。",
+    "type": "string",
+    "default": ""
+  },
+  "memory_semantic_timeout": {
+    "description": "Embedding 请求超时（秒）",
+    "hint": "默认 2.5 秒，范围 0.5–15。超时后本轮立即回退关键词检索。",
+    "type": "float",
+    "default": 2.5,
+    "minimum": 0.5,
+    "maximum": 15.0
+  },
+  "memory_semantic_backfill_batch": {
+    "description": "每轮后台补建向量数量",
+    "hint": "默认 8 条，范围 1–32。每次聊天最多后台补齐一小批旧主题，避免集中占用低配设备 CPU、内存和网络。",
+    "type": "int",
+    "default": 8,
+    "minimum": 1,
+    "maximum": 32
+  },
+  "memory_relation_recall_enabled": {
+    "description": "关联主题扩展召回",
+    "hint": "默认开启。找到一个主题后，最多沿着已建立的关系边额外读取一跳相关主题；关联结果会降低分数，不能取代直接命中。",
+    "type": "bool",
+    "default": true
+  },
+  "memory_relation_limit": {
+    "description": "关联主题扩展数量",
+    "hint": "每轮最多从多少个种子主题扩展关系，默认 3，范围 1–8。",
+    "type": "int",
+    "default": 3,
+    "minimum": 1,
+    "maximum": 8
+  },
+  "memory_time_aware_enabled": {
+    "description": "启用时间线索检索",
+    "hint": "默认开启。识别明确年月日、去年、今年、上个月、上周、最近等时间表达，并结合主题来源消息的时间范围排序；不会因为时间接近就单独认定记忆内容正确。",
+    "type": "bool",
+    "default": true
   }
 }

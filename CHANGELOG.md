@@ -1,5 +1,23 @@
 # 记忆心更新日志
 
+## v1.6.31
+
+- 移除 MemoryCompanion 外部记忆桥接开关、配置项、后台同步与相关日志；默认不再联动，不再产生桥接日志。
+
+## v1.6.30
+
+- 新增可选 AstrBot Embedding Provider 语义检索；向量索引惰性分批建立，超时/异常/维度不匹配自动回退 FTS5。
+- 新增时间线索召回，识别明确日期及常见相对时间表达，并按原始来源时间范围加权。
+- 新增一跳主题关系扩展与短追问当前主题延续，关联结果降权。
+- 新增可选 MemoryCompanion 公共 Bridge 单向同步；默认关闭、仅私聊、幂等更新，不绕过 Companion 写入权限。
+- 补齐语义检索、关联检索、时间检索和 Bridge 的配置 Schema 与记忆中心设置页。
+- 修复同步/异步 Embedding Provider 兼容，避免同步 Provider 阻塞事件循环。
+- 修复语义无命中时高重要度记忆误召回，以及时间查询无法仅凭来源时间找到主题的问题。
+- 修复 Embedding Provider 列表读取：优先使用 AstrBot Context 公共 API，保留旧版兼容回退。
+- 修复插件卸载时语义索引后台任务未清理的问题，关闭后不再继续访问用户数据库。
+- Companion 写入被权限门禁拒绝时记录错误并设置 10 分钟重试冷却，避免每分钟重复触发被拒绝的写入。
+
+
 ## v1.6.29
 
 - 修复心意连令牌校验：同时接受 JSON access_token、X-API-Key / X-MemoryChat-Token 请求头与 Bearer 令牌中的任一匹配项，兼容 Gateway 使用 Dashboard JWT 转发。

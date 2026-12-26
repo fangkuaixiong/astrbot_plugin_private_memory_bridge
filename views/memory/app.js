@@ -1,4 +1,4 @@
-// 记忆心 v1.6.29 · MEMORY COSMOS 记忆中心前端
+// 记忆心 v1.6.31 · MEMORY COSMOS 记忆中心前端
 const $ = (id) => document.getElementById(id);
 
 function getBridge() {
@@ -55,6 +55,7 @@ const SETTINGS_GROUPS = [
   { id:"memory", title:"长期记忆", desc:"候选采集、模型读写权限以及冲突处理方式。", icon:"brain", keys:["memory_center_enabled","memory_extract_enabled","memory_organize_enabled","memory_conflict_mode","memory_tools_read_enabled","memory_tools_write_enabled","memory_tool_delete_enabled"] },
   { id:"organize", title:"自动整理", desc:"后台批量整理、候选队列上限与整理模型。", icon:"sparkles", keys:["memory_organize_batch","memory_organize_min_candidates","memory_organize_interval_min","memory_candidates_max","memory_model_id","memory_model_timeout"] },
   { id:"injection", title:"记忆注入", desc:"控制每轮召回多少条主题记忆，以及注入长度与相关度。", icon:"book-open", keys:["memory_inject_enabled","memory_inject_top_k","memory_inject_max_chars","memory_min_score"] },
+  { id:"semantic", title:"语义与关联检索", desc:"可选 Embedding 语义召回、时间线索和关联主题导航；关闭语义检索时继续使用本地 FTS5。", icon:"brain", keys:["memory_semantic_enabled","memory_embedding_provider_id","memory_semantic_timeout","memory_semantic_backfill_batch","memory_relation_recall_enabled","memory_relation_limit","memory_time_aware_enabled"] },
   { id:"experimental", title:"实验功能与诊断", desc:"实验功能默认关闭；开启总开关后才能使用 Single-Flight。", icon:"flask-conical", keys:["experimental_enabled","singleflight_enabled","singleflight_timeout","singleflight_pending_max","debug_logging"] },
 ];
 
@@ -1435,6 +1436,7 @@ async function loadSettings() {
   settingsSchema = d.settings_schema || {};
   const models = d.models || [];
   settingsSchema.__models = models;
+  settingsSchema.__embeddingProviders = d.embedding_providers || [];
   renderSettingsHome();
 }
 
@@ -1508,6 +1510,12 @@ function renderSettings(group) {
         return `<option value="${esc(val)}" ${String(value) === val ? "selected" : ""}>${esc(text)}</option>`;
       });
       control = `<select data-sk="${esc(key)}">${opts.join("")}</select>`;
+    } else if (key === "memory_embedding_provider_id") {
+      const providers = [...new Set([...(settingsSchema.__embeddingProviders || []), ...(value ? [String(value)] : [])])];
+      control = `<select data-sk="${esc(key)}">
+        <option value="">（未选择：使用 FTS5 本地检索）</option>
+        ${providers.map((provider) => `<option value="${esc(provider)}" ${String(value || "") === String(provider) ? "selected" : ""}>${esc(provider)}</option>`).join("")}
+      </select>`;
     } else if (key.endsWith("_model_id")) {
       const allModels = [...new Set([...(models || []), ...(value ? [String(value)] : [])])];
       control = `<select data-sk="${esc(key)}">
