@@ -24,6 +24,30 @@
     "type": "bool",
     "default": true
   },
+  "mobile_chat_enabled": {
+    "description": "心意连（手机端联动总开关）",
+    "hint": "开启后允许 MemoryChat Android App 通过 Gateway 与本插件联动，消息自动经过记忆心跨会话记忆注入。",
+    "type": "bool",
+    "default": true
+  },
+  "mobile_chat_token": {
+    "description": "心意连访问令牌",
+    "hint": "心意连远程消息入口的访问令牌，必须设置；留空时拒绝外部消息请求。请与 Gateway 自身访问令牌分开设置。",
+    "type": "string",
+    "default": ""
+  },
+  "mobile_chat_sender_name": {
+    "description": "心意连 sender 昵称",
+    "hint": "手机消息进入 AstrBot 管线时显示的发送者昵称。",
+    "type": "string",
+    "default": "心意连"
+  },
+  "mobile_chat_timeout": {
+    "description": "心意连模型回复等待超时（秒）",
+    "hint": "手机端发送消息后等待模型回复的最长时间。",
+    "type": "int",
+    "default": 60
+  },
   "self_wake_enabled": {
     "description": "自我唤醒（总开关）",
     "hint": "开启后陪伴角色会主动找你说话。可自定义间隔与唤醒词，也可交给模型自己决定时间与开场白；模型还能通过 self_wake 工具给自己安排唤醒。",

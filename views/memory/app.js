@@ -1,4 +1,4 @@
-// 记忆心 v1.6.24 · MEMORY COSMOS 记忆中心前端
+// 记忆心 v1.6.28 · MEMORY COSMOS 记忆中心前端
 const $ = (id) => document.getElementById(id);
 
 function getBridge() {
@@ -47,6 +47,7 @@ function updateWorkspaceMeta() {
 
 const SETTINGS_GROUPS = [
   { id:"general", title:"基础设置", desc:"插件总开关与推荐配置档位。", icon:"settings", keys:["config_preset","enabled"] },
+  { id:"mobile_chat", title:"心意连", desc:"手机端联动、访问控制与独立接口访问令牌配置。", icon:"smartphone", keys:["mobile_chat_enabled","mobile_chat_token","mobile_chat_sender_name","mobile_chat_timeout"] },
   { id:"self_wake", title:"自我唤醒", desc:"主动联系目标、唤醒方式、免打扰时段与模型权限。", icon:"message-circle-heart", keys:["self_wake_enabled","self_wake_mode","self_wake_interval_min","self_wake_idle_min","self_wake_force_send","self_wake_words","self_wake_tools_enabled","self_wake_model_id","self_wake_umo","self_wake_quiet_hours","self_wake_max_chars","self_wake_timeout","self_wake_detail"] },
   { id:"history", title:"历史检索", desc:"历史搜索策略、关键词、召回数量和注入预算。", icon:"search", keys:["search_mode","keyword_model_id","keyword_model_timeout","keyword_cache_ttl","custom_keywords","max_entries","max_chars","max_chars_per_entry","min_keyword_len","recent_skip_count"] },
   { id:"storage", title:"数据管理", desc:"本地聊天数据库、历史导入、缓存与保留上限。", icon:"database", keys:["local_history_enabled","local_history_max","local_cache_ttl","import_text_only","max_conversations","max_cache_chars_per_user"] },
@@ -695,27 +696,27 @@ function galaxyComponents(nodes, edges) {
   return [...groups.values()].sort((a, b) => b.length - a.length || String(a[0]?.topic_key || "").localeCompare(String(b[0]?.topic_key || "")));
 }
 
-// 宝石色盘：海蓝 / 青绿 / 紫罗兰 / 珊瑚 / 玫瑰 / 青柠，每档三明度。
-// 色相按主题 key 稳定展开，同一张图里冷暖交错，避免整片星域落进同一片蓝紫。
+// 宝石色盘：玫瑰粉、柔和兰紫、珍珠白与浅莓色。
+// 色相按主题 key 稳定展开，同时保持整张星图与记忆心 LOGO 的品牌色一致。
 const GALAXY_GEM_PALETTE = [
-  "#4f9eff", "#1d72d8", "#8ccaff",
-  "#26c7a4", "#087f78", "#80e4c9",
-  "#9d70ff", "#6847dc", "#c5a6ff",
-  "#ff8548", "#d94c32", "#ffc05b",
-  "#ef5b98", "#c93673", "#ff9cbe",
-  "#a9ce32", "#708d20", "#d8e87d",
+  "#ffffff", "#daa8dd", "#ffffff",
+  "#d08abe", "#e8d9e4", "#df6cc0",
+  "#ffffff", "#c783d8", "#ffffff",
+  "#ffffff", "#d689a6", "#ffffff",
+  "#edb7cb", "#c56187", "#ffffff",
+  "#ca6f92", "#be839a", "#e481a7",
 ];
 
 const GALAXY_MONTH_COLORS = {
-  1: "#58a6ff", 2: "#35d0a1", 3: "#b0d847", 4: "#ffc247",
-  5: "#ff7b4f", 6: "#f15d76", 7: "#dd66c7", 8: "#ab78ff",
-  9: "#686cf2", 10: "#45c6dc", 11: "#168f8a", 12: "#cc4365",
+  1: "#ffffff", 2: "#cc71b4", 3: "#d4789b", 4: "#ffffff",
+  5: "#ffffff", 6: "#efbed1", 7: "#d86cc6", 8: "#ffffff",
+  9: "#ecbdf0", 10: "#d384d8", 11: "#cfa7c4", 12: "#c75d86",
 };
 
 function galaxyStarColor(node) {
   if (node && node.kind === "day") {
     const month = Number(String(node.date || "").slice(5, 7));
-    return GALAXY_MONTH_COLORS[month] || "#35c7ad";
+    return GALAXY_MONTH_COLORS[month] || "#c463aa";
   }
   const key = String(node.topic_key || node.id || "");
   let h = 2166136261;
@@ -854,7 +855,7 @@ function bindGalaxyCanvas(g) {
     radius: 0.35 + hashFloat("dust-r-" + i) * (i % 23 === 0 ? 1.25 : 0.65),
     alpha: 0.08 + hashFloat("dust-a-" + i) * (i % 17 === 0 ? 0.35 : 0.14),
     phase: hashFloat("dust-p-" + i) * Math.PI * 2,
-    color: ["#a6d8ff", "#c5b3ff", "#7ce3d0", "#ffd7a1"][i % 4],
+    color: ["#ffffff", "#ffffff", "#de6cc0", "#ffffff"][i % 4],
   }));
   const pointerPos = (e) => {
     const r = canvas.getBoundingClientRect();
@@ -987,25 +988,25 @@ function drawGalaxy() {
   if (!g.drag && !g.hoverId && !g.reduced) g.yaw += 0.00016;
   const c = g.ctx, w = g.width, h = g.height;
   c.clearRect(0, 0, w, h);
-  c.fillStyle = "#07111f"; c.fillRect(0, 0, w, h);
+  c.fillStyle = "#ac96a5"; c.fillRect(0, 0, w, h);
 
   // Original layered nebula and milky-way band, deliberately subtle behind data.
   c.save(); c.globalCompositeOperation = "screen";
   const clouds = [
-    [w * 0.23, h * 0.30, Math.min(w,h) * 0.42, "rgba(55,127,173,.18)"],
-    [w * 0.77, h * 0.65, Math.min(w,h) * 0.40, "rgba(116,76,162,.15)"],
-    [w * 0.57, h * 0.43, Math.min(w,h) * 0.32, "rgba(43,145,137,.10)"],
+    [w * 0.23, h * 0.30, Math.min(w,h) * 0.42, "rgba(176, 81, 183, .18)"],
+    [w * 0.77, h * 0.65, Math.min(w,h) * 0.40, "rgba(116, 53, 132, .15)"],
+    [w * 0.57, h * 0.43, Math.min(w,h) * 0.32, "rgba(178, 99, 157, .10)"],
   ];
   clouds.forEach(([x,y,r,color],i) => {
     const drift = g.reduced ? 0 : Math.sin(now / 10000 + i) * 7;
     const grad = c.createRadialGradient(x + drift, y - drift, 0, x + drift, y - drift, r);
-    grad.addColorStop(0, color); grad.addColorStop(1, "rgba(5,13,25,0)");
+    grad.addColorStop(0, color); grad.addColorStop(1, "rgba(180, 160, 173, 0)");
     c.fillStyle = grad; c.fillRect(x-r, y-r, r*2, r*2);
   });
   c.save(); c.translate(w/2,h/2); c.rotate(-0.42);
   const band = c.createLinearGradient(0,-h*.34,0,h*.34);
-  band.addColorStop(0,"rgba(85,153,190,0)"); band.addColorStop(.35,"rgba(102,162,200,.025)");
-  band.addColorStop(.5,"rgba(155,197,220,.075)"); band.addColorStop(.67,"rgba(93,148,187,.025)"); band.addColorStop(1,"rgba(85,153,190,0)");
+  band.addColorStop(0,"rgba(163, 57, 170, 0)"); band.addColorStop(.35,"rgba(177, 55, 186, .025)");
+  band.addColorStop(.5,"rgba(195, 40, 206, .075)"); band.addColorStop(.67,"rgba(150, 52, 157, .025)"); band.addColorStop(1,"rgba(163, 57, 170, 0)");
   c.fillStyle=band; c.fillRect(-w,-h,w*2,h*2); c.restore(); c.restore();
 
   // Quiet parallax dust; each dot has a stable seed and a slow independent pulse.
@@ -1058,7 +1059,7 @@ function drawGalaxy() {
   if (g.showEdges) {
     c.save();
     c.globalAlpha = focusNeighbors ? 0.10 : 0.16;
-    c.strokeStyle = "rgba(120,170,210,.75)";
+    c.strokeStyle = "rgba(193, 52, 203, .75)";
     c.lineWidth = 0.55;
     clusterGroups.forEach((items) => {
       if (items.length < 2) return;
@@ -1086,7 +1087,7 @@ function drawGalaxy() {
       if (!a || !b) return;
       const focused = !focusNeighbors || focusNeighbors.has(String(a.node.id)) || focusNeighbors.has(String(b.node.id));
       c.globalAlpha = focusNeighbors ? (focused ? .42 : .04) : .10;
-      c.strokeStyle = "#f0b26b";
+      c.strokeStyle = "#edb3c9";
       c.lineWidth = focused ? .9 : .5;
       c.beginPath(); c.moveTo(a.screen.x, a.screen.y); c.lineTo(b.screen.x, b.screen.y); c.stroke();
     });
@@ -1103,7 +1104,7 @@ function drawGalaxy() {
       const focused = !focusNeighbors || focusNeighbors.has(String(a.node.id)) && focusNeighbors.has(String(b.node.id));
       const conf = Math.max(.15, Math.min(1, Number(e.confidence) || .3));
       c.globalAlpha = focusNeighbors ? (focused ? .82 : .055) : .12 + conf * .26;
-      c.strokeStyle = /related|similar|关联|相关/i.test(String(e.relation_type || "")) ? "#86bdf2" : "#a6a2e8";
+      c.strokeStyle = /related|similar|关联|相关/i.test(String(e.relation_type || "")) ? "#e8bedb" : "#d99bc1";
       c.lineWidth = focused ? 1.3 : .75;
       c.beginPath(); c.moveTo(a.screen.x,a.screen.y); c.quadraticCurveTo((a.screen.x+b.screen.x)/2 + (a.screen.y-b.screen.y)*.035,(a.screen.y+b.screen.y)/2 + (b.screen.x-a.screen.x)*.035,b.screen.x,b.screen.y); c.stroke();
     });
@@ -1129,12 +1130,12 @@ function drawGalaxy() {
     halo.addColorStop(0, s.color + "bb"); halo.addColorStop(.24, s.color + "44"); halo.addColorStop(1, s.color + "00");
     c.fillStyle = halo; c.beginPath(); c.arc(p.x,p.y,r*(selected ? 7 : 5.4),0,Math.PI*2); c.fill();
     if (selected || hovered) {
-      c.strokeStyle = selected ? "rgba(255,214,145,.9)" : "rgba(178,225,255,.8)"; c.lineWidth = 1;
+      c.strokeStyle = selected ? "rgba(255, 255, 255, .9)" : "rgba(255, 255, 255, .8)"; c.lineWidth = 1;
       c.beginPath(); c.arc(p.x,p.y,r*2.25,0,Math.PI*2); c.stroke();
       c.beginPath(); c.arc(p.x,p.y,r*2.8,0,Math.PI*2); c.globalAlpha *= .36; c.stroke();
     }
     const core = c.createRadialGradient(p.x-r*.25,p.y-r*.28,0,p.x,p.y,r*1.25);
-    core.addColorStop(0, recency > .68 ? "#ffffff" : "#dfe9f5");
+    core.addColorStop(0, recency > .68 ? "#fff7fc" : "#bd8bb4");
     core.addColorStop(.23, s.color);
     core.addColorStop(1, s.color + (recency > .68 ? "50" : "30"));
     c.globalAlpha = dim * pulse; c.fillStyle = core; c.beginPath(); c.arc(p.x,p.y,r,0,Math.PI*2); c.fill();
@@ -1154,14 +1155,14 @@ function drawGalaxy() {
       if (!collision || selected || hovered) {
         labelRects.push(box);
         c.globalAlpha = selected || hovered ? .98 : dim * .72;
-        c.textAlign = "center"; c.textBaseline = "top"; c.fillStyle = selected ? "#ffe3b0" : "#d8e9f4";
+        c.textAlign = "center"; c.textBaseline = "top"; c.fillStyle = selected ? "#ffffff" : "#f4c7e1";
         c.fillText(label,p.x,labelY);
       }
     }
     c.restore();
   });
   if (query && !ordered.some(match)) {
-    c.save(); c.fillStyle="rgba(214,229,239,.75)"; c.font="12px system-ui"; c.textAlign="center"; c.fillText("没有找到匹配的主题星体",w/2,h*.88); c.restore();
+    c.save(); c.fillStyle="rgba(229, 171, 205, .90)"; c.font="12px system-ui"; c.textAlign="center"; c.fillText("没有找到匹配的主题星体",w/2,h*.88); c.restore();
   }
   g.raf = requestAnimationFrame(drawGalaxy);
 }
@@ -1520,13 +1521,22 @@ function renderSettings(group) {
       control = `<input type="number" data-sk="${esc(key)}" ${min} ${max} step="${step}" value="${esc(value == null ? "" : value)}"/>`;
     } else if (["self_wake_words", "custom_keywords"].includes(key)) {
       control = `<textarea data-sk="${esc(key)}" rows="4">${esc(value || "")}</textarea>`;
+    } else if (key === "mobile_chat_token") {
+      control = `<input type="password" data-sk="${esc(key)}" autocomplete="new-password" value="${esc(value == null ? "" : value)}"/>`;
     } else {
       control = `<input type="text" data-sk="${esc(key)}" value="${esc(value == null ? "" : value)}"/>`;
     }
     fields.push(`<div class="field setting-field"><label>${esc(label)}</label>${control}${hint ? `<div class="muted setting-hint">${esc(hint)}</div>` : ""}</div>`);
   });
 
-  box.innerHTML = `${bools.length ? `<div class="setting-form-section"><div class="eyebrow">TOGGLES & PERMISSIONS</div><div class="setting-switches">${bools.join("")}</div></div>` : ""}
+  const notice = group.id === "mobile_chat"
+    ? `<div class="setting-form-section"><div class="setting-switch" style="border-color:#efd7e8;background:#fff7fb;min-height:0;align-items:flex-start;gap:12px">
+        <div class="txt" style="flex:1"><b style="color:#98507f">温馨提示 · 测试阶段</b><span style="color:#806d82;display:block;margin-top:5px;line-height:1.7">「心意连」手机端联动功能目前正在测试中，可能与后续版本存在差异。等后续稳定版本发布并完善后，再作为正式功能提供；期间如遇连接不稳定或需重新配置，属正常现象。</span></div>
+        <span style="font-size:20px;line-height:1" aria-hidden="true">✦</span>
+      </div></div>`
+    : "";
+  box.innerHTML = `${notice}
+    ${bools.length ? `<div class="setting-form-section"><div class="eyebrow">TOGGLES & PERMISSIONS</div><div class="setting-switches">${bools.join("")}</div></div>` : ""}
     ${fields.length ? `<div class="setting-form-section"><div class="eyebrow">VALUES & STRATEGY</div><div class="set-grid setting-fields">${fields.join("")}</div></div>` : ""}`;
   box.querySelectorAll('[data-sk="experimental_enabled"]').forEach((el) => {
     el.addEventListener("change", () => {

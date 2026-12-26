@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""MemoryManager：记忆心 v1.6.4 长期记忆的总入口。
+"""MemoryManager：记忆心 v1.6.28 长期记忆的总入口。
 
 职责：
 - 收集聊天轮次候选（不调用模型，不阻塞聊天）
@@ -1582,7 +1582,7 @@ class MemoryManager:
             if conn is None:
                 return {"ok": False, "error": "无法打开本地记忆库"}
             topics = store.list_topics(conn, owner, statuses=("active", "archived", "deleted"), limit=1000)
-            data = {"version": "1.6.8", "owner_umo": str(owner), "exported_at": store.now_ts(),
+            data = {"version": "1.6.28", "owner_umo": str(owner), "exported_at": store.now_ts(),
                     "topics": []}
             for t in topics:
                 mid = int(t["id"])

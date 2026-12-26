@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.6.24
+"""记忆心 v1.6.28
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -53,6 +53,21 @@ except Exception:
     MessageChain = None
     Plain = None
 
+# 心意连（MemoryChat）AstrBot 原生平台适配器
+try:
+    from .mobilechat import (
+        MemoryChatPlatformAdapter as _MemoryChatPlatformAdapter,
+        MOBILECHAT_DEFAULT_CONFIG as _MOBILECHAT_DEFAULT_CONFIG,
+        MOBILECHAT_CONFIG_METADATA as _MOBILECHAT_CONFIG_METADATA,
+        get_active_memorychat_adapter as _get_active_memorychat_adapter,
+    )
+except Exception as _mc_exc:
+    _MemoryChatPlatformAdapter = None
+    _MOBILECHAT_DEFAULT_CONFIG = {}
+    _MOBILECHAT_CONFIG_METADATA = {}
+    _get_active_memorychat_adapter = lambda: None
+    logger.debug("[private-memory-bridge] 心意连适配器导入失败: %s", _mc_exc)
+
 # v1.6.0 长期记忆子包（与本文件同目录的 memory/ 包）
 try:
     from .memory import MemoryManager as _MemoryManager
@@ -74,7 +89,7 @@ if _WAKE_TOOL_DECORATOR is None:
         return lambda f: f
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.6.24"
+_VERSION = "1.6.28"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 _WAKE_NOTICE_MARK = "<!--private-memory-bridge-wake-->"
 
@@ -702,6 +717,15 @@ class PrivateMemoryBridge(Star):
                 context.register_web_api(
                     f"/{_PLUGIN_NAME}/wake_now", self.api_wake_now, ["POST"], "立即自我唤醒"
                 )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/mobile_chat", self.api_mobile_chat, ["POST"], "心意连·发送手机消息"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/mobile_chat/poll", self.api_mobile_chat_poll, ["POST"], "心意连·读取模型回复"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/mobile_chat/status", self.api_mobile_chat_status, ["GET"], "心意连·连接状态"
+                )
                 # ---- v1.6.0 记忆中心 API ----
                 context.register_web_api(
                     f"/{_PLUGIN_NAME}/memory_owners", self.api_memory_owners, ["GET"], "记忆所属用户列表"
@@ -758,6 +782,11 @@ class PrivateMemoryBridge(Star):
                     f"/{_PLUGIN_NAME}/memory_working", self.api_memory_working, ["POST"], "当前工作记忆"
                 )
                 logger.info("[private-memory-bridge] WebUI 已注册")
+            # 心意连总开关默认开：自动同步平台配置并热启动适配器，无需手动创建
+            try:
+                self._sync_mobile_chat_platform()
+            except Exception as _sync_exc:
+                logger.debug("[private-memory-bridge] 心意连启动同步失败: %s", _sync_exc)
         except Exception as exc:
             logger.debug("[private-memory-bridge] WebUI 注册失败: %s", exc)
 
@@ -893,22 +922,27 @@ class PrivateMemoryBridge(Star):
 
     @staticmethod
     def _persist_config(cfg):
-        """持久化配置: AstrBotConfig 用 save_config(), 其它对象尝试 save()。"""
+        """持久化配置；返回是否确认调用了保存方法，不再吞掉写盘异常。"""
         if cfg is None:
-            return
-        try:
-            fn = getattr(cfg, "save_config", None)
-            if callable(fn):
-                fn()
-                return
-        except Exception:
-            pass
-        try:
-            fn = getattr(cfg, "save", None)
-            if callable(fn):
-                fn()
-        except Exception:
-            pass
+            return False
+        errors = []
+        for name in ("save_config", "save"):
+            fn = getattr(cfg, name, None)
+            if not callable(fn):
+                continue
+            try:
+                result = fn()
+                if inspect.isawaitable(result):
+                    close = getattr(result, "close", None)
+                    if callable(close):
+                        close()
+                    raise RuntimeError(f"配置保存接口 {name} 是异步方法，当前接口无法安全等待")
+                return True
+            except Exception as exc:
+                errors.append(f"{name}: {exc}")
+        if errors:
+            raise RuntimeError("配置持久化失败（" + "；".join(errors) + "）")
+        return False
 
     def _preset_state_path(self):
         base = self._local_base_dir()
@@ -2681,6 +2715,219 @@ class PrivateMemoryBridge(Star):
         """WebUI 立即唤醒按钮：向模型投递立即唤醒提示，由模型自己回应。"""
         return await self.api_immediate_wake(payload)
 
+    # ---------------- 心意连：手机端 ↔ 记忆心联动 ----------------
+    def _find_cmd_config_path(self):
+        """定位 AstrBot 的 cmd_config.json。"""
+        candidates = []
+        try:
+            base = self._local_base_dir()
+            if base:
+                candidates.append(os.path.join(os.path.dirname(base), "cmd_config.json"))
+        except Exception:
+            pass
+        candidates += [
+            "/opt/astrbot/data/cmd_config.json",
+            "/root/data/cmd_config.json",
+            "/opt/astrbot/data/data/cmd_config.json",
+        ]
+        for p in candidates:
+            try:
+                if os.path.isfile(p):
+                    with open(p, encoding="utf-8-sig") as f:
+                        d = json.load(f)
+                    if isinstance(d, dict) and isinstance(d.get("platform"), list) and d.get("dashboard", {}).get("jwt_secret"):
+                        return p, d
+            except Exception:
+                continue
+        return None, None
+
+    def _sync_mobile_chat_platform(self):
+        """随总开关自动增删 AstrBot 的 memorychat 平台配置，并热启停适配器实例。"""
+        enabled = bool(self._cfg("mobile_chat_enabled", True))
+        cfg_path, cfg = self._find_cmd_config_path()
+        if cfg_path and cfg is not None:
+            platforms = cfg.get("platform") or []
+            others = [p for p in platforms if str(p.get("type") or "") != "memorychat"]
+            if enabled:
+                others.append({
+                    "id": "memorychat_main",
+                    "type": "memorychat",
+                    "enable": True,
+                    "access_token": str(self._cfg("mobile_chat_token", "") or ""),
+                    "display_name": "心意连",
+                })
+            cfg["platform"] = others
+            tmp = cfg_path + ".tmp_pmb"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, cfg_path)
+            logger.info("[private-memory-bridge] 心意连平台配置已同步 (enabled=%s): %s", enabled, cfg_path)
+
+        # 热启停运行中的适配器实例（无需重启 AstrBot）
+        pm = getattr(self.context, "platform_manager", None)
+        platform_insts = getattr(pm, "platform_insts", None) if pm is not None else None
+        # Keep the manager's actual mutable list even when it is currently empty;
+        # `or []` would allocate a detached list and make the adapter invisible.
+        insts = platform_insts if isinstance(platform_insts, list) else []
+        mc_cls = _MemoryChatPlatformAdapter
+        if enabled:
+            if mc_cls is not None and not any(str(getattr(getattr(i, "meta", lambda: None)() or None, "name", "")) == "memorychat" for i in insts):
+                try:
+                    loop = asyncio.get_running_loop()
+                    queue = self.context.get_event_queue()
+                    runtime_config = dict(_MOBILECHAT_DEFAULT_CONFIG)
+                    runtime_config["access_token"] = str(self._cfg("mobile_chat_token", "") or "")
+                    inst = mc_cls(runtime_config, {}, queue)
+                    task = loop.create_task(inst.run())
+                    insts.append(inst)
+                    setattr(inst, "_pmb_task", task)
+                    logger.info("[private-memory-bridge] 心意连适配器已热启动")
+                except Exception as exc:
+                    logger.warning("[private-memory-bridge] 心意连适配器热启动失败: %s", exc)
+        else:
+            for inst in list(insts):
+                meta = inst.meta() if callable(getattr(inst, "meta", None)) else None
+                if str(getattr(meta, "name", "")) == "memorychat":
+                    try:
+                        loop = asyncio.get_running_loop()
+                        loop.create_task(inst.terminate())
+                        insts.remove(inst)
+                        task = getattr(inst, "_pmb_task", None)
+                        if task is not None:
+                            task.cancel()
+                        logger.info("[private-memory-bridge] 心意连适配器已热停止")
+                    except Exception as exc:
+                        logger.debug("[private-memory-bridge] 心意连适配器热停止失败: %s", exc)
+
+    def _mobile_chat_adapter(self):
+        """优先取运行中的心意连平台适配器实例。"""
+        try:
+            adapter = _get_active_memorychat_adapter()
+            if adapter is not None:
+                return adapter
+        except Exception:
+            pass
+        try:
+            pm = getattr(self.context, "platform_manager", None)
+            for inst in (getattr(pm, "platform_insts", None) or []):
+                meta = inst.meta() if callable(getattr(inst, "meta", None)) else None
+                if str(getattr(meta, "name", "")) == "memorychat":
+                    return inst
+        except Exception:
+            pass
+        return None
+
+    async def _mobile_chat_request_body(self, payload=None):
+        """统一读取心意连请求体；先取 body 再校验令牌，兼容框架传参与 Request 上下文。"""
+        body = payload if isinstance(payload, dict) and payload else None
+        if body is None and _web_request is not None:
+            try:
+                body = await _web_request.json(default={})
+            except Exception:
+                try:
+                    body = await _web_request.get_json(silent=True)
+                except Exception:
+                    body = None
+        if isinstance(body, str):
+            try:
+                body = json.loads(body)
+            except Exception:
+                body = None
+        return body if isinstance(body, dict) else {}
+
+    def _mobile_chat_token_ok(self, payload):
+        """心意连是远程消息入口；未设置令牌时必须 fail closed。
+
+        接受 JSON access_token、Authorization: Bearer 和 X-API-Key，便于
+        Gateway 使用标准 HTTP 鉴权头转发；所有形式仍与插件独立令牌比较。
+        """
+        import hmac
+        body = payload if isinstance(payload, dict) else {}
+        token = str(body.get("access_token") or "").strip()
+        if not token and _web_request is not None:
+            try:
+                headers = getattr(_web_request, "headers", None)
+                if headers is not None:
+                    authorization = str(headers.get("Authorization", "") or "").strip()
+                    if authorization.lower().startswith("bearer "):
+                        token = authorization[7:].strip()
+                    if not token:
+                        token = str(headers.get("X-API-Key", "") or headers.get("X-MemoryChat-Token", "") or "").strip()
+            except Exception:
+                token = ""
+        expected = str(self._cfg("mobile_chat_token", "") or "").strip()
+        return bool(expected and token) and hmac.compare_digest(token, expected)
+
+    async def api_mobile_chat(self, payload=None):
+        """心意连：接收手机端消息，走 AstrBot 私聊管线（含记忆心注入）。"""
+        try:
+            body = await self._mobile_chat_request_body(payload)
+            if not self._cfg("mobile_chat_enabled", True):
+                return {"ok": False, "error": "心意连未开启"}
+            if not self._mobile_chat_token_ok(body):
+                if not str(self._cfg("mobile_chat_token", "") or ""):
+                    return {"ok": False, "error": "尚未设置心意连访问令牌，请先在插件设置中配置"}
+                return {"ok": False, "error": "心意连访问令牌无效"}
+            message = str(body.get("message") or "").strip()
+            if not message:
+                return {"ok": False, "error": "message 不能为空"}
+            if len(message) > 20000:
+                return {"ok": False, "error": "message 超过 20000 字符限制"}
+            session_id = str(body.get("session_id") or "memorychat_owner").strip() or "memorychat_owner"
+            if len(session_id) > 128 or any(ord(ch) < 32 for ch in session_id):
+                return {"ok": False, "error": "session_id 格式无效或过长"}
+            adapter = self._mobile_chat_adapter()
+            if adapter is None:
+                return {"ok": False, "error": "AstrBot 后台尚未启用「心意连」平台适配器"}
+            timeout = float(self._wake_num("mobile_chat_timeout", 60, 5, 300))
+            reply = await adapter.submit_message(
+                message, session_id,
+                sender_name=str(self._cfg("mobile_chat_sender_name", "心意连") or "心意连"),
+                timeout=timeout,
+            )
+            if not reply:
+                return {"ok": False, "error": "模型在超时时间内未回复", "timeout": True}
+            return {"ok": True, "reply": reply, "session_id": session_id,
+                    "umo": f"{adapter.meta().id}:FriendMessage:{session_id}"}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def api_mobile_chat_poll(self, payload=None):
+        """心意连：读取指定会话最近模型回复（供旧版 Gateway 轮询）。"""
+        try:
+            body = await self._mobile_chat_request_body(payload)
+            if not self._cfg("mobile_chat_enabled", True):
+                return {"ok": False, "error": "心意连未开启"}
+            if not self._mobile_chat_token_ok(body):
+                if not str(self._cfg("mobile_chat_token", "") or ""):
+                    return {"ok": False, "error": "尚未设置心意连访问令牌，请先在插件设置中配置"}
+                return {"ok": False, "error": "心意连访问令牌无效"}
+            session_id = str(body.get("session_id") or "").strip()
+            if not session_id:
+                return {"ok": False, "error": "读取回复必须提供 session_id"}
+            if len(session_id) > 128 or any(ord(ch) < 32 for ch in session_id):
+                return {"ok": False, "error": "session_id 格式无效或过长"}
+            adapter = self._mobile_chat_adapter()
+            if adapter is None:
+                return {"ok": True, "replies": []}
+            limit = int(body.get("limit") or 20)
+            return {"ok": True, "replies": adapter.get_recent_replies(session_id, limit)}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def api_mobile_chat_status(self, payload=None):
+        """心意连：查询适配器运行状态；状态接口同样需要独立访问令牌。"""
+        if not self._cfg("mobile_chat_enabled", True):
+            return {"ok": False, "error": "心意连未开启"}
+        if not self._mobile_chat_token_ok({}):
+            if not str(self._cfg("mobile_chat_token", "") or ""):
+                return {"ok": False, "error": "尚未设置心意连访问令牌，请先在插件设置中配置"}
+            return {"ok": False, "error": "心意连访问令牌无效"}
+        adapter = self._mobile_chat_adapter()
+        return {"ok": True, "enabled": True,
+                "adapter_ready": adapter is not None,
+                "adapter_id": adapter.meta().id if adapter is not None else ""}
+
     @_WAKE_TOOL_DECORATOR(name="self_wake")
     async def self_wake_tool(self, event: AstrMessageEvent, **kwargs):
         """只在配置的目标私聊中给自己安排主动唤醒，不能指定其他用户。
@@ -3817,6 +4064,7 @@ class PrivateMemoryBridge(Star):
                 return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
             cfg = getattr(self, "config", None) or {}
             keys = ["config_preset", "enabled",
+                    "mobile_chat_enabled", "mobile_chat_token", "mobile_chat_sender_name", "mobile_chat_timeout",
                     "self_wake_enabled", "self_wake_mode", "self_wake_interval_min",
                     "self_wake_idle_min", "self_wake_force_send", "self_wake_words", "self_wake_tools_enabled", "self_wake_model_id",
                     "self_wake_umo", "self_wake_quiet_hours", "self_wake_max_chars",
@@ -3832,7 +4080,12 @@ class PrivateMemoryBridge(Star):
             # defaults 从 normal 预设派生，避免与档位数值不一致
             defaults = {
                 "config_preset": "normal",
-                "enabled": True, "keyword_model_id": "", "custom_keywords": "",
+                "enabled": True,
+                "mobile_chat_enabled": True,
+                "mobile_chat_token": "",
+                "mobile_chat_sender_name": "心意连",
+                "mobile_chat_timeout": 60,
+                "keyword_model_id": "", "custom_keywords": "",
                 "min_keyword_len": 2,
                 "experimental_enabled": False, "singleflight_enabled": False,
                 "singleflight_timeout": 10, "singleflight_pending_max": 128,
@@ -3897,6 +4150,7 @@ class PrivateMemoryBridge(Star):
             except Exception:
                 old_wake_target = str(self._cfg("self_wake_umo", "") or "").strip()
             allowed = ["config_preset", "enabled",
+                       "mobile_chat_enabled", "mobile_chat_token", "mobile_chat_sender_name", "mobile_chat_timeout",
                        "self_wake_enabled", "self_wake_mode", "self_wake_interval_min",
                        "self_wake_idle_min", "self_wake_force_send", "self_wake_words", "self_wake_tools_enabled", "self_wake_model_id",
                        "self_wake_umo", "self_wake_quiet_hours", "self_wake_max_chars",
@@ -3909,28 +4163,39 @@ class PrivateMemoryBridge(Star):
                        "adaptive_recall_enabled", "near_decay_rate", "fact_max_items",
                        "experimental_enabled", "singleflight_enabled", "singleflight_timeout", "singleflight_pending_max",
                        "debug_logging"] + _MEMORY_CONFIG_KEYS
-            bool_keys = set(_MEMORY_CONFIG_BOOLS) | {"local_history_enabled", "enabled", "experimental_enabled", "adaptive_recall_enabled",
+            bool_keys = set(_MEMORY_CONFIG_BOOLS) | {"mobile_chat_enabled", "local_history_enabled", "enabled", "experimental_enabled", "adaptive_recall_enabled",
                          "singleflight_enabled", "debug_logging", "context_snapshot_enabled",
                          "import_text_only", "self_wake_enabled", "self_wake_detail", "self_wake_tools_enabled", "self_wake_force_send"}
+            if not isinstance(body, dict):
+                return {"ok": False, "error": "配置请求必须是 JSON 对象"}
+            # 档位先应用默认值，再覆盖本次请求明确提交的字段，避免手动参数被档位反向覆盖。
+            if "config_preset" in body:
+                try:
+                    cfg["config_preset"] = str(body.get("config_preset") or "normal")
+                    self._apply_preset_to_config()
+                except Exception as preset_exc:
+                    return {"ok": False, "error": f"应用配置档位失败：{preset_exc}"}
+            assignment_errors = []
             for k in allowed:
-                if k in body:
+                if k in body and k != "config_preset":
                     try:
                         value = body[k]
                         if k in bool_keys and isinstance(value, str):
                             value = value.strip().lower() in ("1", "true", "yes", "on")
                         cfg[k] = value
-                    except Exception:
-                        pass
+                    except Exception as assign_exc:
+                        assignment_errors.append(f"{k}: {assign_exc}")
+            if assignment_errors:
+                return {"ok": False, "error": "部分配置项未能更新：" + "；".join(assignment_errors)}
             try:
-                self._persist_config(cfg)
-            except Exception:
-                pass
+                persisted = self._persist_config(cfg)
+            except Exception as persist_exc:
+                return {"ok": False, "error": f"配置已在当前进程更新，但写入配置文件失败：{persist_exc}"}
+            if not persisted:
+                return {"ok": False, "error": "配置对象不支持持久化保存；请使用 AstrBot 插件原生配置页保存"}
             # 清缓存让新配置立即生效
             self._kw_cache.clear()
             self._cache.clear()
-            # 若直接 POST config_preset，也要触发档位联动
-            if "config_preset" in body:
-                self._apply_preset_to_config()
             # 只有目标 UMO 真正改变时才清除事件上下文。
             # WebUI 保存整份配置时通常也会带上 self_wake_umo，不能因此误清空工具上下文。
             try:
@@ -3940,13 +4205,19 @@ class PrivateMemoryBridge(Star):
             if new_wake_target != old_wake_target:
                 self._wake_last_event = None
                 self._wake_last_event_umo = ""
+            # 心意连总开关/配置改变：自动同步 AstrBot 平台配置并启停适配器实例
+            if any(k.startswith("mobile_chat_") for k in body):
+                try:
+                    self._sync_mobile_chat_platform()
+                except Exception as _sync_exc:
+                    logger.debug("[private-memory-bridge] 心意连平台同步失败: %s", _sync_exc)
             # 自我唤醒配置改了：重算下次唤醒时间并唤醒循环状态
             if any(k.startswith("self_wake_") for k in body):
                 state = self._wake_state()
                 interval = self._wake_num("self_wake_interval_min", 60, 1, 1440)
                 state["next_wake_ts"] = time.time() + interval * 60
                 self._wake_state_save()
-            return {"ok": True, "config": {k: self._cfg(k, None) for k in allowed}}
+            return {"ok": True, "persisted": True, "config": {k: self._cfg(k, None) for k in allowed}}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
