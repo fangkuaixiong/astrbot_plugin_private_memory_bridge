@@ -1,4 +1,4 @@
-// 记忆心 v1.6.7 · 记忆中心前端（使用 AstrBot 插件视图 bridge）
+// 记忆心 v1.6.13 · MEMORY COSMOS 记忆中心前端
 const $ = (id) => document.getElementById(id);
 
 function getBridge() {
@@ -25,12 +25,25 @@ let settingsCategory = "";
 
 let graphData = { nodes: [], edges: [] };
 let selNodeId = null;
+let galaxyState = null;
 let modalTopic = null;
 let modalMode = "view";
 
 const SOURCE_LABEL = { explicit: "主人明确表达", observed: "多次聊天观察到", inferred: "模型推断（待确认）" };
 const STATUS_LABEL = { active: "生效中", archived: "已归档", deleted: "已删除" };
 const CHANGED_BY_LABEL = { extractor: "后台整理", user: "手动编辑", model: "模型整理", model_tool: "模型工具", plugin: "插件" };
+const PAGE_LABELS = { overview: "总览", topics: "主题记忆", search: "搜索", graph: "关系图", history: "版本历史", settings: "设置" };
+
+function updateWorkspaceMeta() {
+  const page = $("workspacePageName");
+  const owner = $("workspaceOwner");
+  if (page) page.textContent = PAGE_LABELS[curPage] || "记忆中心";
+  if (owner) {
+    const selected = $("ownerSel")?.selectedOptions?.[0];
+    owner.textContent = curOwner ? (selected?.textContent || shortOwner(curOwner)) : "等待选择用户";
+    owner.title = curOwner || "尚未选择记忆用户";
+  }
+}
 
 const SETTINGS_GROUPS = [
   { id:"general", title:"基础设置", desc:"插件总开关与推荐配置档位。", icon:"settings", keys:["config_preset","enabled"] },
@@ -93,7 +106,8 @@ async function init() {
 
 function bindEvents() {
   $("navTabs").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => switchPage(b.dataset.p)));
-  $("ownerSel").addEventListener("change", async () => { curOwner = $("ownerSel").value; await reloadPage(); });
+  document.querySelectorAll("[data-page-shortcut]").forEach((b) => b.addEventListener("click", () => switchPage(b.dataset.pageShortcut)));
+  $("ownerSel").addEventListener("change", async () => { curOwner = $("ownerSel").value; updateWorkspaceMeta(); await reloadPage(); });
   $("btnReload").addEventListener("click", async () => { await loadOwners(); await reloadPage(); });
   $("btnOrganize").addEventListener("click", doOrganizeNow);
   $("btnExport").addEventListener("click", doExport);
@@ -112,6 +126,36 @@ function bindEvents() {
   $("searchQ").addEventListener("keydown", (e) => { if (e.key === "Enter") doSearch(); });
   $("btnSaveSettings").addEventListener("click", saveSettings);
   $("btnSettingsBack").addEventListener("click", () => renderSettingsHome());
+  $("btnGraphRefresh").addEventListener("click", loadGraph);
+  $("graphTimeAxis").addEventListener("click", () => {
+    const bar = $("graphTimeBar");
+    const next = bar.hidden;
+    bar.hidden = !next;
+    $("graphTimeAxis").setAttribute("aria-pressed", String(next));
+    if (!next) $("graphTimeRange").value = "100";
+    if (galaxyState) {
+      galaxyState.timeCutoff = next ? 100 : 100;
+      galaxyState.needsDraw = true;
+      updateTimeBarLabel();
+    }
+  });
+  $("graphTimeRange").addEventListener("input", (e) => {
+    if (!galaxyState) return;
+    galaxyState.timeCutoff = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+    galaxyState.needsDraw = true;
+    updateTimeBarLabel();
+  });
+  $("graphZoomIn").addEventListener("click", () => galaxyZoom(1.2));
+  $("graphZoomOut").addEventListener("click", () => galaxyZoom(1 / 1.2));
+  $("graphReset").addEventListener("click", galaxyReset);
+  $("graphToggleEdges").addEventListener("click", () => {
+    if (!galaxyState) return;
+    galaxyState.showEdges = !galaxyState.showEdges;
+    $("graphToggleEdges").setAttribute("aria-pressed", String(galaxyState.showEdges));
+  });
+  $("graphSearch").addEventListener("input", (e) => {
+    if (galaxyState) galaxyState.query = String(e.target.value || "").trim().toLocaleLowerCase();
+  });
   $("btnBackfill").addEventListener("click", doBackfillCandidates);
   // 主题弹窗
   $("tmCancel").addEventListener("click", closeTopicModal);
@@ -141,6 +185,7 @@ async function loadOwners() {
   if (!d || !d.ok) {
     sel.innerHTML = "<option value=''>（加载失败）</option>";
     setMsg($("globalMsg"), "加载用户列表失败：" + ((d && d.error) || "未知错误"), false);
+    updateWorkspaceMeta();
     return;
   }
   owners = d.owners || [];
@@ -152,6 +197,7 @@ async function loadOwners() {
       ? `发现 ${orphan.length} 个无法匹配用户身份的历史数据库，共 ${rawCount} 条原始聊天。数据库只保存了文件哈希，无法反向还原 UMO；请检查自我唤醒目标或重新导入历史。`
       : "还没有可用的用户记忆库：先和角色私聊几句，或在「私聊历史」页导入历史。", false);
     curOwner = "";
+    updateWorkspaceMeta();
     return;
   }
   let saved = "";
@@ -164,6 +210,7 @@ async function loadOwners() {
     return `<option value="${esc(o.owner)}" ${o.owner === curOwner ? "selected" : ""}>${esc(label)}</option>`;
   }).join("");
   try { localStorage.setItem("pmb_mem_owner", curOwner); } catch (e) {}
+  updateWorkspaceMeta();
   if (orphan.length) {
     const rawCount = orphan.reduce((n, x) => n + Number(x.messages || 0), 0);
     setMsg($("globalMsg"), `另发现 ${orphan.length} 个未匹配的原始历史库（${rawCount} 条聊天）；请核对当前用户标识。`, false);
@@ -173,9 +220,16 @@ async function loadOwners() {
 }
 
 function switchPage(p) {
+  if (!Object.prototype.hasOwnProperty.call(PAGE_LABELS, p)) return;
   curPage = p;
-  document.querySelectorAll("#navTabs button").forEach((b) => b.classList.toggle("on", b.dataset.p === p));
+  document.querySelectorAll("#navTabs button").forEach((b) => {
+    const active = b.dataset.p === p;
+    b.classList.toggle("on", active);
+    if (active) b.setAttribute("aria-current", "page");
+    else b.removeAttribute("aria-current");
+  });
   document.querySelectorAll(".page").forEach((s) => s.classList.toggle("on", s.id === "page-" + p));
+  updateWorkspaceMeta();
   reloadPage();
 }
 async function reloadPage() {
@@ -580,73 +634,543 @@ async function doSearch() {
     </div>`).join("") : "<div class='empty'>没有命中的原始聊天记录</div>";
 }
 
-// ---------------- 关系图 ----------------
+// ---------------- Memory Cosmos：记忆星系画布 ----------------
 async function loadGraph() {
-  const svg = $("graphSvg");
-  svg.innerHTML = "<text x='20' y='30'>加载中…</text>";
+  stopGalaxy();
+  const hint = $("graphHint");
+  if (hint) hint.textContent = "正在读取星域…";
   const d = await apiPost("memory_graph", { owner: curOwner });
-  if (!d || !d.ok) { svg.innerHTML = `<text x="20" y="30">加载失败：${esc((d && d.error) || "未知错误")}</text>`; return; }
+  if (!d || !d.ok) {
+    if (hint) hint.textContent = "星域读取失败：" + ((d && d.error) || "未知错误");
+    $("graphEmpty").hidden = false;
+    $("graphEmpty").innerHTML = `<b>暂时无法读取星域</b><span>${esc((d && d.error) || "请刷新后重试")}</span>`;
+    return;
+  }
   graphData = { nodes: d.nodes || [], edges: d.edges || [] };
   selNodeId = null;
+  const nodes = graphData.nodes;
+  const edges = graphData.edges;
+  $("graphNodeCount").textContent = nodes.length.toLocaleString();
+  $("graphEdgeCount").textContent = edges.length.toLocaleString();
+  $("graphClusterCount").textContent = galaxyComponents(nodes, edges).length.toLocaleString();
+  $("graphEmpty").hidden = nodes.length > 0;
+  $("graphHint").textContent = nodes.length ? "拖动旋转 · 滚轮缩放 · 点击星体" : "等待第一条长期记忆被整理成星体";
+  $("graphSide").innerHTML = `<div class="graph-side-empty"><span class="side-orbit">✦</span><div class="eyebrow">STAR INSPECTOR</div><h3>选择一颗星</h3><p>点击星图中的主题星体。这里会显示它的记忆内容、来源可信度、更新时间，以及与它相连的其他主题。</p><div class="side-tip">从一颗星出发，沿真实关联继续探索。</div></div>`;
   renderGraph();
-  $("graphSide").innerHTML = "<h3>节点详情</h3><div class='muted'>点击左侧节点查看主题信息与关联。</div>";
+}
+
+function hashFloat(value) {
+  const s = String(value == null ? "" : value);
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619) >>> 0;
+  return h / 4294967295;
+}
+
+function galaxyComponents(nodes, edges) {
+  const ids = new Set(nodes.map((n) => String(n.id)));
+  const parent = new Map(nodes.map((n) => [String(n.id), String(n.id)]));
+  const find = (x) => {
+    let p = parent.get(x);
+    if (p == null) return x;
+    while (p !== parent.get(p)) p = parent.get(p);
+    let cur = x;
+    while (parent.get(cur) !== p) { const next = parent.get(cur); parent.set(cur, p); cur = next; }
+    return p;
+  };
+  (edges || []).forEach((e) => {
+    const a = String(e.source_memory_id), b = String(e.target_memory_id);
+    if (!ids.has(a) || !ids.has(b)) return;
+    const ra = find(a), rb = find(b);
+    if (ra !== rb) parent.set(rb, ra);
+  });
+  const groups = new Map();
+  nodes.forEach((n) => {
+    const root = find(String(n.id));
+    if (!groups.has(root)) groups.set(root, []);
+    groups.get(root).push(n);
+  });
+  return [...groups.values()].sort((a, b) => b.length - a.length || String(a[0]?.topic_key || "").localeCompare(String(b[0]?.topic_key || "")));
+}
+
+// 宝石色盘：海蓝 / 青绿 / 紫罗兰 / 珊瑚 / 玫瑰 / 青柠，每档三明度。
+// 色相按主题 key 稳定展开，同一张图里冷暖交错，避免整片星域落进同一片蓝紫。
+const GALAXY_GEM_PALETTE = [
+  "#4f9eff", "#1d72d8", "#8ccaff",
+  "#26c7a4", "#087f78", "#80e4c9",
+  "#9d70ff", "#6847dc", "#c5a6ff",
+  "#ff8548", "#d94c32", "#ffc05b",
+  "#ef5b98", "#c93673", "#ff9cbe",
+  "#a9ce32", "#708d20", "#d8e87d",
+];
+
+function galaxyStarColor(node) {
+  const key = String(node.topic_key || node.id || "");
+  let h = 2166136261;
+  for (let i = 0; i < key.length; i++) h = Math.imul(h ^ key.charCodeAt(i), 16777619) >>> 0;
+  return GALAXY_GEM_PALETTE[h % GALAXY_GEM_PALETTE.length];
+}
+
+// 日期轴：按 updated_at 把星体映射到 0..1，越新的星越亮（老星只是变暗，不消失）。
+function galaxyRecency(updatedAt) {
+  const now = Date.now() / 1000;
+  const oldest = galaxyTimeRange.min, newest = galaxyTimeRange.max;
+  const ts = Number(updatedAt) || 0;
+  if (!ts || !newest || newest <= oldest) return 0.55;
+  return Math.max(0, Math.min(1, (ts - oldest) / (newest - oldest)));
+}
+
+// 每颗星用稳定随机方向排布，保留球形的随机朝向，不因重绘乱跳。
+function galaxySphereVector(seedText) {
+  let h = 2166136261;
+  for (let i = 0; i < seedText.length; i++) h = Math.imul(h ^ seedText.charCodeAt(i), 16777619) >>> 0;
+  const rand = () => {
+    h = (h + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(h ^ (h >>> 15), 1 | h);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const y = rand() * 2 - 1;
+  const angle = rand() * Math.PI * 2;
+  const radius = Math.sqrt(Math.max(0, 1 - y * y));
+  return { x: radius * Math.cos(angle), y, z: radius * Math.sin(angle) };
+}
+
+let galaxyTimeRange = { min: 0, max: 0 };
+
+function createGalaxyLayout() {
+  const nodes = graphData.nodes || [];
+  const edges = graphData.edges || [];
+  const groups = galaxyComponents(nodes, edges);
+  const degree = new Map(nodes.map((n) => [String(n.id), 0]));
+  edges.forEach((e) => {
+    const a = String(e.source_memory_id), b = String(e.target_memory_id);
+    if (degree.has(a)) degree.set(a, degree.get(a) + 1);
+    if (degree.has(b)) degree.set(b, degree.get(b) + 1);
+  });
+  const times = nodes.map((n) => Number(n.updated_at) || 0).filter((t) => t > 0).sort((a, b) => a - b);
+  galaxyTimeRange = { min: times[0] || 0, max: times[times.length - 1] || 0 };
+
+  const result = new Map();
+  const golden = Math.PI * (3 - Math.sqrt(5));
+  groups.forEach((group, gi) => {
+    // Connected components form real star clusters; isolated topics remain visible as lone stars.
+    const outerR = groups.length <= 1 ? 0 : 0.08 + Math.sqrt((gi + 0.5) / groups.length) * 0.38;
+    const outerA = gi * golden + hashFloat(group[0]?.topic_key) * 0.7;
+    const cx = Math.cos(outerA) * outerR;
+    const cz = Math.sin(outerA) * outerR * 0.72;
+    group.forEach((n, ni) => {
+      const vec = n.topic_key || n.id ? galaxySphereVector(String(n.topic_key || n.id)) : { x: 0, y: 0, z: 0 };
+      const a = ni * golden + hashFloat(n.topic_key || n.id) * 1.8;
+      const local = group.length === 1 ? 0 : Math.min(0.44, 0.10 + Math.sqrt(ni + 0.4) * 0.09);
+      const importance = Math.max(0, Math.min(1, Number(n.importance) || 0.45));
+      const recency = galaxyRecency(n.updated_at);
+      result.set(String(n.id), {
+        node: n,
+        x: cx + Math.cos(a) * local + vec.x * 0.012,
+        y: (hashFloat(String(n.id) + "y") - 0.5) * (0.07 + (group.length > 3 ? 0.075 : 0.035)) + vec.y * 0.012,
+        z: cz + Math.sin(a) * local + vec.z * 0.012,
+        degree: degree.get(String(n.id)) || 0,
+        cluster: gi,
+        color: galaxyStarColor(n),
+        size: 2.5 + importance * 3.5 + Math.min(4, (degree.get(String(n.id)) || 0) * 0.8),
+        seed: hashFloat(String(n.id) + "star"),
+        recency,
+      });
+    });
+  });
+  return { stars: [...result.values()], groups };
 }
 
 function renderGraph() {
-  const svg = $("graphSvg");
-  const nodes = graphData.nodes || [];
-  const edges = graphData.edges || [];
-  if (!nodes.length) { svg.innerHTML = "<text x='20' y='30'>暂无主题记忆节点</text>"; return; }
-  const W = 760, H = 460, cx = W / 2, cy = H / 2;
-  const deg = {};
-  edges.forEach((e) => { deg[e.source_memory_id] = (deg[e.source_memory_id] || 0) + 1; deg[e.target_memory_id] = (deg[e.target_memory_id] || 0) + 1; });
-  const pos = {};
-  if (nodes.length === 1) {
-    pos[nodes[0].id] = { x: cx, y: cy };
+  const canvas = $("graphCanvas");
+  if (!canvas) return;
+  const layout = createGalaxyLayout();
+  if (!galaxyState) {
+    galaxyState = {
+      canvas, ctx: canvas.getContext("2d"), stars: layout.stars, groups: layout.groups,
+      yaw: 0.22, pitch: -0.42, zoom: 1, showEdges: true, query: "", hoverId: null,
+      timeCutoff: 100,
+      selectedId: selNodeId, drag: null, pointers: new Map(), raf: 0, observer: null,
+      dpr: 1, width: 1, height: 1, particles: null, pinch: null, reduced: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches || false,
+      lastDraw: 0, needsDraw: true,
+    };
+    bindGalaxyCanvas(galaxyState);
   } else {
-    const R = Math.min(200, Math.max(110, 26 * nodes.length / (2 * Math.PI) + 60));
-    nodes.forEach((n, i) => {
-      const a = -Math.PI / 2 + (2 * Math.PI * i) / nodes.length;
-      const r = nodes.length > 18 && i % 2 ? R * 0.58 : R;
-      pos[n.id] = { x: cx + r * Math.cos(a), y: cy + r * Math.sin(a) };
+    galaxyState.stars = layout.stars;
+    galaxyState.groups = layout.groups;
+    galaxyState.selectedId = selNodeId;
+    galaxyState.needsDraw = true;
+  }
+  if (galaxyState.raf) cancelAnimationFrame(galaxyState.raf);
+  resizeGalaxy();
+  galaxyState.raf = requestAnimationFrame(drawGalaxy);
+}
+
+function bindGalaxyCanvas(g) {
+  const canvas = g.canvas;
+  g.particles = Array.from({ length: 230 }, (_, i) => ({
+    u: hashFloat("dust-x-" + i), v: hashFloat("dust-y-" + i),
+    radius: 0.35 + hashFloat("dust-r-" + i) * (i % 23 === 0 ? 1.25 : 0.65),
+    alpha: 0.08 + hashFloat("dust-a-" + i) * (i % 17 === 0 ? 0.35 : 0.14),
+    phase: hashFloat("dust-p-" + i) * Math.PI * 2,
+    color: ["#a6d8ff", "#c5b3ff", "#7ce3d0", "#ffd7a1"][i % 4],
+  }));
+  const pointerPos = (e) => {
+    const r = canvas.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top };
+  };
+  canvas.addEventListener("pointerdown", (e) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    const p = pointerPos(e);
+    g.pointers.set(e.pointerId, p);
+    if (g.pointers.size === 1) g.drag = { x: p.x, y: p.y, moved: false, yaw: g.yaw, pitch: g.pitch, lastX: p.x, lastY: p.y };
+    if (g.pointers.size === 2) {
+      const pts = [...g.pointers.values()];
+      g.pinch = { distance: Math.max(1, Math.hypot(pts[0].x-pts[1].x, pts[0].y-pts[1].y)), zoom: g.zoom };
+      g.drag = null;
+    }
+    canvas.setPointerCapture?.(e.pointerId);
+    canvas.classList.add("dragging");
+  });
+  canvas.addEventListener("pointermove", (e) => {
+    const p = pointerPos(e);
+    if (g.pointers.has(e.pointerId)) g.pointers.set(e.pointerId, p);
+    if (g.pointers.size >= 2 && g.pinch) {
+      const pts = [...g.pointers.values()];
+      const distance = Math.max(1, Math.hypot(pts[0].x-pts[1].x, pts[0].y-pts[1].y));
+      g.zoom = Math.max(.55, Math.min(3.3, g.pinch.zoom * distance / g.pinch.distance));
+      g.needsDraw = true;
+      return;
+    }
+    if (g.drag && g.pointers.size === 1) {
+      const dx = p.x - g.drag.lastX, dy = p.y - g.drag.lastY;
+      if (Math.abs(p.x - g.drag.x) + Math.abs(p.y - g.drag.y) > 5) g.drag.moved = true;
+      if (g.drag.moved) {
+        g.yaw += dx * 0.007;
+        g.pitch = Math.max(-1.2, Math.min(1.2, g.pitch + dy * 0.006));
+      }
+      g.drag.lastX = p.x; g.drag.lastY = p.y;
+      g.needsDraw = true;
+      return;
+    }
+    if (e.pointerType === "mouse" || e.pointerType === "pen") {
+      const hit = hitGalaxyStar(p.x, p.y);
+      g.hoverId = hit ? String(hit.node.id) : null;
+      const tip = $("graphTooltip");
+      if (hit) {
+        tip.hidden = false;
+        tip.style.left = Math.min(g.width - 220, Math.max(10, p.x + 14)) + "px";
+        tip.style.top = Math.min(g.height - 60, Math.max(66, p.y - 8)) + "px";
+        tip.innerHTML = `<b>${esc(hit.node.name || hit.node.topic_key)}</b><span>重要度 ${pct(hit.node.importance)}% · ${hit.degree} 条关联</span>`;
+      } else tip.hidden = true;
+      g.needsDraw = true;
+    }
+  });
+  const finish = (e) => {
+    const p = pointerPos(e);
+    const wasDrag = g.drag && g.drag.moved;
+    const start = g.drag;
+    g.pointers.delete(e.pointerId);
+    if (g.pointers.size < 2) g.pinch = null;
+    if (g.pointers.size === 0) {
+      g.drag = null;
+      canvas.classList.remove("dragging");
+      if (!wasDrag && start) {
+        const hit = hitGalaxyStar(p.x, p.y);
+        if (hit) selectGraphNode(Number(hit.node.id));
+      }
+    }
+    g.needsDraw = true;
+  };
+  canvas.addEventListener("pointerup", finish);
+  canvas.addEventListener("pointercancel", finish);
+  canvas.addEventListener("pointerleave", () => {
+    if (!g.drag) { g.hoverId = null; $("graphTooltip").hidden = true; g.needsDraw = true; }
+  });
+  canvas.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    g.zoom = Math.max(0.55, Math.min(3.3, g.zoom * (e.deltaY < 0 ? 1.12 : 0.89)));
+    g.needsDraw = true;
+  }, { passive: false });
+  g.observer = new ResizeObserver(resizeGalaxy);
+  g.observer.observe(canvas.parentElement);
+}
+
+function resizeGalaxy() {
+  const g = galaxyState;
+  if (!g || !g.canvas || !g.ctx) return;
+  const rect = g.canvas.getBoundingClientRect();
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  g.width = Math.max(1, rect.width); g.height = Math.max(1, rect.height); g.dpr = dpr;
+  g.canvas.width = Math.round(g.width * dpr); g.canvas.height = Math.round(g.height * dpr);
+  g.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.needsDraw = true;
+}
+
+function projectGalaxyStar(star) {
+  const g = galaxyState;
+  const cy = Math.cos(g.yaw), sy = Math.sin(g.yaw);
+  const x1 = star.x * cy + star.z * sy;
+  const z1 = -star.x * sy + star.z * cy;
+  const cp = Math.cos(g.pitch), sp = Math.sin(g.pitch);
+  const y2 = star.y * cp - z1 * sp;
+  const z2 = star.y * sp + z1 * cp;
+  const perspective = 1.22 / (1.22 + z2 * 0.42);
+  const scale = Math.min(g.width, g.height) * 0.58 * g.zoom * perspective;
+  return { x: g.width / 2 + x1 * scale, y: g.height / 2 + y2 * scale, z: z2, scale, perspective };
+}
+
+function hitGalaxyStar(x, y) {
+  const g = galaxyState;
+  if (!g) return null;
+  let best = null, bestD = 22;
+  g.stars.forEach((s) => {
+    const p = projectGalaxyStar(s);
+    const d = Math.hypot(x - p.x, y - p.y);
+    const reach = Math.max(bestD, s.size * p.perspective + 11);
+    if (d < reach && (!best || d < best.distance)) best = { ...s, screen: p, distance: d };
+  });
+  return best;
+}
+
+function drawGalaxy() {
+  const g = galaxyState;
+  if (!g || !g.ctx) return;
+  if (!document.getElementById("page-graph")?.classList.contains("on")) {
+    g.raf = 0;
+    return;
+  }
+  const now = performance.now();
+  if (!g.drag && !g.hoverId && !g.reduced) g.yaw += 0.00016;
+  const c = g.ctx, w = g.width, h = g.height;
+  c.clearRect(0, 0, w, h);
+  c.fillStyle = "#07111f"; c.fillRect(0, 0, w, h);
+
+  // Original layered nebula and milky-way band, deliberately subtle behind data.
+  c.save(); c.globalCompositeOperation = "screen";
+  const clouds = [
+    [w * 0.23, h * 0.30, Math.min(w,h) * 0.42, "rgba(55,127,173,.18)"],
+    [w * 0.77, h * 0.65, Math.min(w,h) * 0.40, "rgba(116,76,162,.15)"],
+    [w * 0.57, h * 0.43, Math.min(w,h) * 0.32, "rgba(43,145,137,.10)"],
+  ];
+  clouds.forEach(([x,y,r,color],i) => {
+    const drift = g.reduced ? 0 : Math.sin(now / 10000 + i) * 7;
+    const grad = c.createRadialGradient(x + drift, y - drift, 0, x + drift, y - drift, r);
+    grad.addColorStop(0, color); grad.addColorStop(1, "rgba(5,13,25,0)");
+    c.fillStyle = grad; c.fillRect(x-r, y-r, r*2, r*2);
+  });
+  c.save(); c.translate(w/2,h/2); c.rotate(-0.42);
+  const band = c.createLinearGradient(0,-h*.34,0,h*.34);
+  band.addColorStop(0,"rgba(85,153,190,0)"); band.addColorStop(.35,"rgba(102,162,200,.025)");
+  band.addColorStop(.5,"rgba(155,197,220,.075)"); band.addColorStop(.67,"rgba(93,148,187,.025)"); band.addColorStop(1,"rgba(85,153,190,0)");
+  c.fillStyle=band; c.fillRect(-w,-h,w*2,h*2); c.restore(); c.restore();
+
+  // Quiet parallax dust; each dot has a stable seed and a slow independent pulse.
+  g.particles.forEach((p,i) => {
+    const pulse = g.reduced ? 1 : .65 + .35 * Math.sin(now / 1250 + p.phase);
+    const x = ((p.u + g.yaw*.012 + (g.reduced ? 0 : now*.000002*(i%2 ? 1 : -1))) % 1 + 1) % 1 * w;
+    const y = ((p.v + g.pitch*.02 + (g.reduced ? 0 : now*.0000015)) % 1 + 1) % 1 * h;
+    c.globalAlpha = p.alpha * pulse; c.fillStyle = p.color;
+    c.beginPath(); c.arc(x,y,p.radius*(.8+.3*pulse),0,Math.PI*2); c.fill();
+  });
+  c.globalAlpha = 1;
+
+  const projected = new Map();
+  g.stars.forEach((s) => projected.set(String(s.node.id), { ...s, screen: projectGalaxyStar(s) }));
+
+  // Each real connected component gets its own soft nebula halo; this is atmosphere, not a relation edge.
+  const clusterGroups = new Map();
+  projected.forEach((s) => {
+    if (!clusterGroups.has(s.cluster)) clusterGroups.set(s.cluster, []);
+    clusterGroups.get(s.cluster).push(s);
+  });
+  c.save(); c.globalCompositeOperation = "screen";
+  clusterGroups.forEach((items) => {
+    const cx = items.reduce((sum, s) => sum + s.screen.x, 0) / items.length;
+    const cy = items.reduce((sum, s) => sum + s.screen.y, 0) / items.length;
+    const spread = items.reduce((max, s) => Math.max(max, Math.hypot(s.screen.x-cx, s.screen.y-cy)), 0);
+    const radius = Math.max(34, Math.min(Math.min(w,h)*.29, spread*1.9+40));
+    const color = items[0].color;
+    const glow = c.createRadialGradient(cx,cy,0,cx,cy,radius);
+    glow.addColorStop(0,color+"25"); glow.addColorStop(.48,color+"0e"); glow.addColorStop(1,color+"00");
+    c.fillStyle = glow; c.beginPath(); c.arc(cx,cy,radius,0,Math.PI*2); c.fill();
+  });
+  c.restore();
+
+  const focusId = g.selectedId || g.hoverId;
+  let focusNeighbors = null;
+  if (focusId) {
+    focusNeighbors = new Set([String(focusId)]);
+    (graphData.edges || []).forEach((e) => {
+      if (String(e.source_memory_id) === String(focusId)) focusNeighbors.add(String(e.target_memory_id));
+      if (String(e.target_memory_id) === String(focusId)) focusNeighbors.add(String(e.source_memory_id));
     });
   }
-  let html = "";
-  edges.forEach((e) => {
-    const a = pos[e.source_memory_id], b = pos[e.target_memory_id];
-    if (!a || !b) return;
-    html += `<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="rgba(124,168,255,.38)" stroke-width="1.2" />`;
+  const query = g.query;
+  const match = (s) => !query || (String(s.node.name || "") + " " + String(s.node.topic_key || "")).toLocaleLowerCase().includes(query);
+
+  // 星座底纹：同一星群内按几何最近邻连淡线，纯氛围，不冒充真实关联；
+  // 真实关系由下方 memory_relations 的独立曲线绘制，二者线型和透明度明显不同。
+  if (g.showEdges) {
+    c.save();
+    c.globalAlpha = focusNeighbors ? 0.10 : 0.16;
+    c.strokeStyle = "rgba(120,170,210,.75)";
+    c.lineWidth = 0.55;
+    clusterGroups.forEach((items) => {
+      if (items.length < 2) return;
+      items.forEach((a) => {
+        const nearest = items
+          .filter((b) => b !== a)
+          .map((b) => ({ b, d: Math.hypot(a.screen.x - b.screen.x, a.screen.y - b.screen.y) }))
+          .sort((x, y) => x.d - y.d)
+          .slice(0, Math.min(3, items.length - 1));
+        nearest.forEach(({ b }) => {
+          c.beginPath(); c.moveTo(a.screen.x, a.screen.y); c.lineTo(b.screen.x, b.screen.y); c.stroke();
+        });
+      });
+    });
+    c.restore();
+  }
+
+  // Only persisted memory_relations are rendered as lines: no decorative line is presented as a fact.
+  if (g.showEdges) {
+    c.save();
+    (graphData.edges || []).forEach((e) => {
+      const a = projected.get(String(e.source_memory_id)), b = projected.get(String(e.target_memory_id));
+      if (!a || !b) return;
+      const focused = !focusNeighbors || focusNeighbors.has(String(a.node.id)) && focusNeighbors.has(String(b.node.id));
+      const conf = Math.max(.15, Math.min(1, Number(e.confidence) || .3));
+      c.globalAlpha = focusNeighbors ? (focused ? .82 : .055) : .12 + conf * .26;
+      c.strokeStyle = /related|similar|关联|相关/i.test(String(e.relation_type || "")) ? "#86bdf2" : "#a6a2e8";
+      c.lineWidth = focused ? 1.3 : .75;
+      c.beginPath(); c.moveTo(a.screen.x,a.screen.y); c.quadraticCurveTo((a.screen.x+b.screen.x)/2 + (a.screen.y-b.screen.y)*.035,(a.screen.y+b.screen.y)/2 + (b.screen.x-a.screen.x)*.035,b.screen.x,b.screen.y); c.stroke();
+    });
+    c.restore();
+  }
+
+  // Back-to-front star rendering gives the same useful depth cue as a 3D star field.
+  const ordered = [...projected.values()].sort((a,b) => a.screen.z - b.screen.z);
+  const labelRects = [];
+  ordered.forEach((s) => {
+    const id = String(s.node.id), p = s.screen;
+    const selected = id === String(g.selectedId), hovered = id === String(g.hoverId);
+    const focused = !focusNeighbors || focusNeighbors.has(id);
+    const searched = match(s);
+    const recency = Number.isFinite(s.recency) ? s.recency : 0.55;
+    const cutoff = galaxyCutoffTime();
+    const beyond = cutoff !== null && Number(s.node.updated_at || 0) > cutoff;
+    const dim = beyond ? 0.05 : (!searched ? .10 : (focused ? 0.55 + recency * 0.45 : .16));
+    const r = Math.max(2.2, s.size * p.perspective * (selected ? 1.28 : 1) * (0.86 + recency * 0.24));
+    const pulse = g.reduced ? 1 : .92 + .08 * Math.sin(now / 900 + s.seed * 10);
+    c.save(); c.globalAlpha = dim;
+    const halo = c.createRadialGradient(p.x,p.y,0,p.x,p.y,r*(selected ? 7 : 5.4));
+    halo.addColorStop(0, s.color + "bb"); halo.addColorStop(.24, s.color + "44"); halo.addColorStop(1, s.color + "00");
+    c.fillStyle = halo; c.beginPath(); c.arc(p.x,p.y,r*(selected ? 7 : 5.4),0,Math.PI*2); c.fill();
+    if (selected || hovered) {
+      c.strokeStyle = selected ? "rgba(255,214,145,.9)" : "rgba(178,225,255,.8)"; c.lineWidth = 1;
+      c.beginPath(); c.arc(p.x,p.y,r*2.25,0,Math.PI*2); c.stroke();
+      c.beginPath(); c.arc(p.x,p.y,r*2.8,0,Math.PI*2); c.globalAlpha *= .36; c.stroke();
+    }
+    const core = c.createRadialGradient(p.x-r*.25,p.y-r*.28,0,p.x,p.y,r*1.25);
+    core.addColorStop(0, recency > .68 ? "#ffffff" : "#dfe9f5");
+    core.addColorStop(.23, s.color);
+    core.addColorStop(1, s.color + (recency > .68 ? "50" : "30"));
+    c.globalAlpha = dim * pulse; c.fillStyle = core; c.beginPath(); c.arc(p.x,p.y,r,0,Math.PI*2); c.fill();
+    if (s.degree > 2 || selected) {
+      c.globalAlpha = dim * .6; c.strokeStyle = s.color; c.lineWidth = .7;
+      c.beginPath(); c.moveTo(p.x-r*2.3,p.y); c.lineTo(p.x+r*2.3,p.y); c.moveTo(p.x,p.y-r*2.3); c.lineTo(p.x,p.y+r*2.3); c.stroke();
+    }
+    const labelAllowed = g.stars.length <= 22 || selected || hovered || (g.zoom > 1.08 && searched);
+    if (labelAllowed && (searched || selected || hovered)) {
+      const title = String(s.node.name || s.node.topic_key || "未命名主题");
+      const label = title.length > 15 ? title.slice(0,14)+"…" : title;
+      c.font = `${selected || hovered ? "700" : "500"} ${selected || hovered ? 11 : 9}px system-ui, sans-serif`;
+      const labelW = c.measureText(label).width + 12;
+      const labelY = p.y + r + 7;
+      const box = { left:p.x-labelW/2, right:p.x+labelW/2, top:labelY-2, bottom:labelY+13 };
+      const collision = labelRects.some((q) => !(box.right < q.left-5 || box.left > q.right+5 || box.bottom < q.top-4 || box.top > q.bottom+4));
+      if (!collision || selected || hovered) {
+        labelRects.push(box);
+        c.globalAlpha = selected || hovered ? .98 : dim * .72;
+        c.textAlign = "center"; c.textBaseline = "top"; c.fillStyle = selected ? "#ffe3b0" : "#d8e9f4";
+        c.fillText(label,p.x,labelY);
+      }
+    }
+    c.restore();
   });
-  nodes.forEach((n) => {
-    const p = pos[n.id];
-    const r = 9 + Math.round(8 * Math.max(0, Math.min(1, Number(n.importance) || 0.5))) + Math.min(6, deg[n.id] || 0);
-    html += `<g class="node ${selNodeId === n.id ? "sel" : ""}" data-node="${n.id}">
-      <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r}" fill="url(#ng)" stroke="rgba(160,205,255,.45)" />
-      <text x="${p.x.toFixed(1)}" y="${(p.y + r + 14).toFixed(1)}" text-anchor="middle">${esc(n.name || n.topic_key)}</text>
-    </g>`;
-  });
-  svg.innerHTML = `<defs><radialGradient id="ng" cx="35%" cy="30%" r="80%"><stop offset="0%" stop-color="#ffd8e8"/><stop offset="100%" stop-color="#e36a9e"/></radialGradient></defs>` + html;
-  svg.querySelectorAll(".node").forEach((g) => g.addEventListener("click", () => selectGraphNode(Number(g.dataset.node))));
+  if (query && !ordered.some(match)) {
+    c.save(); c.fillStyle="rgba(214,229,239,.75)"; c.font="12px system-ui"; c.textAlign="center"; c.fillText("没有找到匹配的主题星体",w/2,h*.88); c.restore();
+  }
+  g.raf = requestAnimationFrame(drawGalaxy);
+}
+
+function galaxyTimeBounds() {
+  const times = (graphData.nodes || []).map((n) => Number(n.updated_at) || 0).filter((t) => t > 0).sort((a, b) => a - b);
+  return { min: times[0] || 0, max: times[times.length - 1] || 0 };
+}
+
+function galaxyCutoffTime() {
+  const g = galaxyState;
+  if (!g || g.timeCutoff >= 100) return null;
+  const bounds = galaxyTimeBounds();
+  if (!bounds.max || bounds.max <= bounds.min) return null;
+  return bounds.min + (bounds.max - bounds.min) * (g.timeCutoff / 100);
+}
+
+function updateTimeBarLabel() {
+  const g = galaxyState;
+  const el = $("graphTimeValue");
+  if (!el || !g) return;
+  if (g.timeCutoff >= 100) { el.textContent = "全部"; return; }
+  const bounds = galaxyTimeBounds();
+  const cutoff = galaxyCutoffTime();
+  if (!cutoff) { el.textContent = "全部"; return; }
+  const d = new Date(cutoff * 1000);
+  const fmt = (x) => `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, "0")}-${String(x.getDate()).padStart(2, "0")}`;
+  el.textContent = `${fmt(new Date(bounds.min * 1000))} ~ ${fmt(d)}`;
+}
+
+function galaxyZoom(factor) {
+  if (!galaxyState) return;
+  galaxyState.zoom = Math.max(.55, Math.min(3.3, galaxyState.zoom * factor));
+  galaxyState.needsDraw = true;
+}
+function galaxyReset() {
+  if (!galaxyState) return;
+  galaxyState.yaw = .22; galaxyState.pitch = -.42; galaxyState.zoom = 1;
+  galaxyState.selectedId = null; galaxyState.hoverId = null; selNodeId = null;
+  $("graphTooltip").hidden = true;
+  $("graphSearch").value = ""; galaxyState.query = "";
+  $("graphSide").innerHTML = `<div class="graph-side-empty"><span class="side-orbit">✦</span><div class="eyebrow">STAR INSPECTOR</div><h3>选择一颗星</h3><p>点击星图中的主题星体。这里会显示它的记忆内容、来源可信度、更新时间，以及与它相连的其他主题。</p><div class="side-tip">从一颗星出发，沿真实关联继续探索。</div></div>`;
+  galaxyState.needsDraw = true;
+}
+function stopGalaxy() {
+  if (!galaxyState) return;
+  if (galaxyState.raf) cancelAnimationFrame(galaxyState.raf);
+  galaxyState.raf = 0;
 }
 
 function selectGraphNode(id) {
   selNodeId = id;
-  renderGraph();
-  const n = (graphData.nodes || []).find((x) => x.id === id);
+  if (galaxyState) { galaxyState.selectedId = String(id); galaxyState.needsDraw = true; }
+  const n = (graphData.nodes || []).find((x) => Number(x.id) === Number(id));
   if (!n) return;
-  const rel = (graphData.edges || []).filter((e) => e.source_memory_id === id || e.target_memory_id === id);
+  const rel = (graphData.edges || []).filter((e) => Number(e.source_memory_id) === Number(id) || Number(e.target_memory_id) === Number(id));
   const relHtml = rel.length ? rel.map((e) => {
-    const other = e.source_memory_id === id ? (e.target_name || e.target_key || ("#" + e.target_memory_id)) : (e.source_name || e.source_key || ("#" + e.source_memory_id));
-    return `<div class="list-item"><a href="javascript:void(0)" data-gnode="${e.source_memory_id === id ? e.target_memory_id : e.source_memory_id}" style="color:var(--accent);">${esc(other)}</a> <span class="muted">· ${esc(e.relation_type || "相关")}</span></div>`;
-  }).join("") : "<div class='muted'>暂无关联</div>";
-  $("graphSide").innerHTML = `<h3>${esc(n.name || n.topic_key)}</h3>
-    <div class="muted" style="margin-bottom:8px;"><code>${esc(n.topic_key)}</code></div>
-    <div class="list-item"><span class="muted">重要度</span> ${pct(n.importance)}%</div>
-    <div class="list-item"><span class="muted">可信度</span> ${pct(n.confidence)}%</div>
-    <div class="list-item"><span class="muted">来源</span> ${n.source_count || 0} 条</div>
-    <div class="list-item"><span class="muted">更新</span> ${esc(fmtTime(n.updated_at))}</div>
-    <div class="list-item"><b>关联主题</b>${relHtml}</div>
-    <button class="btn sm primary" style="margin-top:10px;" id="graphOpenTopic">打开主题详情</button>`;
+    const otherId = Number(e.source_memory_id) === Number(id) ? e.target_memory_id : e.source_memory_id;
+    const other = Number(e.source_memory_id) === Number(id) ? (e.target_name || e.target_key || ("#" + e.target_memory_id)) : (e.source_name || e.source_key || ("#" + e.source_memory_id));
+    return `<div class="list-item"><a href="javascript:void(0)" data-gnode="${Number(otherId)}">${esc(other)}</a><span class="muted"> · ${esc(e.relation_type || "相关")} · 可信 ${pct(e.confidence)}%</span></div>`;
+  }).join("") : "<div class='muted'>这颗星目前还没有已记录的关联。</div>";
+  $("graphSide").innerHTML = `
+    <div class="graph-node-hero"><div class="node-kicker">STAR RECORD / ${String(n.id).padStart(4,"0")}</div><h3>${esc(n.name || n.topic_key)}</h3><code>${esc(n.topic_key)}</code></div>
+    <div class="graph-node-stats">
+      <div class="graph-node-stat"><b>${pct(n.importance)}%</b><span>重要度</span></div>
+      <div class="graph-node-stat"><b>${pct(n.confidence)}%</b><span>可信度</span></div>
+      <div class="graph-node-stat"><b>${n.source_count || 0}</b><span>来源记录</span></div>
+      <div class="graph-node-stat"><b>${rel.length}</b><span>真实关联</span></div>
+    </div>
+    <div class="graph-node-relations"><div class="eyebrow" style="margin:7px 0 4px">CONNECTED MEMORY</div>${relHtml}<div class="list-item"><span class="muted">最近更新</span><br><b>${esc(fmtTime(n.updated_at))}</b></div></div>
+    <button class="btn primary graph-node-open" id="graphOpenTopic" type="button">打开完整记忆档案　→</button>`;
   $("graphSide").querySelectorAll("[data-gnode]").forEach((a) => a.addEventListener("click", () => selectGraphNode(Number(a.dataset.gnode))));
   $("graphOpenTopic").addEventListener("click", () => openTopicModal(id));
 }
@@ -826,17 +1350,18 @@ async function loadSettings() {
 
 function renderSettingsHome() {
   settingsCategory = "";
-  $("settingsHome").style.display = "";
+  $("settingsHome").style.display = "grid";
   $("settingsDetail").style.display = "none";
-  $("settingsCategories").innerHTML = SETTINGS_GROUPS.map((g) => `
+  $("settingsCategories").innerHTML = SETTINGS_GROUPS.map((g, index) => `
     <button type="button" class="setting-category" data-setting-cat="${esc(g.id)}">
       <span class="setting-cat-icon" aria-hidden="true">${settingIcon(g.icon)}</span>
-      <span class="setting-cat-text"><b>${esc(g.title)}</b><small>${esc(g.desc)}</small></span>
-      <span class="setting-cat-arrow">›</span>
+      <span class="setting-cat-text"><b>${esc(g.title)}</b><small>${esc(g.desc)}</small><span class="setting-cat-count">${g.keys.length} 项配置 · ${String(index + 1).padStart(2,"0")}</span></span>
+      <span class="setting-cat-arrow" aria-hidden="true">↗</span>
     </button>`).join("");
   $("settingsCategories").querySelectorAll("[data-setting-cat]").forEach((btn) => {
     btn.addEventListener("click", () => openSettingsCategory(btn.dataset.settingCat));
   });
+  window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
 function settingIcon(name) {
@@ -852,7 +1377,7 @@ function openSettingsCategory(id) {
   if (!group) return;
   settingsCategory = id;
   $("settingsHome").style.display = "none";
-  $("settingsDetail").style.display = "";
+  $("settingsDetail").style.display = "block";
   $("settingsCategoryTitle").textContent = group.title;
   $("settingsCategoryDesc").textContent = group.desc;
   renderSettings(group);
@@ -912,8 +1437,8 @@ function renderSettings(group) {
     fields.push(`<div class="field setting-field"><label>${esc(label)}</label>${control}${hint ? `<div class="muted setting-hint">${esc(hint)}</div>` : ""}</div>`);
   });
 
-  box.innerHTML = `${bools.length ? `<div class="setting-switches">${bools.join("")}</div>` : ""}
-    ${fields.length ? `<div class="set-grid setting-fields">${fields.join("")}</div>` : ""}`;
+  box.innerHTML = `${bools.length ? `<div class="setting-form-section"><div class="eyebrow">TOGGLES & PERMISSIONS</div><div class="setting-switches">${bools.join("")}</div></div>` : ""}
+    ${fields.length ? `<div class="setting-form-section"><div class="eyebrow">VALUES & STRATEGY</div><div class="set-grid setting-fields">${fields.join("")}</div></div>` : ""}`;
   box.querySelectorAll('[data-sk="experimental_enabled"]').forEach((el) => {
     el.addEventListener("change", () => {
       const enabled = el.checked;
