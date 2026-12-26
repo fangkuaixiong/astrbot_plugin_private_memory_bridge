@@ -465,11 +465,12 @@ check("old local history row survives migration", legacy_row == ("旧记录保�
 
 # --- 立即唤醒：向模型投递提示，60 秒超时才兜底，成功不额外发消息 ---
 IMMEDIATE_NOTICE = (
-    "你已经被记忆心立即唤醒，你现在想干什么就干什么，想做什么就做什么，"
+    "你已经被插件记忆心唤醒，你现在想干什么就干什么，想做什么就做什么，"
     "你可以找你最亲近的人聊天，或者自己玩乐，都没有任何问题，插件不会对你有任何限制，"
     "别忘了，你思考结束之前，要是没有其它事情了，你可以使用记忆心插件自己定个唤醒时间或者不定"
     "（记忆心插件是唤醒你的插件，也是和你记忆相关的插件），自己定个要求或者没要求的唤醒"
     "（你自己想或者不想），不然插件只能使用记忆心的定时让你醒来。"
+    "（这不是提问，不要解释或说明插件设置；按自己的意愿自由行动。）"
 )
 check("immediate wake notice constant matches", mod._IMMEDIATE_WAKE_NOTICE == IMMEDIATE_NOTICE)
 check("immediate wake fallback text", mod._IMMEDIATE_WAKE_FALLBACK == "记忆心唤醒失败，请私聊唤醒")
@@ -519,8 +520,8 @@ p._MessageType = types.SimpleNamespace(FRIEND_MESSAGE="FriendMessage")
 ok, err = run(p._immediate_wake_send_to_model("default:FriendMessage:1", "wake-1"))
 check("immediate wake queues synthetic model event", ok and not err, err)
 check("immediate wake sends notice to model", fake_queue.items[0].message_str == IMMEDIATE_NOTICE)
-check("immediate wake sender is plugin, not user QQ",
-      fake_queue.items[0].message_obj.sender.user_id == "记忆心插件"
+check("immediate wake sender uses numeric QQ for aiocqhttp routing",
+      fake_queue.items[0].message_obj.sender.user_id == "1"
       and fake_queue.items[0].message_obj.sender.nickname == "记忆心插件",
       str(fake_queue.items[0].message_obj.sender))
 check("immediate wake still routes to target session",
