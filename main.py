@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.6.19
+"""记忆心 v1.6.20
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -74,7 +74,7 @@ if _WAKE_TOOL_DECORATOR is None:
         return lambda f: f
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.6.19"
+_VERSION = "1.6.20"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 _WAKE_NOTICE_MARK = "<!--private-memory-bridge-wake-->"
 
@@ -2576,7 +2576,10 @@ class PrivateMemoryBridge(Star):
         msg.self_id = ""
         msg.session_id = target_id
         msg.message_id = "pmb_immediate_" + wake_id
-        msg.sender = MessageMember(user_id=target_id, nickname=target_id)
+        # 发送者标为插件自身，而不是目标用户 QQ 号；否则 User ID 提示会让模型
+        # 误以为这条立即唤醒是主人发来的提问。UMO 仍由 platform/type/session_id 决定，
+        # 消息照常投递到目标私聊。
+        msg.sender = MessageMember(user_id="记忆心插件", nickname="记忆心插件")
         msg.message = [Plain(text=_IMMEDIATE_WAKE_NOTICE)]
         msg.message_str = _IMMEDIATE_WAKE_NOTICE
         msg.raw_message = None

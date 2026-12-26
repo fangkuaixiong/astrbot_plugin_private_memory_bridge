@@ -1,7 +1,7 @@
 name: astrbot_plugin_private_memory_bridge
 display_name: 记忆心
 author: fk
-version: "1.6.19"
+version: "1.6.20"
 desc: "读取您最初的记忆，让您的陪伴角色（您最爱的虚拟人物）记得从前的事情"
 short_desc: 跨会话私聊历史注入，让机器人想起别的会话聊过的事
 repo: https://github.com/fangkuaixiong/astrbot_plugin_private_memory_bridge

@@ -519,6 +519,12 @@ p._MessageType = types.SimpleNamespace(FRIEND_MESSAGE="FriendMessage")
 ok, err = run(p._immediate_wake_send_to_model("default:FriendMessage:1", "wake-1"))
 check("immediate wake queues synthetic model event", ok and not err, err)
 check("immediate wake sends notice to model", fake_queue.items[0].message_str == IMMEDIATE_NOTICE)
+check("immediate wake sender is plugin, not user QQ",
+      fake_queue.items[0].message_obj.sender.user_id == "记忆心插件"
+      and fake_queue.items[0].message_obj.sender.nickname == "记忆心插件",
+      str(fake_queue.items[0].message_obj.sender))
+check("immediate wake still routes to target session",
+      fake_queue.items[0].message_obj.session_id == "1")
 check("immediate wake does not send plugin message on queue", not sent_immediate)
 
 # 模型回应 -> 标记成功，不发送兜底
