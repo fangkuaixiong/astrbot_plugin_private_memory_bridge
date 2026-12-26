@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""v1.6.15 WebUI 星图与设置工作台静态回归检查。"""
+"""v1.6.16 WebUI 星图与设置工作台静态回归检查。"""
 from html.parser import HTMLParser
 from pathlib import Path
 import re

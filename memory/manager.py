@@ -27,6 +27,46 @@ _DEFAULT_BATCH = 12
 _DEFAULT_TIMEOUT = 20
 
 
+
+def _resolve_message_row(conn, message_id):
+    """把来源里的 message_id 解析为本地 messages 行。
+
+    旧版 collect_turn 曾把平台消息 ID（如 QQ 官方 ROBOT1.0_...）写进
+    memory_sources/memory_candidates 的 INTEGER 列；这类值不是本地行号，
+    这里按 messages.source_message_id 反查，查不到返回 None，不抛异常。
+    """
+    raw = str(message_id or "").strip()
+    if not raw:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT id, text, conversation_id, ts FROM messages WHERE id=?", (int(raw),)
+        ).fetchone()
+        if row is not None:
+            return row
+    except (TypeError, ValueError):
+        pass
+    try:
+        return conn.execute(
+            "SELECT id, text, conversation_id, ts FROM messages "
+            "WHERE source_message_id=? ORDER BY id DESC LIMIT 1",
+            (raw,),
+        ).fetchone()
+    except Exception:
+        return None
+
+
+def _normalize_local_message_id(conn, message_id):
+    """把来源 message_id 规范成本地 messages.id；无法解析时返回 None。"""
+    row = _resolve_message_row(conn, message_id)
+    if row is None:
+        return None
+    try:
+        return int(row[0])
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
 class MemoryManager:
     def __init__(self, plugin):
         self.plugin = plugin
@@ -94,10 +134,11 @@ class MemoryManager:
             conn = self._db(owner)
             if conn is None:
                 return False
+            local_message_id = _normalize_local_message_id(conn, message_id)
             store.add_candidate(
                 conn, owner, content, candidate_type="turn", importance=0.5,
                 status="pending", conversation_id=conversation_id,
-                message_id=message_id, ts=ts,
+                message_id=local_message_id, ts=ts,
             )
             # 待整理队列也要有界：只限制 pending，已处理候选保留作审计记录。
             try:
@@ -465,7 +506,7 @@ class MemoryManager:
             conflict_mode = str(self._cfg("memory_conflict_mode", "cautious") or "cautious").lower()
             first = rows[0] if rows else {}
             conv_id = str(first.get("conversation_id") or "")
-            msg_id = first.get("message_id")
+            msg_id = _normalize_local_message_id(conn, first.get("message_id"))
             ts = store.now_ts()
             for item in items:
                 action = item.get("action") or "add"
@@ -480,7 +521,7 @@ class MemoryManager:
                             conn, owner, item["topic_key"], item["topic_name"], item["content"],
                             importance=item["importance"], confidence=item["confidence"],
                             source_type=item["source_type"],
-                            message_id=item.get("source_message_id") or msg_id,
+                            message_id=_normalize_local_message_id(conn, item.get("source_message_id") or msg_id),
                             conversation_id=conv_id,
                             reason=("extract:" + (item.get("reason") or action))[:200],
                             changed_by="extractor", ts=ts,
@@ -920,18 +961,12 @@ class MemoryManager:
             sources = store.list_sources(conn, mid, limit=50)
             # 来源附上原始聊天文本（若原始消息仍在）
             for s in sources:
-                if s.get("message_id"):
-                    row = conn.execute(
-                        "SELECT text, conversation_id, ts FROM messages WHERE id=?",
-                        (int(s["message_id"]),),
-                    ).fetchone()
-                    if row is not None:
-                        s["excerpt"] = str(row[0] or "")[:300]
-                        s["conversation_id"] = s.get("conversation_id") or row[1]
-                        s["message_ts"] = row[2]
-                        s["original_available"] = True
-                    else:
-                        s["original_available"] = False
+                row = _resolve_message_row(conn, s.get("message_id")) if s.get("message_id") else None
+                if row is not None:
+                    s["excerpt"] = str(row[1] or "")[:300]
+                    s["conversation_id"] = s.get("conversation_id") or row[2]
+                    s["message_ts"] = row[3]
+                    s["original_available"] = True
                 else:
                     s["original_available"] = False
             revisions = store.list_revisions(conn, memory_id=mid, limit=50)
@@ -1113,13 +1148,14 @@ class MemoryManager:
             item = validate_candidate(json.loads(rec.get("payload") or "{}"))
             conn.execute("BEGIN IMMEDIATE")
             existing = store.get_topic(conn, owner, topic_key=item["topic_key"])
+            resolved_msg_id = _normalize_local_message_id(conn, rec.get("message_id"))
             if existing is None:
                 mid, created = store.create_topic(
                     conn, owner, item["topic_key"], item["topic_name"], item["content"],
                     importance=item["importance"], confidence=item["confidence"],
                     source_type=item["source_type"],
                     conversation_id=str(rec.get("conversation_id") or ""),
-                    message_id=rec.get("message_id"),
+                    message_id=resolved_msg_id,
                     reason="conflict_accepted:" + item["reason"], changed_by="user",
                 )
             else:
@@ -1136,7 +1172,7 @@ class MemoryManager:
                     reason="conflict_accepted:" + item["reason"], changed_by="user",
                     source_type=item["source_type"],
                     conversation_id=str(rec.get("conversation_id") or ""),
-                    message_id=rec.get("message_id"),
+                    message_id=resolved_msg_id,
                 )
             self._link_related_topics(conn, owner, mid, ts=store.now_ts())
             conn.execute(
@@ -1405,13 +1441,11 @@ class MemoryManager:
                 msg_id = src.get("message_id")
                 if msg_id is not None:
                     try:
-                        raw = conn.execute(
-                            "SELECT text, conversation_id, ts FROM messages WHERE id=?", (int(msg_id),)
-                        ).fetchone()
+                        raw = _resolve_message_row(conn, msg_id)
                         if raw is not None:
-                            ref["excerpt"] = str(raw[0] or "")[:140]
-                            ref["conversation_id"] = ref["conversation_id"] or str(raw[1] or "")
-                            ref["message_ts"] = raw[2]
+                            ref["excerpt"] = str(raw[1] or "")[:140]
+                            ref["conversation_id"] = ref["conversation_id"] or str(raw[2] or "")
+                            ref["message_ts"] = raw[3]
                             ref["original_available"] = True
                         else:
                             ref["original_available"] = False
@@ -1506,10 +1540,9 @@ class MemoryManager:
                 excerpts = []
                 for s in store.list_sources(conn, topic_id, limit=20):
                     if s.get("message_id"):
-                        row = conn.execute("SELECT text FROM messages WHERE id=?",
-                                           (int(s["message_id"]),)).fetchone()
-                        if row is not None and row[0]:
-                            excerpts.append(str(row[0])[:300])
+                        row = _resolve_message_row(conn, s["message_id"])
+                        if row is not None and row[1]:
+                            excerpts.append(str(row[1])[:300])
                 topic["_old_contents"] = old_contents
                 return topic, excerpts
             except Exception:

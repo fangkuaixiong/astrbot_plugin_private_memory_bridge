@@ -1,3 +1,10 @@
+## v1.6.16
+
+- 修复打开主题详情时报 `invalid literal for int() with base 10` 的问题：旧版 `collect_turn` 曾把平台消息 ID（如 QQ 官方 `ROBOT1.0_...`）写进 `memory_sources.message_id`，主题详情/画像/重新整理再按本地 `messages.id` 做 `int()` 转换时失败。
+- 新增安全解析：先按本地行号查 `messages.id`，不是数字或查不到时按 `messages.source_message_id` 反查，查不到只标记 `original_available=false`，不抛异常。
+- `collect_turn`、整理落库、冲突确认现在把平台消息 ID 规范成本地 `messages.id` 再写来源；旧库中已存在的平台 ID 来源无需迁移，读取时自动按 `source_message_id` 回溯。
+- 补充非数字平台消息 ID 的主题详情、画像、候选规范化回归测试。
+
 ## v1.6.15
 
 - 记忆中心顶部面包屑的英文「MEMORY ATLAS」改为插件名「记忆心」，与左侧品牌名一致。

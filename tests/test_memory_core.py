@@ -571,5 +571,38 @@ def run_all(base):
     except Exception:
         pass
 
+
+    # 26. 平台消息 ID（非数字）来源：主题详情/画像不报错，且能按 source_message_id 追溯
+    conn9 = plugin._local_db(owner)
+    cols9 = {r[1] for r in conn9.execute("PRAGMA table_info(messages)")}
+    if "source_message_id" not in cols9:
+        conn9.execute("ALTER TABLE messages ADD COLUMN source_message_id TEXT")
+    conn9.execute("INSERT INTO messages(conversation_id, role, text, ts, source_message_id) VALUES('conv-p','user','平台消息ID测试',strftime('%s','now'),'ROBOT1.0_test_platform_id')")
+    conn9.commit()
+    platform_row_id = int(conn9.execute("SELECT id FROM messages WHERE source_message_id='ROBOT1.0_test_platform_id'").fetchone()[0])
+    plat_mid, _created = store.create_topic(
+        conn9, owner, "platform_id_test", "平台来源测试", "验证非数字消息 ID 不会导致详情加载失败",
+        source_type="explicit", message_id="ROBOT1.0_test_platform_id",
+        conversation_id="conv-p", reason="test", changed_by="user",
+    )
+    conn9.commit()
+    detail_plat = mem.topic_detail(owner, plat_mid)
+    check("非数字平台消息 ID 的主题详情不报错", detail_plat.get("ok") is True, str(detail_plat)[:120])
+    src_plat = (detail_plat.get("sources") or [{}])[0]
+    check("非数字平台消息 ID 可按 source_message_id 追溯原文",
+          src_plat.get("original_available") is True and "平台消息ID测试" in str(src_plat.get("excerpt") or ""))
+    prof = mem.profile(owner)
+    check("画像遇到非数字来源 ID 不报错", prof.get("ok") is True)
+    check("collect_turn 会把平台消息 ID 规范成本地行号",
+          mem.collect_turn(owner, "conv-p", "平台 id 采集测试文本", "助手回复内容够长", "ROBOT1.0_test_platform_id") is True)
+    c_p = plugin._local_db(owner)
+    cand_id = c_p.execute("SELECT message_id FROM memory_candidates WHERE content LIKE '%平台 id 采集测试文本%' ORDER BY id DESC LIMIT 1").fetchone()[0]
+    check("候选保存的是本地 messages.id", cand_id == platform_row_id, "%r != %r" % (cand_id, platform_row_id))
+    try:
+        conn9.close()
+        c_p.close()
+    except Exception:
+        pass
+
 if __name__ == "__main__":
     sys.exit(main())

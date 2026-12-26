@@ -1,4 +1,4 @@
-// 记忆心 v1.6.15 · MEMORY COSMOS 记忆中心前端
+// 记忆心 v1.6.16 · MEMORY COSMOS 记忆中心前端
 const $ = (id) => document.getElementById(id);
 
 function getBridge() {
