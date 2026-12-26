@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.6.17
+"""记忆心 v1.6.18
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -74,7 +74,7 @@ if _WAKE_TOOL_DECORATOR is None:
         return lambda f: f
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.6.17"
+_VERSION = "1.6.18"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 _WAKE_NOTICE_MARK = "<!--private-memory-bridge-wake-->"
 
@@ -87,6 +87,19 @@ _DEFAULT_WAKE_NOTICE = (
     "（记忆心插件是唤醒你的插件，也是和你记忆相关的插件），自己定个要求或者没要求的唤醒"
     "（你自己想或者不想），不然插件只能使用记忆心的定时让你醒来。"
 )
+
+# 主人通过 WebUI「立即唤醒」触发时，把这段话作为合成用户消息送入模型，让模型自己决定回应。
+_IMMEDIATE_WAKE_NOTICE = (
+    "你已经被记忆心立即唤醒，你现在想干什么就干什么，想做什么就做什么，"
+    "你可以找你最亲近的人聊天，或者自己玩乐，都没有任何问题，插件不会对你有任何限制，"
+    "别忘了，你思考结束之前，要是没有其它事情了，你可以使用记忆心插件自己定个唤醒时间或者不定"
+    "（记忆心插件是唤醒你的插件，也是和你记忆相关的插件），自己定个要求或者没要求的唤醒"
+    "（你自己想或者不想），不然插件只能使用记忆心的定时让你醒来。"
+)
+_IMMEDIATE_WAKE_FALLBACK = "记忆心唤醒失败，请私聊唤醒"
+_IMMEDIATE_WAKE_EXTRA = "_pmb_immediate_wake_id"
+_IMMEDIATE_WAKE_TIMEOUT = 60.0
+
 
 # 无记忆注入时给模型的状态说明（说清状态 + 行为边界，不诱导编造）
 _NO_RECALL_NOTICES = {
@@ -624,6 +637,10 @@ class PrivateMemoryBridge(Star):
         # 不持久化事件对象，重启后须等目标私聊再次发言才能启用工具循环。
         self._wake_last_event = None
         self._wake_last_event_umo = ""
+        # 立即唤醒：向事件队列投递合成私聊事件，等待模型 60 秒内真实回复；
+        # 超时未回复才发送兜底提示，成功则不额外发任何消息。
+        self._immediate_wakes = {}
+        self._immediate_wake_lock = threading.Lock()
         # 跨轮关键词复用: umo -> (keywords, timestamp); 仅缓存关键词, 不缓存注入文本
         self._last_recall = {}
         self._local_state_lock = threading.RLock()
@@ -2486,15 +2503,151 @@ class PrivateMemoryBridge(Star):
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    async def api_wake_now(self, payload=None):
-        """WebUI 立即唤醒按钮。"""
+    # ---------------- 立即唤醒：向模型投递合成私聊事件 ----------------
+
+    def _immediate_wake_mark(self):
+        return "%s-%s" % (int(time.time() * 1000), os.getpid())
+
+    def _immediate_wake_pending(self):
+        with self._immediate_wake_lock:
+            return dict(self._immediate_wakes)
+
+    def _immediate_wake_finish(self, wake_id, reason, text=""):
+        entry = None
+        with self._immediate_wake_lock:
+            entry = self._immediate_wakes.pop(wake_id, None)
+        state = self._wake_state()
+        state["history"].append({
+            "ts": time.time(), "umo": (entry or {}).get("umo", ""),
+            "text": str(text or "")[:120], "mode": "immediate",
+            "ok": reason == "model_replied", "error": reason,
+            "planned_minutes": float(self._wake_num("self_wake_interval_min", 60, 1, 1440)),
+        })
+        state["history"] = state["history"][-30:]
+        self._wake_state_save()
+        if reason == "timeout":
+            try:
+                asyncio.get_running_loop().create_task(
+                    self._immediate_wake_timeout_fallback((entry or {}).get("umo", ""))
+                )
+            except RuntimeError:
+                # 无运行中的事件循环（例如测试里直接调用）时仍执行兜底发送。
+                try:
+                    asyncio.run(self._wake_send(_IMMEDIATE_WAKE_FALLBACK, (entry or {}).get("umo", "")))
+                except Exception as exc:
+                    logger.debug("[private-memory-bridge] 立即唤醒兜底发送失败: %s", exc)
+            except Exception as exc:
+                logger.debug("[private-memory-bridge] 立即唤醒兜底发送失败: %s", exc)
+        return {"ok": reason == "model_replied", "mode": "immediate",
+                "wake_id": wake_id, "reason": reason, "text": text}
+
+    async def _immediate_wake_timeout_fallback(self, umo):
+        """60 秒超时后发送兜底提示。"""
+        try:
+            await self._wake_send(_IMMEDIATE_WAKE_FALLBACK, umo)
+        except Exception as exc:
+            logger.debug("[private-memory-bridge] 立即唤醒兜底发送失败: %s", exc)
+
+    async def _immediate_wake_send_to_model(self, umo, wake_id):
+        """构造合成私聊事件送入 AstrBot 管线，让主模型自己产生回应。"""
+        AstrBotMessage = getattr(self, "_AstrBotMessage", None)
+        MessageMember = getattr(self, "_MessageMember", None)
+        MessageType = getattr(self, "_MessageType", None)
+        if AstrBotMessage is None or MessageMember is None or MessageType is None:
+            try:
+                from astrbot.api.platform import AstrBotMessage, MessageMember, MessageType
+            except Exception:
+                try:
+                    from astrbot.core.platform.astrbot_message import AstrBotMessage, MessageMember
+                    from astrbot.core.platform.message_type import MessageType
+                except Exception as exc:
+                    return False, "AstrBot Message API 不可用: " + str(exc)
+
+        parts = str(umo or "").split(":", 2)
+        if len(parts) != 3 or not all(p.strip() for p in parts):
+            return False, "目标 UMO 无效"
+        platform_id, msg_type, target_id = parts
+        msg = AstrBotMessage()
+        msg.type = MessageType.FRIEND_MESSAGE
+        msg.self_id = ""
+        msg.session_id = target_id
+        msg.message_id = "pmb_immediate_" + wake_id
+        msg.sender = MessageMember(user_id=target_id, nickname=target_id)
+        msg.message = [Plain(text=_IMMEDIATE_WAKE_NOTICE)]
+        msg.message_str = _IMMEDIATE_WAKE_NOTICE
+        msg.raw_message = None
+        msg.timestamp = int(time.time())
+
+        event = None
+        try:
+            platform_manager = getattr(self.context, "platform_manager", None)
+            for inst in (getattr(platform_manager, "platform_insts", None) or []):
+                meta = inst.meta() if callable(getattr(inst, "meta", None)) else None
+                if meta is not None and (getattr(meta, "id", "") == platform_id or getattr(meta, "name", "") == platform_id):
+                    event = inst.create_event(msg)
+                    break
+        except Exception as exc:
+            logger.debug("[private-memory-bridge] 获取平台适配器失败: %s", exc)
+        if event is None:
+            return False, "未找到目标私聊对应的平台适配器"
+
+        try:
+            event.unified_msg_origin = umo
+            event.is_at_or_wake_command = True
+            event.is_wake = True
+            event.call_llm = False
+            event.set_extra(_IMMEDIATE_WAKE_EXTRA, wake_id)
+        except Exception as exc:
+            return False, "事件标记失败: " + str(exc)
+
+        try:
+            queue = self.context.get_event_queue()
+            queue.put_nowait(event)
+        except Exception as exc:
+            return False, "事件队列投递失败: " + str(exc)
+        return True, ""
+
+    async def api_immediate_wake(self, payload=None):
+        """WebUI 立即唤醒：向目标私聊投递合成模型事件，让模型自己回应；60 秒超时才发兜底。"""
         try:
             if not self._dashboard_authenticated():
                 return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
-            result = await self._wake_tick(force=True)
-            return {"ok": bool(result.get("ok")), **result}
+            if not self._cfg("self_wake_enabled", False):
+                return {"ok": False, "error": "自我唤醒未开启"}
+            umo = await self._wake_target_umo()
+            if not umo:
+                return {"ok": False, "error": "请先配置有效的私聊目标 UMO 或 QQ 号"}
+            wake_id = self._immediate_wake_mark()
+            queued, err = await self._immediate_wake_send_to_model(umo, wake_id)
+            if not queued:
+                return {"ok": False, "error": err}
+            with self._immediate_wake_lock:
+                self._immediate_wakes[wake_id] = {"umo": umo, "ts": time.time()}
+            interval = float(self._wake_num("self_wake_interval_min", 60, 1, 1440))
+            state = self._wake_state()
+            state["next_wake_ts"] = time.time() + interval * 60
+            self._wake_state_save()
+
+            async def _watch():
+                try:
+                    await asyncio.sleep(_IMMEDIATE_WAKE_TIMEOUT)
+                except asyncio.CancelledError:
+                    return
+                if wake_id in self._immediate_wake_pending():
+                    self._immediate_wake_finish(wake_id, "timeout")
+            try:
+                asyncio.get_running_loop().create_task(_watch())
+            except Exception:
+                pass
+            return {"ok": True, "mode": "immediate", "wake_id": wake_id,
+                    "umo": umo, "text": "已向模型发送立即唤醒提示",
+                    "next_in": interval * 60}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+
+    async def api_wake_now(self, payload=None):
+        """WebUI 立即唤醒按钮：向模型投递立即唤醒提示，由模型自己回应。"""
+        return await self.api_immediate_wake(payload)
 
     @_WAKE_TOOL_DECORATOR(name="self_wake")
     async def self_wake_tool(self, event: AstrMessageEvent, **kwargs):
@@ -2819,6 +2972,11 @@ class PrivateMemoryBridge(Star):
         平台 message_id 用于与后续 LLM 请求兜底写入幂等去重。
         """
         try:
+            try:
+                if event.get_extra(_IMMEDIATE_WAKE_EXTRA):
+                    return
+            except Exception:
+                pass
             if not self._cfg("enabled", True) or not self._cfg("local_history_enabled", True):
                 return
             try:
@@ -2907,6 +3065,11 @@ class PrivateMemoryBridge(Star):
                 return
 
             text = _current_text(event)
+            try:
+                if event.get_extra(_IMMEDIATE_WAKE_EXTRA):
+                    return
+            except Exception:
+                pass
             try:
                 st = self._wake_state()
                 activity = st.get("last_user_ts_by_umo")
@@ -3309,7 +3472,20 @@ class PrivateMemoryBridge(Star):
                 text = str(getattr(resp, "completion_text", "") or "")
             except Exception:
                 pass
+            try:
+                wake_id = event.get_extra(_IMMEDIATE_WAKE_EXTRA)
+                if wake_id and text.strip():
+                    self._immediate_wake_finish(str(wake_id), "model_replied", text)
+                elif wake_id:
+                    return
+            except Exception:
+                pass
             if text.strip():
+                try:
+                    if event.get_extra(_IMMEDIATE_WAKE_EXTRA):
+                        return
+                except Exception:
+                    pass
                 current_conv = await self._current_conversation_id(str(umo))
                 if current_conv:
                     await asyncio.get_running_loop().run_in_executor(

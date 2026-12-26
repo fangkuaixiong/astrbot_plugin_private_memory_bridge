@@ -463,5 +463,77 @@ check("old local database migrates source_message_id column", "source_message_id
 check("old local history row survives migration", legacy_row == ("旧记录保留", 123.0), str(legacy_row))
 
 
+# --- 立即唤醒：向模型投递提示，60 秒超时才兜底，成功不额外发消息 ---
+IMMEDIATE_NOTICE = (
+    "你已经被记忆心立即唤醒，你现在想干什么就干什么，想做什么就做什么，"
+    "你可以找你最亲近的人聊天，或者自己玩乐，都没有任何问题，插件不会对你有任何限制，"
+    "别忘了，你思考结束之前，要是没有其它事情了，你可以使用记忆心插件自己定个唤醒时间或者不定"
+    "（记忆心插件是唤醒你的插件，也是和你记忆相关的插件），自己定个要求或者没要求的唤醒"
+    "（你自己想或者不想），不然插件只能使用记忆心的定时让你醒来。"
+)
+check("immediate wake notice constant matches", mod._IMMEDIATE_WAKE_NOTICE == IMMEDIATE_NOTICE)
+check("immediate wake fallback text", mod._IMMEDIATE_WAKE_FALLBACK == "记忆心唤醒失败，请私聊唤醒")
+
+p = mod.PrivateMemoryBridge.__new__(mod.PrivateMemoryBridge)
+p.config = {"self_wake_enabled": True, "self_wake_umo": "default:FriendMessage:1",
+            "self_wake_interval_min": 60, "self_wake_mode": "model"}
+p._wake_cache = {"history": []}
+p._wake_last_save_ts = 0.0
+p._wake_save_executor = None
+p._wake_state_path = lambda: None
+p._wake_state_save = lambda *a, **k: None
+p._wake_target_umo = lambda: _coro("default:FriendMessage:1")
+p._dashboard_authenticated = lambda: True
+p._immediate_wakes = {}
+p._immediate_wake_lock = __import__("threading").Lock()
+sent_immediate = []
+async def capture_wake_send(text, umo):
+    sent_immediate.append((text, umo))
+    return True, ""
+p._wake_send = capture_wake_send
+
+# 投递成功 -> 不直接发送任何消息，等待模型回应
+class FakeQueue:
+    def __init__(self): self.items = []
+    def put_nowait(self, item): self.items.append(item)
+    @property
+    def q(self): return self.items
+
+class FakePlatformInst:
+    def meta(self): return types.SimpleNamespace(id="default", name="qq_official")
+    def create_event(self, msg): return types.SimpleNamespace(
+        message_str=msg.message_str, message_obj=msg, _extra={},
+        unified_msg_origin="default:FriendMessage:1",
+        set_extra=lambda k, v: None,
+    )
+
+fake_queue = FakeQueue()
+p.context = types.SimpleNamespace(
+    get_event_queue=lambda: fake_queue,
+    platform_manager=types.SimpleNamespace(platform_insts=[FakePlatformInst()]),
+)
+p._AstrBotMessage = lambda: types.SimpleNamespace()
+p._MessageMember = lambda user_id, nickname: types.SimpleNamespace(user_id=user_id, nickname=nickname)
+p._MessageType = types.SimpleNamespace(FRIEND_MESSAGE="FriendMessage")
+# 直接验证 _immediate_wake_send_to_model 的队列投递与提示文本
+ok, err = run(p._immediate_wake_send_to_model("default:FriendMessage:1", "wake-1"))
+check("immediate wake queues synthetic model event", ok and not err, err)
+check("immediate wake sends notice to model", fake_queue.items[0].message_str == IMMEDIATE_NOTICE)
+check("immediate wake does not send plugin message on queue", not sent_immediate)
+
+# 模型回应 -> 标记成功，不发送兜底
+with p._immediate_wake_lock:
+    p._immediate_wakes["wake-2"] = {"umo": "default:FriendMessage:1", "ts": time.time()}
+res_ok = p._immediate_wake_finish("wake-2", "model_replied", "我起来啦～")
+check("model reply marks immediate wake success", res_ok["ok"] and not sent_immediate)
+check("immediate wake history records model reply", p._wake_cache["history"][-1]["text"] == "我起来啦～")
+
+# 超时 -> 仅发送兜底提示
+with p._immediate_wake_lock:
+    p._immediate_wakes["wake-3"] = {"umo": "default:FriendMessage:1", "ts": time.time()}
+res_to = p._immediate_wake_finish("wake-3", "timeout")
+check("timeout marks immediate wake failure", not res_to["ok"])
+run(asyncio.sleep(0))
+check("timeout sends exact fallback text", sent_immediate and sent_immediate[0][0] == "记忆心唤醒失败，请私聊唤醒", str(sent_immediate))
 print(f"SUMMARY fails={fails}")
 sys.exit(1 if fails else 0)

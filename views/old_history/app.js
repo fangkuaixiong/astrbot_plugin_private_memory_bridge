@@ -416,7 +416,7 @@ async function doWakeNow(btn) {
   btn.disabled = true;
   try {
     const d = await getBridge().apiPost("wake_now", {});
-    msg($("wakeMsg"), d.ok ? ("已唤醒：" + (d.text || "").slice(0, 80)) : ("未执行：" + (d.skipped || d.error || "未知")), !!d.ok);
+    msg($("wakeMsg"), d.ok ? ("已向模型发送立即唤醒提示，等待模型回应…") : ("未执行：" + (d.skipped || d.error || "未知")), !!d.ok);
     await loadWakeStatus();
   } catch (e) {
     msg($("wakeMsg"), "唤醒失败：" + e.message, false);
