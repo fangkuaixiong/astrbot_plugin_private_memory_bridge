@@ -528,6 +528,8 @@ check("immediate wake sender uses numeric QQ for aiocqhttp routing",
       str(fake_queue.items[0].message_obj.sender))
 check("immediate wake still routes to target session",
       fake_queue.items[0].message_obj.session_id == "1")
+check("qq_official synthetic event has empty message_id to avoid invalid msg_id",
+      fake_queue.items[0].message_obj.message_id == "")
 check("immediate wake does not send plugin message on queue", not sent_immediate)
 # QQ 官方平台（实例 ID 与 meta.name 不同）应构造 botpy C2CMessage 占位
 try:

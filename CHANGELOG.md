@@ -1,3 +1,9 @@
+## v1.6.24
+
+- 修复 QQ 官方立即唤醒回消息时的 `40034024 请求参数msg_id无效或越权` 重试：合成事件没有真实 inbound msg_id，构造时清空 `message_id`，使发送走主动发送接口，不再带伪造 msg_id 触发三次重试。
+- 保留 `botpy.message.C2CMessage` 占位与 `sender.user_id` 数字 QQ 号，两台投递路径保持一致。
+- 补充合成事件空 `message_id` 断言。
+
 ## v1.6.23
 
 - 修复 QQ 官方立即唤醒 `raw_message` 占位未生效的问题：UMO 首段是平台实例 ID（如 `default_1906309026`）而非 `qq_official`，改为按匹配到的平台 `meta.name` 判断，才构造 `botpy.message.C2CMessage` 占位，消除 congling 逐条发送的 `unsupported raw_message type NoneType` 警告。

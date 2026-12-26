@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.6.23
+"""记忆心 v1.6.24
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -74,7 +74,7 @@ if _WAKE_TOOL_DECORATOR is None:
         return lambda f: f
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.6.23"
+_VERSION = "1.6.24"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 _WAKE_NOTICE_MARK = "<!--private-memory-bridge-wake-->"
 
@@ -2604,6 +2604,9 @@ class PrivateMemoryBridge(Star):
         # 用匹配到的平台 meta.name 判断是否为 QQ 官方适配器；UMO 首段是实例 ID
         # (如 default_1906309026)，不能直接用它比对 "qq_official"。
         if str(getattr(matched_meta, "name", "") or "").startswith("qq_official"):
+            # 合成消息没有真实 inbound msg_id，发件时不能带伪造的 msg_id，
+            # 否则 QQ 官方报 40034024「msg_id 无效或越权」并重试多次。
+            msg.message_id = ""
             msg.raw_message = None
             try:
                 from botpy.message import C2CMessage as _C2CMessage
