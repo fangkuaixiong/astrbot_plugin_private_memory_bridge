@@ -1879,7 +1879,7 @@ function renderSettings(group) {
     const port = Number(settingsCache.mobile_chat_direct_port || 8790);
     directUrl = `http://${host}:${port}`;
     return `<div class="setting-form-section"><div class="setting-switch" style="border-color:#cfe3ef;background:#f5fbff;min-height:0;align-items:flex-start;gap:12px">
-        <div class="txt" style="flex:1"><b style="color:#2f6280">内置直连网关 · 同局域网不用 Gateway</b><span style="color:#5b6f7b;display:block;margin-top:5px;line-height:1.7">手机和 AstrBot 在同一局域网时，MemoryChat App 的网关地址直接填 <b>${esc(directUrl)}</b>，令牌填上面的「心意连访问令牌」即可，不需要公网、隧道或外部 Gateway。修改端口或开关后点下方保存即可立即生效。</span>
+        <div class="txt" style="flex:1"><b style="color:#2f6280">内置直连网关 · 同局域网不用 Gateway</b><span style="color:#5b6f7b;display:block;margin-top:5px;line-height:1.7">需先到 AstrBot 后台「机器人」页手动添加并启用「心意连」平台适配器，再显式开启上方的「心意连总开关」和本网关（默认关闭；插件不会改写宿主配置）。开启后网关只监听本机内网地址，手机和 AstrBot 在同一局域网时，MemoryChat App 的网关地址填 <b>${esc(directUrl)}</b>（以日志/状态显示的实际内网监听地址为准），令牌填上面的「心意连访问令牌」即可，不需要公网、隧道或外部 Gateway。修改端口或开关后点下方保存即可立即生效。</span>
         <button class="btn sm" id="btnCopyDirectGateway" type="button" style="margin-top:8px">复制直连地址</button></div>
       </div></div>`;
   })();

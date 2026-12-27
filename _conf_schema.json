@@ -288,19 +288,19 @@
   },
   "mobile_chat_enabled": {
     "description": "心意连（手机端联动总开关）",
-    "hint": "开启后允许 MemoryChat Android App 通过内置直连网关或外部 Gateway 与本插件联动，消息自动经过记忆心跨会话记忆注入。",
+    "hint": "默认关闭。需手动开启；开启前请先在 AstrBot 后台「机器人」页手动添加并启用「心意连」平台适配器。插件不会改写宿主 cmd_config.json，也不会自动创建平台或写入访问令牌。",
     "type": "bool",
-    "default": true
+    "default": false
   },
   "mobile_chat_direct_enabled": {
     "description": "内置手机直连网关（同局域网直连）",
-    "hint": "开启后插件自身会在 AstrBot 本机监听一个 MemoryChat 兼容网关，手机和 AstrBot 在同一局域网时可直接连接，不用另装 Gateway、不用公网和隧道。",
+    "hint": "默认关闭。需手动开启；开启后插件会在 AstrBot 本机启动 MemoryChat 兼容网关，仅绑定自动识别的内网地址（不会绑定 0.0.0.0），手机和 AstrBot 在同一局域网时可直接连接。",
     "type": "bool",
-    "default": true
+    "default": false
   },
   "mobile_chat_direct_port": {
     "description": "内置直连网关端口",
-    "hint": "默认 8790。手机端网关地址填 http://AstrBot局域网IP:端口（如 http://10.0.0.211:8790），令牌填上面的心意连访问令牌。修改端口后保存即可自动重启内置网关。",
+    "hint": "默认 8790。手机端网关地址填 http://AstrBot内网IP:端口（以日志或连接状态显示的监听地址为准，如 http://10.0.0.211:8790），令牌填上面的心意连访问令牌。修改端口后保存即可自动重启内置网关。",
     "type": "int",
     "default": 8790,
     "minimum": 1024,

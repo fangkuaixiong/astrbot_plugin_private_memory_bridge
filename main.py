@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆心 v1.6.34
+"""记忆心 v1.7.5
 
 通过 AstrBot ConversationManager 读取/导入私聊会话，并将实时消息写入插件自己的本地 SQLite，
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
@@ -100,7 +100,7 @@ if _WAKE_TOOL_DECORATOR is None:
         return lambda f: f
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.7.2"
+_VERSION = "1.7.5"
 _MOBILE_CHAT_CONTROL_PREFIX = "!!__MEMORYCHAT_CONTROL__!!"
 _MOBILE_CHAT_CONTROL_RESP_PREFIX = "!!__MEMORYCHAT_CONTROL_RESP__!!"
 _INJECT_MARK = "<!--private-memory-bridge-->"
@@ -1652,9 +1652,10 @@ class PrivateMemoryBridge(Star):
         return fallback
 
     async def _conversation_event_times(self, manager, conv_id):
-        """从 AstrBot 的 conversation_events 读取每条消息的真实时间。
+        """从 AstrBot 的 conversation_events 读取全量消息记录 [(role, text, ts)]。
 
-        返回 [(role, text, ts)]，按事件顺序排列。宿主没有该 API 时返回 []。
+        返回按事件顺序排列的完整文本消息，既用于时间对齐，也作为导入的完整数据源。
+        宿主没有该 API 时返回 []。
         """
         try:
             db = getattr(manager, "db", None)
@@ -1685,13 +1686,13 @@ class PrivateMemoryBridge(Star):
                         except Exception:
                             payload = {}
                     msg = payload.get("message", {}) if isinstance(payload, dict) else {}
+                    if not isinstance(msg, dict):
+                        continue
                     role = str(msg.get("role", "") or "").lower()
                     if role not in ("user", "assistant"):
                         continue
-                    text = "".join(
-                        str(c.get("text", "") or "")
-                        for c in (msg.get("content") or [])
-                        if isinstance(c, dict) and c.get("type") == "text"
+                    text = _plain_text(
+                        msg.get("content"), skip_non_text=self._import_text_only()
                     )
                     if not text:
                         continue
@@ -1700,7 +1701,7 @@ class PrivateMemoryBridge(Star):
                     break
             return out
         except Exception as exc:
-            logger.debug("[private-memory-bridge] 读取会话事件时间失败: %s", exc)
+            logger.debug("[private-memory-bridge] 读取会话事件记录失败: %s", exc)
             return []
 
     @staticmethod
@@ -1755,12 +1756,15 @@ class PrivateMemoryBridge(Star):
         return aligned
 
     async def _conversation_records(self, manager, umo, conv_id):
-        """优先从官方 Conversation 对象提取原始 role/content；否则分页读取可读上下文。
+        """读取会话的完整原始消息 [(role, text, ts)]。
 
-        时间优先取 conversation_events 的真实 created_at；取不到时 ts 置 0，
-        不再用导入时间冒充消息时间。
+        AstrBot v4.30+ 的 Conversation.history 只返回最近有限上下文，不能作为全量导入来源。
+        因此先读取 conversation_events 的全量 message.appended 记录；若宿主没有事件表 API
+        或事件记录不比官方接口多，再回退官方 Conversation 对象 / 分页可读上下文，并用事件
+        表补齐时间。事件记录自带 created_at，缺失时间仍保留为 0，不用导入时刻冒充。
         """
         event_rows = await self._conversation_event_times(manager, conv_id)
+        records = []
         try:
             getter = getattr(manager, "get_conversation", None)
             if callable(getter):
@@ -1769,7 +1773,6 @@ class PrivateMemoryBridge(Star):
                 if isinstance(raw_history, str):
                     raw_history = json.loads(raw_history)
                 if isinstance(raw_history, list):
-                    records = []
                     for item in raw_history:
                         role = str(_field(item, "role", "") or "").lower()
                         if role not in ("user", "assistant"):
@@ -1778,38 +1781,42 @@ class PrivateMemoryBridge(Star):
                                               skip_non_text=self._import_text_only())
                         if content:
                             records.append((role, content, self._record_timestamp(item, 0)))
-                    return self._match_event_times(records, event_rows)
         except Exception as exc:
             logger.debug("[private-memory-bridge] 原始会话读取失败，回退分页 API: %s", exc)
 
-        records = []
-        try:
-            page = 1
-            total_pages = 1
-            while page <= min(1000, max(1, total_pages)):
-                lines, pages = await manager.get_human_readable_context(
-                    str(umo), str(conv_id), page=page, page_size=200
-                )
-                try:
-                    total_pages = max(1, int(pages or 1))
-                except (TypeError, ValueError):
-                    total_pages = 1
-                if not lines:
-                    break
-                for line in lines:
-                    value = str(line or "").strip()
-                    if value.startswith("User:"):
-                        role, content = "user", value[5:].strip()
-                    elif value.startswith("Assistant:"):
-                        role, content = "assistant", value[10:].strip()
-                    else:
-                        continue
-                    if content:
-                        records.append((role, content, 0.0))
-                page += 1
-        except Exception as exc:
-            logger.debug("[private-memory-bridge] 分页读取会话失败: %s", exc)
-            return []
+        if not records:
+            try:
+                page = 1
+                total_pages = 1
+                while page <= min(1000, max(1, total_pages)):
+                    lines, pages = await manager.get_human_readable_context(
+                        str(umo), str(conv_id), page=page, page_size=200
+                    )
+                    try:
+                        total_pages = max(1, int(pages or 1))
+                    except (TypeError, ValueError):
+                        total_pages = 1
+                    if not lines:
+                        break
+                    for line in lines:
+                        value = str(line or "").strip()
+                        if value.startswith("User:"):
+                            role, content = "user", value[5:].strip()
+                        elif value.startswith("Assistant:"):
+                            role, content = "assistant", value[10:].strip()
+                        else:
+                            continue
+                        if content:
+                            records.append((role, content, 0.0))
+                    page += 1
+            except Exception as exc:
+                logger.debug("[private-memory-bridge] 分页读取会话失败: %s", exc)
+
+        # 完整事件表比官方有限 history/分页更全时，直接用事件表重建全部 (role, text, ts)。
+        if event_rows and len(event_rows) > len(records):
+            return event_rows
+        if not records:
+            return event_rows
         return self._match_event_times(records, event_rows)
 
     async def _import_history(self, umo, mode="umo", conversation_id=None):
@@ -2793,88 +2800,20 @@ class PrivateMemoryBridge(Star):
         return await self.api_immediate_wake(payload)
 
     # ---------------- 心意连：手机端 ↔ 记忆心联动 ----------------
-    def _find_cmd_config_path(self):
-        """定位 AstrBot 的 cmd_config.json。"""
-        candidates = []
-        try:
-            base = self._local_base_dir()
-            if base:
-                candidates.append(os.path.join(os.path.dirname(base), "cmd_config.json"))
-        except Exception:
-            pass
-        candidates += [
-            "/opt/astrbot/data/cmd_config.json",
-            "/root/data/cmd_config.json",
-            "/opt/astrbot/data/data/cmd_config.json",
-        ]
-        for p in candidates:
-            try:
-                if os.path.isfile(p):
-                    with open(p, encoding="utf-8-sig") as f:
-                        d = json.load(f)
-                    if isinstance(d, dict) and isinstance(d.get("platform"), list) and d.get("dashboard", {}).get("jwt_secret"):
-                        return p, d
-            except Exception:
-                continue
-        return None, None
-
     def _sync_mobile_chat_platform(self):
-        """随总开关自动增删 AstrBot 的 memorychat 平台配置，并热启停适配器实例。"""
-        enabled = bool(self._cfg("mobile_chat_enabled", True))
-        cfg_path, cfg = self._find_cmd_config_path()
-        if cfg_path and cfg is not None:
-            platforms = cfg.get("platform") or []
-            others = [p for p in platforms if str(p.get("type") or "") != "memorychat"]
-            if enabled:
-                others.append({
-                    "id": "memorychat_main",
-                    "type": "memorychat",
-                    "enable": True,
-                    "access_token": str(self._cfg("mobile_chat_token", "") or ""),
-                    "display_name": "心意连",
-                })
-            cfg["platform"] = others
-            tmp = cfg_path + ".tmp_pmb"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(cfg, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, cfg_path)
-            logger.info("[private-memory-bridge] 心意连平台配置已同步 (enabled=%s): %s", enabled, cfg_path)
+        """只同步插件自身的内置直连网关。
 
-        # 热启停运行中的适配器实例（无需重启 AstrBot）
-        pm = getattr(self.context, "platform_manager", None)
-        platform_insts = getattr(pm, "platform_insts", None) if pm is not None else None
-        # Keep the manager's actual mutable list even when it is currently empty;
-        # `or []` would allocate a detached list and make the adapter invisible.
-        insts = platform_insts if isinstance(platform_insts, list) else []
-        mc_cls = _MemoryChatPlatformAdapter
-        if enabled:
-            if mc_cls is not None and not any(str(getattr(getattr(i, "meta", lambda: None)() or None, "name", "")) == "memorychat" for i in insts):
-                try:
-                    loop = asyncio.get_running_loop()
-                    queue = self.context.get_event_queue()
-                    runtime_config = dict(_MOBILECHAT_DEFAULT_CONFIG)
-                    runtime_config["access_token"] = str(self._cfg("mobile_chat_token", "") or "")
-                    inst = mc_cls(runtime_config, {}, queue)
-                    task = loop.create_task(inst.run())
-                    insts.append(inst)
-                    setattr(inst, "_pmb_task", task)
-                    logger.info("[private-memory-bridge] 心意连适配器已热启动")
-                except Exception as exc:
-                    logger.warning("[private-memory-bridge] 心意连适配器热启动失败: %s", exc)
-        else:
-            for inst in list(insts):
-                meta = inst.meta() if callable(getattr(inst, "meta", None)) else None
-                if str(getattr(meta, "name", "")) == "memorychat":
-                    try:
-                        loop = asyncio.get_running_loop()
-                        loop.create_task(inst.terminate())
-                        insts.remove(inst)
-                        task = getattr(inst, "_pmb_task", None)
-                        if task is not None:
-                            task.cancel()
-                        logger.info("[private-memory-bridge] 心意连适配器已热停止")
-                    except Exception as exc:
-                        logger.debug("[private-memory-bridge] 心意连适配器热停止失败: %s", exc)
+        「心意连」平台适配器由 AstrBot 官方的平台管理流程负责：用户需在
+        AstrBot 后台「机器人」页手动添加并启用它。本插件不再读写宿主的
+        cmd_config.json，也不会自行向 platform_manager 注入适配器实例，
+        避免改动宿主配置、令牌与文件权限。
+        """
+        enabled = bool(self._cfg("mobile_chat_enabled", False))
+        if enabled and self._mobile_chat_adapter() is None:
+            logger.info(
+                "[private-memory-bridge] 心意连已开启，但尚未在 AstrBot 后台添加并启用"
+                "「心意连」平台适配器；请在后台「机器人」页手动添加后重启或重载适配器"
+            )
         # 如开启「内置直连网关」，同步启停插件自带 HTTP 服务（同局域网直连）
         try:
             self._sync_embedded_gateway()
@@ -2883,7 +2822,7 @@ class PrivateMemoryBridge(Star):
 
     def _sync_embedded_gateway(self):
         """按心意连总开关与直连配置启停插件内置 Gateway。"""
-        enabled = bool(self._cfg("mobile_chat_enabled", True)) and bool(self._cfg("mobile_chat_direct_enabled", True))
+        enabled = bool(self._cfg("mobile_chat_enabled", False)) and bool(self._cfg("mobile_chat_direct_enabled", False))
         try:
             port = int(self._cfg("mobile_chat_direct_port", 8790) or 8790)
         except (TypeError, ValueError):
@@ -2919,7 +2858,8 @@ class PrivateMemoryBridge(Star):
             except Exception:
                 loop = None
         try:
-            gw = _EmbeddedMemoryChatGateway(self, host="0.0.0.0", port=port, loop=loop)
+            # 不传 host：由内置网关自动选择本机内网地址，避免默认绑定 0.0.0.0
+            gw = _EmbeddedMemoryChatGateway(self, port=port, loop=loop)
             gw.start()
             self._embedded_gateway = gw
         except Exception as exc:
@@ -3512,7 +3452,7 @@ class PrivateMemoryBridge(Star):
     async def _embedded_mobile_chat(self, text, session_id, attachment_ids=None, sender_name="", client_id=""):
         """内置直连网关调用：把手机文本/图片送入心意连适配器并等待回复。"""
         try:
-            if not bool(self._cfg("mobile_chat_enabled", True)):
+            if not bool(self._cfg("mobile_chat_enabled", False)):
                 return {"ok": False, "error": "心意连未开启"}
             control = self._handle_mobile_chat_control(text, client_id=client_id)
             if control is not None:
@@ -3680,7 +3620,7 @@ class PrivateMemoryBridge(Star):
         """心意连：接收手机端消息，走 AstrBot 私聊管线（含记忆心注入）。"""
         try:
             body = await self._mobile_chat_request_body(payload)
-            if not self._cfg("mobile_chat_enabled", True):
+            if not self._cfg("mobile_chat_enabled", False):
                 return {"ok": False, "error": "心意连未开启"}
             if not self._mobile_chat_token_ok(body):
                 if not str(self._cfg("mobile_chat_token", "") or ""):
@@ -3735,7 +3675,7 @@ class PrivateMemoryBridge(Star):
         """心意连：读取指定会话最近模型回复（供旧版 Gateway 轮询）。"""
         try:
             body = await self._mobile_chat_request_body(payload)
-            if not self._cfg("mobile_chat_enabled", True):
+            if not self._cfg("mobile_chat_enabled", False):
                 return {"ok": False, "error": "心意连未开启"}
             if not self._mobile_chat_token_ok(body):
                 if not str(self._cfg("mobile_chat_token", "") or ""):
@@ -3756,16 +3696,20 @@ class PrivateMemoryBridge(Star):
 
     async def api_mobile_chat_status(self, payload=None):
         """心意连：查询适配器运行状态；状态接口同样需要独立访问令牌。"""
-        if not self._cfg("mobile_chat_enabled", True):
+        if not self._cfg("mobile_chat_enabled", False):
             return {"ok": False, "error": "心意连未开启"}
         if not self._mobile_chat_token_ok({}):
             if not str(self._cfg("mobile_chat_token", "") or ""):
                 return {"ok": False, "error": "尚未设置心意连访问令牌，请先在插件设置中配置"}
             return {"ok": False, "error": "心意连访问令牌无效"}
         adapter = self._mobile_chat_adapter()
+        gateway = getattr(self, "_embedded_gateway", None)
         return {"ok": True, "enabled": True,
                 "adapter_ready": adapter is not None,
-                "adapter_id": adapter.meta().id if adapter is not None else ""}
+                "adapter_id": adapter.meta().id if adapter is not None else "",
+                "gateway_running": bool(gateway is not None and getattr(gateway, "running", False)),
+                "gateway_host": getattr(gateway, "host", "") if gateway is not None else "",
+                "gateway_port": int(getattr(gateway, "port", 0) or 0) if gateway is not None else 0}
 
     @_WAKE_TOOL_DECORATOR(name="self_wake")
     async def self_wake_tool(self, event: AstrMessageEvent, **kwargs):
@@ -4921,11 +4865,11 @@ class PrivateMemoryBridge(Star):
             defaults = {
                 "config_preset": "normal",
                 "enabled": True,
-                "mobile_chat_enabled": True,
+                "mobile_chat_enabled": False,
                 "mobile_chat_token": "",
                 "mobile_chat_sender_name": "心意连",
                 "mobile_chat_timeout": 60,
-                "mobile_chat_direct_enabled": True,
+                "mobile_chat_direct_enabled": False,
                 "mobile_chat_direct_port": 8790,
                 "keyword_model_id": "", "custom_keywords": "",
                 "min_keyword_len": 2,
@@ -5409,6 +5353,25 @@ class PrivateMemoryBridge(Star):
                 base = self._local_base_dir()
             except Exception:
                 base = None
+            # 仅含 messages 的历史库可以靠 conversation_id 反查 AstrBot 会话归属，
+            # 再用 md5(UMO)[:16] 与库文件名精确核对；只在哈希吻合时认领，不猜身份。
+            conv_owners = {}
+            try:
+                manager = self._conversation_manager()
+                if manager is not None:
+                    conversations = await manager.get_conversations()
+                    for conv in conversations or []:
+                        cid = _field(conv, "cid") or _field(conv, "conversation_id") or _field(conv, "id")
+                        c_umo = str(
+                            _field(conv, "unified_msg_origin")
+                            or _field(conv, "umo")
+                            or _field(conv, "user_id")
+                            or ""
+                        ).strip()
+                        if cid and c_umo:
+                            conv_owners.setdefault(str(cid), set()).add(c_umo)
+            except Exception as exc:
+                logger.debug("[private-memory-bridge] 历史库反查会话归属失败: %s", exc)
             if base and os.path.isdir(base):
                 for fn in os.listdir(base):
                     if not (fn.startswith("history_") and fn.endswith(".db")):
@@ -5452,8 +5415,9 @@ class PrivateMemoryBridge(Star):
                         except Exception:
                             pass
 
-            # messages 表属于“每 UMO 一库”，但表内没有 owner_umo，无法反向解开文件名哈希。
-            # 这里用已知 owner 的 MD5 文件键做精确匹配；未匹配项作为诊断信息显示，不猜用户身份。
+            # messages 表属于“每 UMO 一库”，表内没有 owner_umo；先用已知 owner 的 MD5
+            # 文件键匹配，未命中时用 conversation_id 反查会话 UMO，并再次核对 MD5 文件键。
+            # 仍然无法匹配的项作为诊断信息显示，不猜用户身份。
             known_keys = {}
             for owner in owners:
                 try:
@@ -5483,6 +5447,32 @@ class PrivateMemoryBridge(Star):
                         except sqlite3.Error:
                             pass
                         matched_owner = known_keys.get(db_key, "")
+                        if not matched_owner and msg_count and conv_owners:
+                            try:
+                                cids = conn.execute(
+                                    "SELECT DISTINCT conversation_id FROM messages "
+                                    "WHERE conversation_id IS NOT NULL AND conversation_id!=''"
+                                ).fetchall()
+                                for (cid,) in cids:
+                                    for candidate in conv_owners.get(str(cid), ()):
+                                        try:
+                                            if hashlib.md5(str(candidate).encode("utf-8")).hexdigest()[:16] == db_key:
+                                                matched_owner = str(candidate)
+                                                break
+                                        except Exception:
+                                            continue
+                                    if matched_owner:
+                                        break
+                            except sqlite3.Error:
+                                pass
+                            if matched_owner:
+                                info = owners.setdefault(
+                                    matched_owner,
+                                    {"owner": matched_owner, "label": "", "topics": 0},
+                                )
+                                if not info.get("label"):
+                                    info["label"] = "私聊 · " + matched_owner[-24:]
+                                known_keys[db_key] = matched_owner
                         record = {"db_key": db_key[:8], "messages": msg_count,
                                   "conversations": conv_count, "matched": bool(matched_owner)}
                         history_databases.append(record)

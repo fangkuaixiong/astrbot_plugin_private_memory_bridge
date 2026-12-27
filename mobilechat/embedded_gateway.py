@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import ipaddress
 import json
 import os
-import tempfile
+import socket
 import threading
 import time
 import uuid
@@ -28,6 +29,63 @@ MAX_JSON_BYTES = 2 * 1024 * 1024
 ALLOWED_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
 
 
+
+
+_LAN_IPV4_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+
+
+def _is_lan_ipv4(value: str) -> bool:
+    """只接受 RFC1918 私有网段的 IPv4 地址，避免把服务暴露到公网/通配地址。"""
+    try:
+        addr = ipaddress.ip_address(str(value or "").strip())
+    except Exception:
+        return False
+    return bool(
+        addr.version == 4
+        and not addr.is_loopback
+        and not addr.is_unspecified
+        and not addr.is_link_local
+        and any(addr in net for net in _LAN_IPV4_NETS)
+    )
+
+
+def detect_lan_ip() -> str:
+    """探测本机默认出口网卡上的内网 IPv4；识别不到则回退 127.0.0.1。"""
+    candidates = []
+    # UDP connect 不会真正发包，只用于让内核选择默认出口地址。
+    for target in (("10.255.255.255", 1), ("8.8.8.8", 80)):
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.connect(target)
+            ip = sock.getsockname()[0]
+            if ip:
+                candidates.append(str(ip))
+        except Exception:
+            pass
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0] if len(info) > 4 else ""
+            if ip:
+                candidates.append(str(ip))
+    except Exception:
+        pass
+    for ip in candidates:
+        if _is_lan_ipv4(ip):
+            return ip
+    return "127.0.0.1"
+
+
 class _GatewayHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -40,9 +98,10 @@ class _GatewayHTTPServer(ThreadingHTTPServer):
 class EmbeddedMemoryChatGateway:
     """Small HTTP server exposing the same endpoints as memory-chat-gateway."""
 
-    def __init__(self, plugin, *, host: str = "0.0.0.0", port: int = 8790, loop=None):
+    def __init__(self, plugin, *, host: str = "", port: int = 8790, loop=None):
         self.plugin = plugin
-        self.host = str(host or "0.0.0.0")
+        # 默认只绑定内网地址；只有显式传入时才会使用指定地址。
+        self.host = str(host or detect_lan_ip())
         self.port = int(port)
         self._loop = loop
         self._server = None
@@ -52,15 +111,11 @@ class EmbeddedMemoryChatGateway:
         self._uploads_dir = self._resolve_uploads_dir()
 
     def _resolve_uploads_dir(self) -> str:
-        try:
-            base = self.plugin._local_base_dir()
-            if base:
-                d = os.path.join(os.path.dirname(base), "mobilechat_uploads")
-                os.makedirs(d, exist_ok=True)
-                return d
-        except Exception:
-            pass
-        d = os.path.join(tempfile.gettempdir(), "memorychat_uploads")
+        """上传文件只写入插件自己的数据目录（data/plugin_data/<plugin_name>/）。"""
+        base = self.plugin._local_base_dir()
+        if not base:
+            raise RuntimeError("插件数据目录不可用，无法保存上传文件")
+        d = os.path.join(os.path.dirname(base), "mobilechat_uploads")
         os.makedirs(d, exist_ok=True)
         return d
 
@@ -254,7 +309,7 @@ class _GatewayRequestHandler(BaseHTTPRequestHandler):
         return True, ""
 
     def _check_link_enabled(self):
-        if not bool(self.gw.plugin._cfg("mobile_chat_enabled", True)):
+        if not bool(self.gw.plugin._cfg("mobile_chat_enabled", False)):
             return False
         return True
 
