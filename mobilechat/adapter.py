@@ -272,6 +272,7 @@ class MemoryChatPlatformAdapter(Platform):
         *,
         sender_name: str = "心意连",
         timeout: float = 60.0,
+        images: list[str] | None = None,
     ) -> str:
         """把手机消息送入 AstrBot 管线，并等待与本次事件 ID 对应的回复。"""
         if _Plain is None:
@@ -295,9 +296,35 @@ class MemoryChatPlatformAdapter(Platform):
             msg.self_id = ""
             msg.session_id = session_id
             msg.message_id = request_id
-            msg.sender = MessageMember(user_id=session_id, nickname=sender_name)
-            msg.message = [_Plain(text=text)]
-            msg.message_str = text
+            sender_label = str(sender_name or "").strip() or "心意连"
+            msg.sender = MessageMember(user_id=f"memorychat:{sender_label}", nickname=sender_label)
+            msg.message = []
+            image_failed = False
+            for image_path in images or []:
+                component = None
+                try:
+                    if _Image is not None and hasattr(_Image, "fromFileSystem"):
+                        component = _Image.fromFileSystem(str(image_path))
+                except Exception:
+                    component = None
+                if component is None:
+                    try:
+                        if _Image is not None:
+                            component = _Image(file=str(image_path))
+                    except Exception:
+                        component = None
+                if component is not None:
+                    msg.message.append(component)
+                else:
+                    image_failed = True
+            effective_text = str(text or "")
+            if image_failed:
+                effective_text = (effective_text + " [图片]" if effective_text else "[图片]")
+            if _Plain is not None and effective_text:
+                msg.message.append(_Plain(text=effective_text))
+            if not msg.message and _Plain is not None:
+                msg.message = [_Plain(text="[图片]")]
+            msg.message_str = effective_text or "[图片]"
             msg.raw_message = None
             msg.timestamp = int(time.time())
 

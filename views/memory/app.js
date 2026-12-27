@@ -28,16 +28,20 @@ let selNodeId = null;
 let galaxyState = null;
 let modalTopic = null;
 let modalMode = "view";
+let mobileData = { users: [], total_memories: 0 };
+let mobileUser = "";
 
 const SOURCE_LABEL = { explicit: "主人明确表达", observed: "多次聊天观察到", inferred: "模型推断（待确认）" };
 const STATUS_LABEL = { active: "生效中", archived: "已归档", deleted: "已删除" };
 const CHANGED_BY_LABEL = { extractor: "后台整理", user: "手动编辑", model: "模型整理", model_tool: "模型工具", plugin: "插件" };
-const PAGE_LABELS = { overview: "总览", topics: "主题记忆", search: "搜索", graph: "关系图", history: "版本历史", settings: "设置" };
+const PAGE_LABELS = { overview: "总览", topics: "主题记忆", search: "搜索", graph: "关系图", history: "版本历史", mobile: "手机端记忆", settings: "设置" };
 
 function updateWorkspaceMeta() {
   const page = $("workspacePageName");
   const owner = $("workspaceOwner");
   if (page) page.textContent = PAGE_LABELS[curPage] || "记忆中心";
+  const ownerWrap = document.querySelector(".top-actions .owner-wrap");
+  if (ownerWrap) ownerWrap.style.display = curPage === "mobile" ? "none" : "";
   if (owner) {
     const selected = $("ownerSel")?.selectedOptions?.[0];
     owner.textContent = curOwner ? (selected?.textContent || shortOwner(curOwner)) : "等待选择用户";
@@ -46,18 +50,20 @@ function updateWorkspaceMeta() {
 }
 
 const SETTINGS_GROUPS = [
-  { id:"general", title:"基础设置", desc:"插件总开关与推荐配置档位。", icon:"settings", keys:["config_preset","enabled"] },
-  { id:"mobile_chat", title:"心意连", desc:"手机端联动、访问控制与独立接口访问令牌配置。", icon:"smartphone", keys:["mobile_chat_enabled","mobile_chat_token","mobile_chat_sender_name","mobile_chat_timeout"] },
-  { id:"self_wake", title:"自我唤醒", desc:"主动联系目标、唤醒方式、免打扰时段与模型权限。", icon:"message-circle-heart", keys:["self_wake_enabled","self_wake_mode","self_wake_interval_min","self_wake_idle_min","self_wake_force_send","self_wake_words","self_wake_tools_enabled","self_wake_model_id","self_wake_umo","self_wake_quiet_hours","self_wake_max_chars","self_wake_timeout","self_wake_detail"] },
+  { id:"general", title:"基础设置", desc:"插件总开关与推荐配置档位；推荐配置档位始终放在第一项。", icon:"settings", keys:["config_preset","enabled"] },
+  { id:"memory", title:"长期记忆", desc:"候选采集、记忆读写权限以及冲突处理方式。", icon:"brain", keys:["memory_center_enabled","memory_extract_enabled","memory_organize_enabled","memory_conflict_mode","memory_tools_read_enabled","memory_tools_write_enabled","memory_tool_delete_enabled"] },
+  { id:"fact_evolution", title:"事实演变与有效期", desc:"明确事实更新、有效时间范围、替代关系和历史恢复。", icon:"git-branch", keys:["memory_fact_update_auto"] },
+  { id:"organize", title:"自动整理", desc:"后台候选整理、将长主题拆为独立原子事实与整理模型。", icon:"sparkles", keys:["memory_organize_batch","memory_organize_min_candidates","memory_organize_interval_min","memory_candidates_max","memory_model_id","memory_model_timeout","memory_auto_split_enabled","memory_auto_split_min_chars","memory_auto_split_interval_min"] },
+  { id:"lifecycle", title:"记忆生命周期", desc:"增量原始聊天索引、精确重复事实合并。只合并完全相同的事实，保留来源和版本。", icon:"refresh-cw", keys:["memory_lifecycle_enabled","memory_message_fts_batch"] },
+  { id:"episodic", title:"情景记忆", desc:"跨轮滚动会话摘要。原始聊天仍完整保留，摘要仅作检索线索。", icon:"history", keys:["memory_session_summary_enabled","memory_session_summary_min_messages"] },
+  { id:"injection", title:"记忆注入", desc:"控制每轮召回多少条记忆，以及注入长度与相关度。", icon:"book-open", keys:["memory_inject_enabled","memory_inject_top_k","memory_inject_max_chars","memory_min_score"] },
+  { id:"semantic", title:"语义与关联检索", desc:"可选 Embedding、时间线索、多跳关联、证据排序和原始来源回溯。", icon:"brain", keys:["memory_semantic_enabled","memory_embedding_provider_id","memory_semantic_timeout","memory_semantic_backfill_batch","memory_relation_recall_enabled","memory_relation_limit","memory_relation_max_depth","memory_rerank_enabled","memory_source_context_enabled","memory_source_context_radius","memory_source_context_limit","memory_time_aware_enabled","memory_semantic_candidate_limit","memory_embedding_cache_size"] },
+  { id:"feedback", title:"反馈与评测", desc:"记录命中反馈，支持标记有帮助、不相关或已纠正。检索回归集与性能基准由离线测试运行。", icon:"message-square-heart", keys:["memory_retrieval_feedback_enabled","memory_retrieval_debug"] },
   { id:"history", title:"历史检索", desc:"历史搜索策略、关键词、召回数量和注入预算。", icon:"search", keys:["search_mode","keyword_model_id","keyword_model_timeout","keyword_cache_ttl","custom_keywords","max_entries","max_chars","max_chars_per_entry","min_keyword_len","recent_skip_count"] },
   { id:"storage", title:"数据管理", desc:"本地聊天数据库、历史导入、缓存与保留上限。", icon:"database", keys:["local_history_enabled","local_history_max","local_cache_ttl","import_text_only","max_conversations","max_cache_chars_per_user"] },
   { id:"context", title:"上下文管理", desc:"跨重启上下文快照、自适应召回与事实记忆注入。", icon:"layers", keys:["context_snapshot_enabled","context_snapshot_rounds","context_snapshot_chars","adaptive_recall_enabled","near_decay_rate","fact_max_items"] },
-  { id:"memory", title:"长期记忆", desc:"候选采集、模型读写权限以及冲突处理方式。", icon:"brain", keys:["memory_center_enabled","memory_extract_enabled","memory_organize_enabled","memory_conflict_mode","memory_tools_read_enabled","memory_tools_write_enabled","memory_tool_delete_enabled"] },
-  { id:"organize", title:"自动整理", desc:"后台批量整理、候选队列上限与整理模型。", icon:"sparkles", keys:["memory_organize_batch","memory_organize_min_candidates","memory_organize_interval_min","memory_candidates_max","memory_model_id","memory_model_timeout"] },
-  { id:"injection", title:"记忆注入", desc:"控制每轮召回多少条主题记忆，以及注入长度与相关度。", icon:"book-open", keys:["memory_inject_enabled","memory_inject_top_k","memory_inject_max_chars","memory_min_score"] },
-  { id:"semantic", title:"语义与关联检索", desc:"可选 Embedding、时间线索、有界多跳主题关联、证据二次排序和原始聊天来源回溯；关闭语义检索时继续使用本地 FTS5。", icon:"brain", keys:["memory_semantic_enabled","memory_embedding_provider_id","memory_semantic_timeout","memory_semantic_backfill_batch","memory_relation_recall_enabled","memory_relation_limit","memory_relation_max_depth","memory_rerank_enabled","memory_source_context_enabled","memory_source_context_radius","memory_source_context_limit","memory_time_aware_enabled"] },
-  { id:"fact_evolution", title:"事实演变管理", desc:"自动处理主人明确纠正的事实；含糊冲突保留为待确认记录，旧版本可恢复。", icon:"git-branch", keys:["memory_fact_update_auto"] },
-  { id:"retrieval_debug", title:"检索诊断", desc:"查看命中原因、评分与关联路径；仅输出诊断元数据，不记录完整聊天正文。", icon:"activity", keys:["memory_retrieval_debug"] },
+  { id:"mobile_chat", title:"心意连", desc:"手机端联动、内置直连网关与访问令牌配置。", icon:"smartphone", keys:["mobile_chat_enabled","mobile_chat_token","mobile_chat_sender_name","mobile_chat_timeout","mobile_chat_direct_enabled","mobile_chat_direct_port"] },
+  { id:"self_wake", title:"自我唤醒", desc:"主动联系目标、唤醒方式、免打扰时段与模型权限。", icon:"message-circle-heart", keys:["self_wake_enabled","self_wake_mode","self_wake_interval_min","self_wake_idle_min","self_wake_force_send","self_wake_words","self_wake_tools_enabled","self_wake_model_id","self_wake_umo","self_wake_quiet_hours","self_wake_max_chars","self_wake_timeout","self_wake_detail"] },
   { id:"experimental", title:"实验功能与诊断", desc:"实验功能默认关闭；开启总开关后才能使用 Single-Flight。", icon:"flask-conical", keys:["experimental_enabled","singleflight_enabled","singleflight_timeout","singleflight_pending_max","debug_logging"] },
 ];
 
@@ -71,12 +77,43 @@ function setMsg(el, text, ok) {
   el.textContent = text || "";
   el.className = "msg " + (ok ? "ok" : "err");
 }
+async function copyToClipboard(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (e) {}
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch (e) { return false; }
+}
 function fmtTime(ts) {
   if (!ts) return "—";
   const d = new Date(Number(ts) * 1000);
   if (isNaN(d.getTime())) return "—";
   const p = (n) => String(n).padStart(2, "0");
   return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+}
+function localDateInput(ts) {
+  if (!ts) return "";
+  const d = new Date(Number(ts) * 1000);
+  if (isNaN(d.getTime())) return "";
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function localDateToTs(value) {
+  if (!value) return null;
+  const n = new Date(value).getTime();
+  return Number.isFinite(n) ? Math.floor(n / 1000) : null;
 }
 function pct(v) { return Math.round(Math.max(0, Math.min(1, Number(v) || 0)) * 100); }
 function shortOwner(o) {
@@ -122,6 +159,8 @@ function bindEvents() {
   }));
   let qTimer = null;
   $("topicQ").addEventListener("input", () => { clearTimeout(qTimer); qTimer = setTimeout(() => { topicQ = $("topicQ").value.trim(); loadTopics(); }, 220); });
+  let mobileQTimer = null;
+  $("mobileQ").addEventListener("input", () => { clearTimeout(mobileQTimer); mobileQTimer = setTimeout(() => { if (curPage === "mobile") loadMobilePage(); }, 220); });
   const lm = $("linkManageMemories");
   if (lm) lm.addEventListener("click", () => switchPage("topics"));
   document.querySelectorAll("[data-sq]").forEach((b) => b.addEventListener("click", () => { $("searchQ").value = b.dataset.sq; doSearch(); }));
@@ -233,10 +272,12 @@ function switchPage(p) {
     else b.removeAttribute("aria-current");
   });
   document.querySelectorAll(".page").forEach((s) => s.classList.toggle("on", s.id === "page-" + p));
+  if (p === "mobile" && $("globalMsg")) setMsg($("globalMsg"), "", true);
   updateWorkspaceMeta();
   reloadPage();
 }
 async function reloadPage() {
+  if (curPage === "mobile") return loadMobilePage();
   if (!curOwner) return;
   if (curPage === "overview") return loadOverview();
   if (curPage === "topics") return loadTopics();
@@ -450,6 +491,191 @@ async function loadTopics() {
   }));
 }
 
+function renderMobilePills() {
+  const box = $("mobileUserPills");
+  if (!box) return;
+  const users = mobileData.users || [];
+  const total = mobileData.total_memories || 0;
+  const buttons = [`<button class="pill ${mobileUser === "" ? "on" : ""}" type="button" data-mobile-user="">全部（${total}）</button>`];
+  users.forEach((u) => {
+    const label = (u.bound ? u.name : "旧手机会话") + "（" + (u.topic_count || 0) + "）";
+    buttons.push(`<button class="pill ${mobileUser === u.key ? "on" : ""}" type="button" data-mobile-user="${esc(u.key)}">${esc(label)}</button>`);
+  });
+  box.innerHTML = buttons.join("");
+  box.querySelectorAll("[data-mobile-user]").forEach((b) => b.addEventListener("click", () => {
+    mobileUser = b.dataset.mobileUser || "";
+    renderMobilePills();
+    renderMobileSummary();
+    renderMobileMemories();
+  }));
+}
+
+function renderMobileSummary() {
+  const box = $("mobileSummary");
+  if (!box) return;
+  const users = mobileData.users || [];
+  const selected = users.find((u) => u.key === mobileUser);
+  if (selected) {
+    box.innerHTML = `<div class="row between" style="gap:10px;flex-wrap:wrap;"><div><b>${esc(selected.name)}</b> ${selected.bound ? '<span class="badge explicit">已绑定唯一码</span>' : '<span class="badge">未绑定用户名</span>'}</div><span class="muted">设备 ${esc(selected.device_short || "—")} · 手机会话 ${(selected.umos || []).length} 个 · 主题记忆 ${selected.topic_count || 0} 条 · 原子条目 ${selected.item_count || 0} 条</span></div>`;
+    return;
+  }
+  const bound = users.filter((u) => u.bound).length;
+  const unbound = users.filter((u) => !u.bound).length;
+  box.innerHTML = `<div class="row between" style="gap:10px;flex-wrap:wrap;"><div><b>手机端记忆总览</b> <span class="badge observed">${users.length} 个用户分组</span></div><span class="muted">已绑定用户名 ${bound} 个${unbound ? " · 未绑定旧会话分组 " + unbound + " 个" : ""} · 共 ${mobileData.total_memories || 0} 条主题记忆</span></div>`;
+}
+
+function renderMobileMemories() {
+  const box = $("mobileMemoryList");
+  if (!box) return;
+  const all = mobileData.users || [];
+  const users = mobileUser ? all.filter((u) => u.key === mobileUser) : all;
+  const rows = [];
+  users.forEach((u) => (u.memories || []).forEach((m) => rows.push({ u, m })));
+  if (!rows.length) {
+    box.innerHTML = `<div class="panel empty">${mobileUser ? "这个用户名下还没有可显示的记忆。" : "还没有手机端记忆。先在手机 App 通过「心意连」聊几条并触发记忆整理后再来看。"}</div>`;
+    return;
+  }
+  box.innerHTML = rows.map(({ u, m }) => {
+    const items = m.items || [];
+    const bodyHtml = items.length
+      ? items.map((it) => `<div style="padding:4px 0;border-bottom:1px dashed rgba(0,0,0,.06);line-height:1.65;">${it.pinned ? "<b>[固定]</b> " : ""}${esc(it.content)}</div>`).join("")
+      : esc(m.content || m.summary || "（暂无正文）");
+    const badge = `<span class="badge ${esc(m.status)}">${esc(STATUS_LABEL[m.status] || m.status)}</span>`;
+    return `<div class="card topic-card" data-owner="${esc(m.owner_umo)}" data-id="${Number(m.topic_id)}" data-name="${esc(m.topic_name)}">
+      <div class="row between"><span class="name">${esc(m.topic_name)}</span><span>${badge}</span></div>
+      <div class="muted" style="margin-top:2px;">${u.bound ? esc(u.name) : "旧手机会话 " + esc(m.session_short || "")} · 更新 ${esc(fmtTime(m.updated_at))}</div>
+      <div class="body">${bodyHtml}</div>
+      <div class="kv"><span>主题键 ${esc(m.topic_key || "—")}</span><span>原子条目 ${items.length}</span><span>重要度 ${pct(m.importance)}%</span></div>
+      <div class="card-actions"><button type="button" class="ca del" data-mobile-delete="1">删除</button></div>
+    </div>`;
+  }).join("");
+  box.querySelectorAll("[data-mobile-delete]").forEach((b) => {
+    let armed = false;
+    let resetTimer = null;
+    const resetBtn = () => {
+      armed = false;
+      b.disabled = false;
+      b.textContent = "删除";
+      b.title = "";
+      b.classList.remove("armed");
+      b.style.background = "";
+      b.style.color = "";
+    };
+    b.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const card = b.closest(".topic-card");
+      const name = card.dataset.name || "这条记忆";
+      if (!armed) {
+        armed = true;
+        b.textContent = "再点一次确认删除";
+        b.title = "删除「" + name + "」";
+        b.classList.add("armed");
+        b.style.background = "#b4233f";
+        b.style.color = "#fff";
+        clearTimeout(resetTimer);
+        resetTimer = setTimeout(resetBtn, 5000);
+        return;
+      }
+      clearTimeout(resetTimer);
+      armed = false;
+      b.disabled = true;
+      b.textContent = "删除中…";
+      const res = await apiPost("mobile_memory_action", { owner: card.dataset.owner, topic_id: Number(card.dataset.id), action: "delete" });
+      if (!res || !res.ok) {
+        const err = (res && res.error) || "未知错误";
+        setMsg($("mobileMsg"), "删除失败：" + err, false);
+        resetBtn();
+        return;
+      }
+      await loadMobilePage();
+      setMsg($("mobileMsg"), res.changed === false ? ("「" + name + "」已经是删除状态") : ("已删除「" + name + "」"), true);
+    });
+  });
+}
+
+function renderMobileUserRows() {
+  const wrap = $("mobileUserManage");
+  const box = $("mobileUserRows");
+  if (!wrap || !box) return;
+  const users = (mobileData.users || []).filter((u) => u.bound);
+  if (!users.length) {
+    wrap.style.display = "none";
+    box.innerHTML = "";
+    return;
+  }
+  wrap.style.display = "";
+  const countEl = $("mobileUserManageCount");
+  if (countEl) countEl.textContent = users.length + " 个";
+  box.innerHTML = users.map((u) => `
+    <div class="row between" style="gap:10px;padding:9px 0;border-top:1px solid rgba(0,0,0,.07);flex-wrap:wrap;">
+      <div style="min-width:0;flex:1 1 150px;">
+        <b>${esc(u.name)}</b>
+        <div class="muted" style="font-size:11px;margin-top:2px;">设备 ${esc(u.device_short || "—")} · 手机会话 ${(u.umos || []).length} 个 · 主题记忆 ${u.topic_count || 0} 条</div>
+      </div>
+      <button type="button" class="btn sm" style="color:#b4233f;border-color:#e2a5b2;background:#fff5f7;" data-mobile-user-delete="${esc(u.key)}" data-mobile-user-name="${esc(u.name)}">删除用户名</button>
+    </div>`).join("");
+  box.querySelectorAll("[data-mobile-user-delete]").forEach((b) => {
+    let armed = false;
+    let resetTimer = null;
+    const reset = () => {
+      armed = false;
+      b.disabled = false;
+      b.textContent = "删除用户名";
+      b.title = "";
+      b.style.background = "#fff5f7";
+      b.style.color = "#b4233f";
+    };
+    b.addEventListener("click", async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const name = b.dataset.mobileUserName || "该用户名";
+      const key = b.dataset.mobileUserDelete || "";
+      if (!armed) {
+        armed = true;
+        b.textContent = "再点一次确认删除";
+        b.title = "删除用户名「" + name + "」及其手机端会话和记忆";
+        b.style.background = "#b4233f";
+        b.style.color = "#fff";
+        clearTimeout(resetTimer);
+        resetTimer = setTimeout(reset, 5000);
+        return;
+      }
+      clearTimeout(resetTimer);
+      armed = false;
+      b.disabled = true;
+      b.textContent = "删除中…";
+      const res = await apiPost("mobile_user_delete", { key: key, name: name });
+      if (!res || !res.ok) {
+        setMsg($("mobileMsg"), "删除用户名失败：" + ((res && res.error) || "未知错误"), false);
+        reset();
+        return;
+      }
+      if (mobileUser === key) mobileUser = "";
+      await loadMobilePage();
+      setMsg($("mobileMsg"), "已删除用户名「" + name + "」及其手机端记忆", true);
+    });
+  });
+}
+
+async function loadMobilePage() {
+  setMsg($("mobileMsg"), "正在读取手机端记忆…", true);
+  const d = await apiPost("mobile_memory_list", { q: ($("mobileQ")?.value || "").trim() });
+  if (!d || !d.ok) {
+    setMsg($("mobileMsg"), "加载手机端记忆失败：" + ((d && d.error) || "未知错误"), false);
+    $("mobileSummary").innerHTML = '<div class="muted">加载失败</div>';
+    $("mobileMemoryList").innerHTML = "";
+    return;
+  }
+  mobileData = { users: d.users || [], total_memories: d.total_memories || 0 };
+  if (mobileUser && !mobileData.users.some((u) => u.key === mobileUser)) mobileUser = "";
+  const total = mobileData.total_memories || 0;
+  setMsg($("mobileMsg"), total ? `共 ${mobileData.users.length} 个用户分组 · ${total} 条主题记忆` : "暂无手机端记忆", true);
+  renderMobilePills();
+  renderMobileSummary();
+  renderMobileUserRows();
+  renderMobileMemories();
+}
+
 async function openTopicModal(id) {
   modalTopic = null;
   modalMode = id ? "edit" : "create";
@@ -512,8 +738,17 @@ function renderModalDetail(d, isActive) {
       <div class="row between"><span class="badge">${esc(it.item_type || "fact")} · ${esc(it.status || "active")}</span><span class="muted">${esc(fmtTime(it.updated_at))} · 可信 ${pct(it.confidence)}% · 来源 ${(it.sources || []).length} · 版本 ${(it.revisions || []).length}</span></div>
       ${(it.sources || []).slice(0, 2).map((src) => `<div class="muted" style="margin-top:4px;">来源：${esc(SOURCE_LABEL[src.source_type] || src.source_type || "未知")} ${src.message_id ? "· 消息 #" + Number(src.message_id) : "· 手动记录"}</div>`).join("")}
       <textarea data-atom-content="${Number(it.id)}" rows="2" style="width:100%;margin-top:7px;">${esc(it.content || "")}</textarea>
+      <div class="row" style="gap:8px;margin-top:7px;flex-wrap:wrap;">
+        <label class="muted" style="font-size:11px;">生效时间 <input type="datetime-local" data-atom-from="${Number(it.id)}" value="${esc(localDateInput(it.valid_from))}" style="display:block;max-width:190px;"></label>
+        <label class="muted" style="font-size:11px;">失效时间 <input type="datetime-local" data-atom-to="${Number(it.id)}" value="${esc(localDateInput(it.valid_to))}" style="display:block;max-width:190px;"></label>
+      </div>
+      ${(it.revisions || []).slice(0, 3).map((r) => `
+        <div class="row between" style="gap:8px;margin-top:5px;">
+          <span class="muted" style="font-size:11px;">历史 · ${esc(r.change_reason || "修改")} · ${esc(fmtTime(r.changed_at))}</span>
+          <button class="btn sm" data-atom-rev-restore="${Number(r.id)}">恢复此版本</button>
+        </div>`).join("")}
       <div class="row" style="gap:6px;margin-top:6px;">
-        <button class="btn sm" data-atom-save="${Number(it.id)}">保存条目</button>
+        <button class="btn sm" data-atom-save="${Number(it.id)}">保存条目与有效期</button>
         ${it.status === "pending" || it.status === "conflict" ? `<button class="btn sm" data-atom-action="confirm" data-atom-id="${Number(it.id)}">确认</button>` : ""}
         <button class="btn sm" data-atom-action="${it.pinned ? "unpin" : "pin"}" data-atom-id="${Number(it.id)}">${it.pinned ? "取消固定" : "固定"}</button>
         <button class="btn sm" data-atom-action="${it.muted ? "unmute" : "mute"}" data-atom-id="${Number(it.id)}">${it.muted ? "取消静音" : "静音"}</button>
@@ -523,11 +758,57 @@ function renderModalDetail(d, isActive) {
   atomBox.querySelectorAll("[data-atom-save]").forEach((b) => b.addEventListener("click", async () => {
     const id = Number(b.dataset.atomSave);
     const field = atomBox.querySelector(`[data-atom-content="${id}"]`);
+    const from = atomBox.querySelector(`[data-atom-from="${id}"]`);
+    const to = atomBox.querySelector(`[data-atom-to="${id}"]`);
     b.disabled = true;
-    const res = await apiPost("memory_item_save", { owner: curOwner, item_id: id, content: field ? field.value : "" });
+    const res = await apiPost("memory_item_save", {
+      owner: curOwner, item_id: id, content: field ? field.value : "", validity: true,
+      valid_from: localDateToTs(from ? from.value : ""), valid_to: localDateToTs(to ? to.value : ""),
+    });
     b.disabled = false;
-    setMsg($("tmMsg"), res && res.ok ? "原子记忆已保存" : ("保存失败：" + ((res && res.error) || "未知错误")), !!(res && res.ok));
+    if (res && res.ok) {
+      await openTopicModal(modalTopic.id);
+      loadTopics();
+      setMsg($("tmMsg"), "原子记忆已保存", true);
+    } else {
+      setMsg($("tmMsg"), "保存失败：" + ((res && res.error) || "未知错误"), false);
+    }
   }));
+  atomBox.querySelectorAll("[data-atom-rev-restore]").forEach((b) => {
+    let armed = false;
+    let resetTimer = null;
+    const resetBtn = () => {
+      armed = false;
+      b.disabled = false;
+      b.textContent = "恢复此版本";
+      b.style.background = "";
+      b.style.color = "";
+    };
+    b.addEventListener("click", async () => {
+      if (!armed) {
+        armed = true;
+        b.textContent = "再点一次确认恢复";
+        b.style.background = "var(--accent)";
+        b.style.color = "#fff";
+        clearTimeout(resetTimer);
+        resetTimer = setTimeout(resetBtn, 5000);
+        return;
+      }
+      clearTimeout(resetTimer);
+      armed = false;
+      b.disabled = true;
+      b.textContent = "恢复中…";
+      const res = await apiPost("memory_item_revision_restore", { owner: curOwner, revision_id: Number(b.dataset.atomRevRestore) });
+      if (res && res.ok && res.changed) {
+        setMsg($("tmMsg"), "原子记忆历史版本已恢复", true);
+        await openTopicModal(modalTopic.id);
+        loadTopics();
+      } else {
+        resetBtn();
+        setMsg($("tmMsg"), (res && res.ok) ? "内容与历史版本一致，无需恢复" : ("恢复失败：" + ((res && res.error) || "未知错误")), false);
+      }
+    });
+  });
   atomBox.querySelectorAll("[data-atom-action]").forEach((b) => b.addEventListener("click", async () => {
     b.disabled = true;
     const res = await apiPost("memory_item_action", { owner: curOwner, item_id: Number(b.dataset.atomId), action: b.dataset.atomAction });
@@ -658,16 +939,31 @@ async function doSearch() {
   if (!d || !d.ok) { setMsg($("searchMsg"), "搜索失败：" + ((d && d.error) || "未知错误"), false); return; }
   const topics = d.topics || [];
   const msgs = d.messages || [];
-  setMsg($("searchMsg"), `主题命中 ${topics.length} 条 · 原始聊天命中 ${msgs.length} 条`, true);
+  const summaries = d.summaries || [];
+  const progress = d.message_fts || {};
+  setMsg($("searchMsg"), `主题命中 ${topics.length} 条 · 情景摘要 ${summaries.length} 条 · 原始聊天 ${msgs.length} 条 · 全文索引 ${progress.complete ? "已完成" : `${progress.indexed_through || 0}/${progress.max_id || 0}`}`, true);
+  const summaryBox = $("searchSummaries");
+  if (summaryBox) summaryBox.innerHTML = summaries.length ? summaries.map((x) => `
+    <div class="list-item"><div class="row between"><b>情景摘要</b><span class="muted">${esc(fmtTime(x.updated_at))} · ${pct(x.score)}%</span></div>
+    <div class="muted" style="margin:3px 0;">会话 ${esc(x.conversation_id || "—")}</div><div style="line-height:1.6;">${esc(x.summary || "")}</div></div>`).join("") : "<div class='empty'>没有命中的情景摘要</div>";
   $("searchTopics").innerHTML = topics.length ? topics.map((t) => `
     <div class="list-item">
       <div class="row between"><b>${esc(t.topic_name)}</b><span class="badge active">相关度 ${pct(t.score)}%</span></div>
       <div class="muted" style="margin:3px 0;"><code>${esc(t.topic_key)}</code> · 重要度 ${pct(t.importance)}% · 可信度 ${pct(t.confidence)}%</div>
       <div class="muted" style="font-size:11px;margin:3px 0;">召回原因：${esc((t.reasons || []).join(" · ") || "未标注")} · 来源 ${Number(t.source_count) || 0} 条 · 证据质量 ${pct(t.evidence_quality)}%</div>
       <div style="line-height:1.6;">${esc(t.content || "")}</div>
-      <a href="javascript:void(0)" data-open-search="${t.id}" style="color:var(--accent);font-size:12px;">打开主题</a>
+      <div class="row" style="gap:8px;flex-wrap:wrap;margin-top:6px;">
+        <a href="javascript:void(0)" data-open-search="${Number(t.topic_id || t.id)}" style="color:var(--accent);font-size:12px;">打开主题</a>
+        ${t.feedback_id ? `<button class="btn sm" data-hit-feedback="${Number(t.feedback_id)}" data-feedback="useful">有帮助</button><button class="btn sm" data-hit-feedback="${Number(t.feedback_id)}" data-feedback="irrelevant">不相关</button><button class="btn sm" data-hit-feedback="${Number(t.feedback_id)}" data-feedback="corrected">已纠正</button>` : ""}
+      </div>
     </div>`).join("") : "<div class='empty'>没有命中的主题记忆</div>";
   $("searchTopics").querySelectorAll("[data-open-search]").forEach((a) => a.addEventListener("click", () => openTopicModal(Number(a.dataset.openSearch))));
+  $("searchTopics").querySelectorAll("[data-hit-feedback]").forEach((b) => b.addEventListener("click", async () => {
+    b.disabled = true;
+    const res = await apiPost("memory_feedback", { owner: curOwner, feedback_id: Number(b.dataset.hitFeedback), feedback: b.dataset.feedback });
+    if (res && res.ok && res.changed) { b.textContent = "已记录"; }
+    else { b.disabled = false; setMsg($("searchMsg"), "反馈保存失败：" + ((res && res.error) || "该反馈可能已处理"), false); }
+  }));
   $("searchMsgs").innerHTML = msgs.length ? msgs.map((m) => `
     <div class="list-item">
       <div class="row between"><span class="badge">${m.role === "user" ? "主人" : "助手"}</span><span class="muted">${esc(fmtTime(m.ts))} · 会话 ${esc(m.conversation_id || "—")}</span></div>
@@ -1576,8 +1872,19 @@ function renderSettings(group) {
     fields.push(`<div class="field setting-field"><label>${esc(label)}</label>${control}${hint ? `<div class="muted setting-hint">${esc(hint)}</div>` : ""}</div>`);
   });
 
+  let directUrl = "";
+  const directNotice = (() => {
+    if (group.id !== "mobile_chat") return "";
+    const host = window.location.hostname || "AstrBot主机IP";
+    const port = Number(settingsCache.mobile_chat_direct_port || 8790);
+    directUrl = `http://${host}:${port}`;
+    return `<div class="setting-form-section"><div class="setting-switch" style="border-color:#cfe3ef;background:#f5fbff;min-height:0;align-items:flex-start;gap:12px">
+        <div class="txt" style="flex:1"><b style="color:#2f6280">内置直连网关 · 同局域网不用 Gateway</b><span style="color:#5b6f7b;display:block;margin-top:5px;line-height:1.7">手机和 AstrBot 在同一局域网时，MemoryChat App 的网关地址直接填 <b>${esc(directUrl)}</b>，令牌填上面的「心意连访问令牌」即可，不需要公网、隧道或外部 Gateway。修改端口或开关后点下方保存即可立即生效。</span>
+        <button class="btn sm" id="btnCopyDirectGateway" type="button" style="margin-top:8px">复制直连地址</button></div>
+      </div></div>`;
+  })();
   const notice = group.id === "mobile_chat"
-    ? `<div class="setting-form-section"><div class="setting-switch" style="border-color:#efd7e8;background:#fff7fb;min-height:0;align-items:flex-start;gap:12px">
+    ? `${directNotice}<div class="setting-form-section"><div class="setting-switch" style="border-color:#efd7e8;background:#fff7fb;min-height:0;align-items:flex-start;gap:12px">
         <div class="txt" style="flex:1"><b style="color:#98507f">温馨提示 · 测试阶段</b><span style="color:#806d82;display:block;margin-top:5px;line-height:1.7">「心意连」手机端联动功能目前正在测试中，可能与后续版本存在差异。等后续稳定版本发布并完善后，再作为正式功能提供；期间如遇连接不稳定或需重新配置，属正常现象。</span></div>
         <span style="font-size:20px;line-height:1" aria-hidden="true">✦</span>
       </div></div>`
@@ -1585,6 +1892,13 @@ function renderSettings(group) {
   box.innerHTML = `${notice}
     ${bools.length ? `<div class="setting-form-section"><div class="eyebrow">TOGGLES & PERMISSIONS</div><div class="setting-switches">${bools.join("")}</div></div>` : ""}
     ${fields.length ? `<div class="setting-form-section"><div class="eyebrow">VALUES & STRATEGY</div><div class="set-grid setting-fields">${fields.join("")}</div></div>` : ""}`;
+  const copyDirectBtn = $("btnCopyDirectGateway");
+  if (copyDirectBtn) {
+    copyDirectBtn.addEventListener("click", async () => {
+      const ok = await copyToClipboard(directUrl);
+      copyDirectBtn.textContent = ok ? "已复制：" + directUrl : "复制失败，请手动填写 " + directUrl;
+    });
+  }
   box.querySelectorAll('[data-sk="experimental_enabled"]').forEach((el) => {
     el.addEventListener("change", () => {
       const enabled = el.checked;

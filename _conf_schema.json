@@ -26,19 +26,19 @@
   },
   "mobile_chat_enabled": {
     "description": "心意连（手机端联动总开关）",
-    "hint": "开启后允许 MemoryChat Android App 通过 Gateway 与本插件联动，消息自动经过记忆心跨会话记忆注入。",
+    "hint": "开启后允许 MemoryChat Android App 通过内置直连网关或外部 Gateway 与本插件联动，消息自动经过记忆心跨会话记忆注入。",
     "type": "bool",
     "default": true
   },
   "mobile_chat_token": {
     "description": "心意连访问令牌",
-    "hint": "心意连远程消息入口的访问令牌，必须设置；留空时拒绝外部消息请求。请与 Gateway 自身访问令牌分开设置。",
+    "hint": "心意连访问令牌。内置直连模式下，手机 App 的网关令牌就填这一项；使用外部 Gateway 时 Gateway 转发也校验这一项。留空时拒绝外部消息请求。",
     "type": "string",
     "default": ""
   },
   "mobile_chat_sender_name": {
-    "description": "心意连 sender 昵称",
-    "hint": "手机消息进入 AstrBot 管线时显示的发送者昵称。",
+    "description": "心意连默认 sender 昵称",
+    "hint": "手机 App 未设置「我的用户名」时使用的默认发送者昵称。App 端填写用户名后，插件会优先使用 App 传来的名字作为发送者昵称（最长 32 字）。",
     "type": "string",
     "default": "心意连"
   },
@@ -47,6 +47,20 @@
     "hint": "手机端发送消息后等待模型回复的最长时间。",
     "type": "int",
     "default": 60
+  },
+  "mobile_chat_direct_enabled": {
+    "description": "内置手机直连网关（同局域网直连）",
+    "hint": "开启后插件自身会在 AstrBot 本机监听一个 MemoryChat 兼容网关，手机和 AstrBot 在同一局域网时可直接连接，不用另装 Gateway、不用公网和隧道。",
+    "type": "bool",
+    "default": true
+  },
+  "mobile_chat_direct_port": {
+    "description": "内置直连网关端口",
+    "hint": "默认 8790。手机端网关地址填 http://AstrBot局域网IP:端口（如 http://10.0.0.211:8790），令牌填上面的心意连访问令牌。修改端口后保存即可自动重启内置网关。",
+    "type": "int",
+    "default": 8790,
+    "minimum": 1024,
+    "maximum": 65535
   },
   "self_wake_enabled": {
     "description": "自我唤醒（总开关）",
@@ -563,5 +577,77 @@
     "hint": "默认开启。识别明确年月日、去年、今年、上个月、上周、最近等时间表达，并结合主题来源消息的时间范围排序；不会因为时间接近就单独认定记忆内容正确。",
     "type": "bool",
     "default": true
+  },
+  "memory_lifecycle_enabled": {
+    "description": "低成本记忆生命周期维护",
+    "hint": "默认开启。后台增量建立原始聊天 FTS5 索引，并只合并内容完全相同的原子事实；不调用模型，不删除来源与历史。",
+    "type": "bool",
+    "default": true
+  },
+  "memory_auto_split_enabled": {
+    "description": "自动拆分过长主题（模型）",
+    "hint": "默认关闭。启用后每天最多按间隔检查并整理一个超长主题，将内容拆为独立事实条目；需要记忆整理模型，弱机建议关闭或在低峰开启。原主题版本会保留。",
+    "type": "bool",
+    "default": false
+  },
+  "memory_auto_split_min_chars": {
+    "description": "自动拆分主题长度阈值",
+    "hint": "主题正文超过该长度或包含过多原子条目时成为候选。默认 1800 字，范围 800–8000。",
+    "type": "int",
+    "default": 1800,
+    "minimum": 800,
+    "maximum": 8000
+  },
+  "memory_auto_split_interval_min": {
+    "description": "同一主题自动拆分间隔",
+    "hint": "同一主题两次自动整理之间至少间隔多久。默认 1440 分钟（24 小时），范围 60–10080。",
+    "type": "int",
+    "default": 1440,
+    "minimum": 60,
+    "maximum": 10080
+  },
+  "memory_session_summary_enabled": {
+    "description": "启用情景记忆滚动摘要（模型）",
+    "hint": "默认关闭。累计达到指定新增消息数后，使用记忆模型更新该会话的滚动摘要；摘要只作历史线索，不代替原始聊天，原始聊天始终保留。",
+    "type": "bool",
+    "default": false
+  },
+  "memory_session_summary_min_messages": {
+    "description": "滚动摘要触发消息数",
+    "hint": "同一会话自上次摘要后新增多少条消息才触发一次摘要。默认 20，范围 5–200。",
+    "type": "int",
+    "default": 20,
+    "minimum": 5,
+    "maximum": 200
+  },
+  "memory_message_fts_batch": {
+    "description": "原始聊天 FTS 每轮索引数量",
+    "hint": "后台每轮增量建立多少条原始聊天全文索引。默认 500，范围 100–5000；低内存设备建议 100–500。索引可重建，不会修改原始聊天。",
+    "type": "int",
+    "default": 500,
+    "minimum": 100,
+    "maximum": 5000
+  },
+  "memory_retrieval_feedback_enabled": {
+    "description": "记录记忆检索命中反馈",
+    "hint": "默认开启。记录少量命中条目和查询摘要，供记忆中心标记有帮助/不相关/已纠正；不会自动改写记忆权重。",
+    "type": "bool",
+    "default": true
+  },
+  "memory_semantic_candidate_limit": {
+    "description": "每轮 Embedding 候选上限",
+    "hint": "只读取重要度/时间排序靠前的向量候选，避免大库每轮加载大量向量。默认 256，范围 32–1200。",
+    "type": "int",
+    "default": 256,
+    "minimum": 32,
+    "maximum": 1200
+  },
+  "memory_embedding_cache_size": {
+    "description": "Embedding 解码 LRU 缓存条数",
+    "hint": "缓存最近使用的 float32 向量，减少反复解码；低内存设备建议 64–128。默认 128，范围 32–512。",
+    "type": "int",
+    "default": 128,
+    "minimum": 32,
+    "maximum": 512
   }
 }

@@ -299,7 +299,7 @@ class MemoryEnhancementTests(unittest.TestCase):
         self.assertTrue(any(h.get("kind") == "item" and h.get("content") == "主人正在开发 Python 插件" for h in hits))
 
 
-    def test_retrieval_regression_set_20_queries(self):
+    def test_retrieval_regression_set_30_queries(self):
         cases = [
             ("Python plugin", "主人正在开发 Python plugin"),
             ("Linux server", "主人使用 Linux server"),
@@ -321,6 +321,16 @@ class MemoryEnhancementTests(unittest.TestCase):
             ("CPU optimization", "插件关注 CPU optimization"),
             ("long term plan", "主人制定 long term plan"),
             ("conversation history", "插件保存 conversation history"),
+            ("Tokyo trip", "主人计划 Tokyo trip"),
+            ("image upload", "MemoryChat 支持 image upload"),
+            ("Jetpack Compose", "Android App 使用 Jetpack Compose"),
+            ("user profile", "记忆心维护 user profile"),
+            ("validity period", "原子事实支持 validity period"),
+            ("superseded chain", "事实更新建立 superseded chain"),
+            ("rolling summary", "原始聊天生成 rolling summary"),
+            ("retrieval feedback", "检索记录 retrieval feedback"),
+            ("float32 BLOB", "Embedding 使用 float32 BLOB"),
+            ("LRU cache", "Embedding LRU cache 限制内存占用"),
         ]
         for index, (query, fact) in enumerate(cases):
             self.add_topic("regression_%02d" % index, fact)

@@ -18,6 +18,7 @@ import time
 import sqlite3
 import os
 import hashlib
+import unicodedata
 import asyncio
 import inspect
 import math
@@ -68,6 +69,16 @@ except Exception as _mc_exc:
     _get_active_memorychat_adapter = lambda: None
     logger.debug("[private-memory-bridge] 心意连适配器导入失败: %s", _mc_exc)
 
+# 心意连内置直连网关（同局域网无需另装 Gateway）
+try:
+    from .mobilechat.embedded_gateway import EmbeddedMemoryChatGateway as _EmbeddedMemoryChatGateway
+except Exception:
+    try:
+        from mobilechat.embedded_gateway import EmbeddedMemoryChatGateway as _EmbeddedMemoryChatGateway
+    except Exception as _eg_exc:
+        _EmbeddedMemoryChatGateway = None
+        logger.debug("[private-memory-bridge] 内置直连网关模块导入失败: %s", _eg_exc)
+
 # v1.6.0 长期记忆子包（与本文件同目录的 memory/ 包）
 try:
     from .memory import MemoryManager as _MemoryManager
@@ -89,7 +100,9 @@ if _WAKE_TOOL_DECORATOR is None:
         return lambda f: f
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.6.34"
+_VERSION = "1.6.46"
+_MOBILE_CHAT_CONTROL_PREFIX = "!!__MEMORYCHAT_CONTROL__!!"
+_MOBILE_CHAT_CONTROL_RESP_PREFIX = "!!__MEMORYCHAT_CONTROL_RESP__!!"
 _INJECT_MARK = "<!--private-memory-bridge-->"
 _WAKE_NOTICE_MARK = "<!--private-memory-bridge-wake-->"
 
@@ -139,7 +152,10 @@ _MEMORY_CONFIG_KEYS = [
     "memory_semantic_backfill_batch", "memory_relation_recall_enabled", "memory_relation_limit",
     "memory_relation_max_depth", "memory_rerank_enabled", "memory_source_context_enabled",
     "memory_source_context_radius", "memory_source_context_limit", "memory_fact_update_auto",
-    "memory_retrieval_debug", "memory_time_aware_enabled",
+    "memory_retrieval_debug", "memory_time_aware_enabled", "memory_lifecycle_enabled",
+    "memory_auto_split_enabled", "memory_auto_split_min_chars", "memory_auto_split_interval_min",
+    "memory_session_summary_enabled", "memory_session_summary_min_messages", "memory_message_fts_batch",
+    "memory_retrieval_feedback_enabled", "memory_semantic_candidate_limit", "memory_embedding_cache_size",
 ]
 _MEMORY_CONFIG_DEFAULTS = {
     "memory_center_enabled": True,
@@ -173,13 +189,24 @@ _MEMORY_CONFIG_DEFAULTS = {
     "memory_fact_update_auto": True,
     "memory_retrieval_debug": False,
     "memory_time_aware_enabled": True,
+    "memory_lifecycle_enabled": True,
+    "memory_auto_split_enabled": False,
+    "memory_auto_split_min_chars": 1800,
+    "memory_auto_split_interval_min": 1440,
+    "memory_session_summary_enabled": False,
+    "memory_session_summary_min_messages": 20,
+    "memory_message_fts_batch": 500,
+    "memory_retrieval_feedback_enabled": True,
+    "memory_semantic_candidate_limit": 256,
+    "memory_embedding_cache_size": 128,
 }
 _MEMORY_CONFIG_BOOLS = {
     "memory_center_enabled", "memory_extract_enabled", "memory_organize_enabled",
     "memory_tools_read_enabled", "memory_tools_write_enabled", "memory_tool_delete_enabled",
     "memory_inject_enabled", "memory_semantic_enabled", "memory_relation_recall_enabled",
     "memory_time_aware_enabled", "memory_rerank_enabled", "memory_source_context_enabled",
-    "memory_fact_update_auto", "memory_retrieval_debug",
+    "memory_fact_update_auto", "memory_retrieval_debug", "memory_lifecycle_enabled",
+    "memory_auto_split_enabled", "memory_session_summary_enabled", "memory_retrieval_feedback_enabled",
 }
 
 
@@ -655,6 +682,7 @@ class PrivateMemoryBridge(Star):
         # 自我唤醒：状态持久化到插件数据目录，循环任务与模型刷新任务同生命周期
         self._wake_cache = None
         self._wake_task = None
+        self._embedded_gateway = None
         # 状态落盘走单线程写盘队列，避免在事件循环线程里做同步文件 IO；
         # _wake_last_save_ts 用于合并同一条消息里入口钩子与 LLM 钩子的重复保存。
         self._wake_last_save_ts = 0.0
@@ -752,6 +780,15 @@ class PrivateMemoryBridge(Star):
                     f"/{_PLUGIN_NAME}/memory_owners", self.api_memory_owners, ["GET"], "记忆所属用户列表"
                 )
                 context.register_web_api(
+                    f"/{_PLUGIN_NAME}/mobile_memory_list", self.api_mobile_memory_list, ["POST"], "手机端记忆列表"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/mobile_memory_action", self.api_mobile_memory_action, ["POST"], "手机端记忆删除/归档/恢复"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/mobile_user_delete", self.api_mobile_user_delete, ["POST"], "删除手机端用户名及其记忆"
+                )
+                context.register_web_api(
                     f"/{_PLUGIN_NAME}/memory_overview", self.api_memory_overview, ["POST"], "记忆总览"
                 )
                 context.register_web_api(
@@ -765,6 +802,9 @@ class PrivateMemoryBridge(Star):
                 )
                 context.register_web_api(
                     f"/{_PLUGIN_NAME}/memory_item_action", self.api_memory_item_action, ["POST"], "归档/恢复/删除原子记忆"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/memory_item_revision_restore", self.api_memory_item_revision_restore, ["POST"], "恢复原子记忆历史版本"
                 )
                 context.register_web_api(
                     f"/{_PLUGIN_NAME}/memory_topic_detail", self.api_memory_topic_detail, ["POST"], "主题记忆详情"
@@ -789,6 +829,9 @@ class PrivateMemoryBridge(Star):
                 )
                 context.register_web_api(
                     f"/{_PLUGIN_NAME}/memory_search", self.api_memory_search, ["POST"], "搜索记忆"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/memory_feedback", self.api_memory_feedback, ["POST"], "评价记忆检索命中"
                 )
                 context.register_web_api(
                     f"/{_PLUGIN_NAME}/memory_graph", self.api_memory_graph, ["POST"], "记忆关系图"
@@ -817,6 +860,10 @@ class PrivateMemoryBridge(Star):
                 self._sync_mobile_chat_platform()
             except Exception as _sync_exc:
                 logger.debug("[private-memory-bridge] 心意连启动同步失败: %s", _sync_exc)
+            try:
+                self._sync_embedded_gateway()
+            except Exception as _eg_exc:
+                logger.debug("[private-memory-bridge] 内置直连网关启动失败: %s", _eg_exc)
         except Exception as exc:
             logger.debug("[private-memory-bridge] WebUI 注册失败: %s", exc)
 
@@ -2828,6 +2875,742 @@ class PrivateMemoryBridge(Star):
                         logger.info("[private-memory-bridge] 心意连适配器已热停止")
                     except Exception as exc:
                         logger.debug("[private-memory-bridge] 心意连适配器热停止失败: %s", exc)
+        # 如开启「内置直连网关」，同步启停插件自带 HTTP 服务（同局域网直连）
+        try:
+            self._sync_embedded_gateway()
+        except Exception as _eg_sync_exc:
+            logger.debug("[private-memory-bridge] 内置直连网关同步失败: %s", _eg_sync_exc)
+
+    def _sync_embedded_gateway(self):
+        """按心意连总开关与直连配置启停插件内置 Gateway。"""
+        enabled = bool(self._cfg("mobile_chat_enabled", True)) and bool(self._cfg("mobile_chat_direct_enabled", True))
+        try:
+            port = int(self._cfg("mobile_chat_direct_port", 8790) or 8790)
+        except (TypeError, ValueError):
+            port = 8790
+        if not (1024 <= port <= 65535):
+            port = 8790
+        current = getattr(self, "_embedded_gateway", None)
+        if not enabled:
+            if current is not None:
+                try:
+                    current.stop()
+                except Exception:
+                    pass
+                self._embedded_gateway = None
+            return
+        if current is not None and getattr(current, "port", 0) == port and getattr(current, "running", False):
+            return
+        if current is not None:
+            try:
+                current.stop()
+            except Exception:
+                pass
+            self._embedded_gateway = None
+        if _EmbeddedMemoryChatGateway is None:
+            logger.warning("[private-memory-bridge] 内置直连网关模块不可用，跳过启动")
+            return
+        loop = None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            try:
+                loop = asyncio.get_event_loop()
+            except Exception:
+                loop = None
+        try:
+            gw = _EmbeddedMemoryChatGateway(self, host="0.0.0.0", port=port, loop=loop)
+            gw.start()
+            self._embedded_gateway = gw
+        except Exception as exc:
+            self._embedded_gateway = None
+            logger.warning(
+                "[private-memory-bridge] 内置直连网关启动失败（端口 %s 可能被占用）: %s",
+                port, exc,
+            )
+
+    def _mobile_chat_normalize_name(self, value):
+        """统一用户名格式：去控制字符、NFKC、合并空白并限制 32 字。"""
+        text = str(value or "")
+        text = re.sub(r"[\x00-\x1f\x7f]", "", text)
+        try:
+            text = unicodedata.normalize("NFKC", text)
+        except Exception:
+            pass
+        text = re.sub(r"\s+", " ", text).strip()
+        return text[:32]
+
+    def _mobile_chat_client_id(self, value):
+        text = re.sub(r"[\x00-\x1f\x7f]", "", str(value or "")).strip()
+        return text[:128]
+
+    def _mobile_chat_custom_sender_name(self, body=None):
+        """只读取 App 请求里显式传来的用户名；未传或为空返回空串。"""
+        if not isinstance(body, dict):
+            return ""
+        for key in ("sender_name", "sender_nickname", "nickname", "username", "user_name"):
+            try:
+                value = body.get(key)
+            except Exception:
+                value = None
+            if isinstance(value, str):
+                text = self._mobile_chat_normalize_name(value)
+                if text:
+                    return text
+        return ""
+
+    def _mobile_chat_sender_name(self, body=None):
+        """优先使用 App 端传来的用户名作为发送者昵称，缺省回退插件配置。"""
+        raw = self._mobile_chat_custom_sender_name(body)
+        if not raw:
+            raw = self._mobile_chat_normalize_name(self._cfg("mobile_chat_sender_name", "心意连") or "心意连")
+        return raw or "心意连"
+
+    def _mobile_chat_registry_path(self):
+        try:
+            base = self._local_base_dir()
+            if base:
+                return os.path.join(os.path.dirname(base), "mobilechat_users.json")
+        except Exception:
+            pass
+        return None
+
+    def _mobile_chat_user_key(self, sender_name):
+        name = self._mobile_chat_normalize_name(sender_name)
+        return hashlib.sha1(name.casefold().encode("utf-8")).hexdigest()[:16]
+
+    def _load_mobile_chat_registry(self):
+        path = self._mobile_chat_registry_path()
+        if not path:
+            return {}
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_mobile_chat_registry(self, data):
+        path = self._mobile_chat_registry_path()
+        if not path:
+            return
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except Exception as exc:
+            logger.debug("[private-memory-bridge] 保存心意连用户映射失败: %s", exc)
+
+    def _mobile_chat_find_user_entry(self, data, sender_name):
+        """按规范化用户名（忽略大小写/全半角差异）查找注册表条目。"""
+        target = self._mobile_chat_normalize_name(sender_name)
+        if not target or not isinstance(data, dict):
+            return None, None
+        target_cf = target.casefold()
+        key = self._mobile_chat_user_key(target)
+        entry = data.get(key)
+        if isinstance(entry, dict):
+            return key, entry
+        for k, e in data.items():
+            if not isinstance(e, dict):
+                continue
+            if self._mobile_chat_normalize_name(e.get("name") or "").casefold() == target_cf:
+                return k, e
+        return None, None
+
+    def _mobile_chat_suggest_name(self, base_name, data):
+        base = (self._mobile_chat_normalize_name(base_name) or "用户")[:28]
+        for i in range(2, 1000):
+            cand = f"{base}{i}"[:32]
+            _, entry = self._mobile_chat_find_user_entry(data, cand)
+            if not entry:
+                return cand
+        return f"{base[:24]}{int(time.time()) % 10000}"
+
+    def _check_mobile_chat_user(self, sender_name, client_id=""):
+        """检查用户名是否可用；已被其他设备占用时 available=false 并给出建议名。"""
+        name = self._mobile_chat_normalize_name(sender_name)
+        cid = self._mobile_chat_client_id(client_id)
+        if not name:
+            return {"ok": False, "available": False, "error": "用户名不能为空", "code": "invalid_name"}
+        if len(name) < 1 or len(name) > 32:
+            return {"ok": False, "available": False, "error": "用户名长度需为 1-32 个字符", "code": "invalid_name"}
+        data = self._load_mobile_chat_registry()
+        _, entry = self._mobile_chat_find_user_entry(data, name)
+        if isinstance(entry, dict):
+            owner = str(entry.get("owner") or "")
+            if cid and owner and owner != cid:
+                suggestion = self._mobile_chat_suggest_name(name, data)
+                return {
+                    "ok": True, "available": False, "name": name, "code": "username_taken",
+                    "error": f"用户名「{name}」已被其他设备使用，请换一个不重复的用户名",
+                    "detail": "username already taken by another device",
+                    "suggestion": suggestion,
+                }
+        return {"ok": True, "available": True, "name": name}
+
+    def _mobile_chat_require_bound(self, sender_name, client_id):
+        check = self._verify_mobile_chat_user(sender_name, client_id=client_id)
+        if not check.get("matched"):
+            return "", {
+                "ok": False,
+                "error": check.get("error") or "用户名与设备唯一码不匹配，请重新设置用户名",
+                "code": check.get("code") or "not_bound",
+            }
+        return self._mobile_chat_normalize_name(sender_name), None
+
+    def _mobile_memory_switch_keys(self):
+        return (
+            "memory_center_enabled",
+            "memory_extract_enabled",
+            "memory_organize_enabled",
+            "memory_inject_enabled",
+        )
+
+    def _mobile_memory_switches(self):
+        return {k: bool(self._cfg(k, True)) for k in self._mobile_memory_switch_keys()}
+
+    def _set_mobile_memory_switch(self, key, value):
+        key = str(key or "").strip()
+        if key not in self._mobile_memory_switch_keys():
+            return {"ok": False, "error": "不支持的开关项"}
+        cfg = getattr(self, "config", None)
+        if cfg is None:
+            return {"ok": False, "error": "无配置对象"}
+        val = value
+        if isinstance(val, str):
+            val = val.strip().lower() in ("1", "true", "yes", "on")
+        val = bool(val)
+        try:
+            old = cfg.get(key, True)
+        except Exception:
+            old = self._cfg(key, True)
+        try:
+            cfg[key] = val
+            persisted = self._persist_config(cfg)
+            if not persisted:
+                raise RuntimeError("配置对象不支持持久化保存")
+        except Exception as exc:
+            try:
+                cfg[key] = old
+            except Exception:
+                pass
+            return {"ok": False, "error": "保存开关失败：" + str(exc)}
+        try:
+            self._kw_cache.clear()
+            self._cache.clear()
+        except Exception:
+            pass
+        return {"ok": True, "key": key, "value": val, "settings": self._mobile_memory_switches()}
+
+    def _mobile_user_memories_compact(self, sender_name):
+        """给手机 App 返回当前用户自己的记忆列表（精简字段，避免响应过大）。"""
+        name = self._mobile_chat_normalize_name(sender_name)
+        data = self._build_mobile_memory_list("")
+        target = None
+        for u in data.get("users") or []:
+            if str(u.get("name") or "").casefold() == name.casefold():
+                target = u
+                break
+        if target is None:
+            return {"ok": True, "name": name, "total": 0, "topics": []}
+        all_memories = target.get("memories") or []
+        topics = []
+        for m in all_memories[:100]:
+            items = []
+            for it in (m.get("items") or [])[:30]:
+                items.append({
+                    "content": str(it.get("content") or ""),
+                    "pinned": bool(it.get("pinned")),
+                })
+            topics.append({
+                "id": int(m.get("topic_id") or 0),
+                "name": str(m.get("topic_name") or "未命名主题"),
+                "key": str(m.get("topic_key") or ""),
+                "content": str(m.get("content") or ""),
+                "summary": str(m.get("summary") or ""),
+                "importance": float(m.get("importance") if m.get("importance") is not None else 0.5),
+                "status": str(m.get("status") or "active"),
+                "updated_at": int(m.get("updated_at") or 0),
+                "items": items,
+            })
+        return {
+            "ok": True,
+            "name": str(target.get("name") or name),
+            "total": len(all_memories),
+            "topics": topics,
+        }
+
+    def _handle_mobile_chat_control(self, text, client_id=""):
+        """处理通过 /v1/chat 消息通道传来的用户名控制指令，兼容不支持新路由的外部 Gateway。"""
+        raw_text = str(text or "").strip()
+        if not raw_text.startswith(_MOBILE_CHAT_CONTROL_PREFIX):
+            return None
+        try:
+            payload = json.loads(raw_text[len(_MOBILE_CHAT_CONTROL_PREFIX):].strip() or "{}")
+            if not isinstance(payload, dict):
+                payload = {}
+        except Exception:
+            payload = {}
+        op = str(payload.get("op") or "").strip().lower()
+        sender_name = str(payload.get("sender_name") or "")
+        cid = str(payload.get("client_id") or client_id or "")
+        old_name = str(payload.get("old_name") or "")
+        try:
+            if op == "verify":
+                result = self._verify_mobile_chat_user(sender_name, client_id=cid)
+            elif op == "claim":
+                result = self._claim_mobile_chat_user(sender_name, client_id=cid, old_name=old_name)
+            elif op == "memories":
+                bound_name, err = self._mobile_chat_require_bound(sender_name, cid)
+                result = err if err else self._mobile_user_memories_compact(bound_name)
+            elif op == "settings_get":
+                bound_name, err = self._mobile_chat_require_bound(sender_name, cid)
+                result = err if err else {"ok": True, "settings": self._mobile_memory_switches()}
+            elif op == "settings_set":
+                bound_name, err = self._mobile_chat_require_bound(sender_name, cid)
+                if err:
+                    result = err
+                else:
+                    key = str(payload.get("key") or "").strip()
+                    result = self._set_mobile_memory_switch(key, payload.get("value"))
+            else:
+                result = {"ok": False, "available": False, "error": "未知的控制指令", "code": "bad_control"}
+        except Exception as exc:
+            result = {"ok": False, "available": False, "error": str(exc), "code": "control_error"}
+        try:
+            encoded = json.dumps(result, ensure_ascii=False)
+        except Exception:
+            encoded = '{"ok": false, "available": false, "error": "encode error"}'
+        return {
+            "ok": True, "reply": _MOBILE_CHAT_CONTROL_RESP_PREFIX + encoded,
+            "session_id": str(payload.get("session_id") or ""), "sender_name": "记忆心",
+        }
+
+    def _verify_mobile_chat_user(self, sender_name, client_id=""):
+        """校验用户名与 App 唯一码是否匹配；匹配成功才允许继续沿用当前用户名。"""
+        name = self._mobile_chat_normalize_name(sender_name)
+        cid = self._mobile_chat_client_id(client_id)
+        if not name:
+            return {"ok": False, "matched": False, "available": False, "error": "用户名不能为空", "code": "invalid_name"}
+        if not cid:
+            return {"ok": False, "matched": False, "available": False, "error": "缺少设备唯一码，请更新 App 后重试", "code": "missing_client_id"}
+        try:
+            data = self._load_mobile_chat_registry()
+            _, entry = self._mobile_chat_find_user_entry(data, name)
+        except Exception:
+            data = {}
+            entry = None
+        if not isinstance(entry, dict):
+            return {
+                "ok": True, "matched": False, "available": True, "name": name,
+                "code": "not_bound",
+                "error": f"用户名「{name}」尚未绑定到本机，请重新设置用户名",
+            }
+        owner = str(entry.get("owner") or "")
+        if owner and owner == cid:
+            return {"ok": True, "matched": True, "available": False, "name": name, "owner": cid}
+        if not owner:
+            return {
+                "ok": True, "matched": False, "available": True, "name": name,
+                "code": "not_bound",
+                "error": f"用户名「{name}」尚未绑定到本机，请重新设置用户名",
+            }
+        suggestion = self._mobile_chat_suggest_name(name, data)
+        return {
+            "ok": True, "matched": False, "available": False, "name": name,
+            "code": "username_bound_other",
+            "error": f"用户名「{name}」已绑定到其他设备，请重新设置一个不重复的用户名",
+            "suggestion": suggestion,
+        }
+
+    def _claim_mobile_chat_user(self, sender_name, client_id="", old_name=""):
+        """占用用户名并绑定 App 设备；被占用时拒绝并给出建议；成功后可顺带清理旧用户名记忆。"""
+        name = self._mobile_chat_normalize_name(sender_name)
+        cid = self._mobile_chat_client_id(client_id)
+        if not name:
+            return {"ok": False, "available": False, "error": "用户名不能为空", "code": "invalid_name"}
+        if not cid:
+            return {"ok": False, "available": False, "error": "缺少设备标识，请更新 App 后重试", "code": "missing_client_id"}
+        check = self._check_mobile_chat_user(name, cid)
+        if not check.get("ok") or not check.get("available"):
+            return check
+        try:
+            data = self._load_mobile_chat_registry()
+            existing_key, entry = self._mobile_chat_find_user_entry(data, name)
+            key = self._mobile_chat_user_key(name)
+            if isinstance(entry, dict):
+                new_entry = dict(entry)
+                umos = [str(u) for u in (entry.get("umos") or []) if str(u)]
+                if existing_key and existing_key != key:
+                    data.pop(existing_key, None)
+            else:
+                new_entry = {}
+                umos = []
+            new_entry["name"] = name
+            new_entry["owner"] = cid
+            new_entry["umos"] = umos[-1000:]
+            new_entry["updated_at"] = time.time()
+            data[key] = new_entry
+            self._save_mobile_chat_registry(data)
+        except Exception as exc:
+            return {"ok": False, "available": False, "error": f"保存用户名失败：{exc}"}
+        purged_old = None
+        old_norm = self._mobile_chat_normalize_name(old_name)
+        if old_norm and old_norm.casefold() != name.casefold():
+            try:
+                old_key, old_entry = self._mobile_chat_find_user_entry(
+                    self._load_mobile_chat_registry(), old_norm
+                )
+                old_owner = str((old_entry or {}).get("owner") or "")
+                if old_entry is None or not old_owner or old_owner == cid:
+                    purged_old = self._purge_mobile_chat_user(old_norm, client_id=cid)
+            except Exception:
+                purged_old = None
+        return {
+            "ok": True, "available": True, "name": name, "owner": cid,
+            "claimed": True, "suggestion": "", "purged_old": purged_old,
+        }
+
+    def _remember_mobile_chat_user(self, sender_name, session_id, adapter_id="memorychat_main", client_id=""):
+        """记录 App 用户名 -> 心意连会话 UMO；用户名已被其他设备占用时返回 False。"""
+        name = self._mobile_chat_normalize_name(sender_name)
+        cid = self._mobile_chat_client_id(client_id)
+        if not name or not session_id:
+            return True
+        try:
+            key = self._mobile_chat_user_key(name)
+            umo = f"{adapter_id or 'memorychat_main'}:FriendMessage:{session_id}"
+            data = self._load_mobile_chat_registry()
+            existing_key, existing = self._mobile_chat_find_user_entry(data, name)
+            owner = str((existing or {}).get("owner") or "") if isinstance(existing, dict) else ""
+            if isinstance(existing, dict) and cid and owner and owner != cid:
+                return False
+            if existing_key and existing_key != key:
+                data.pop(existing_key, None)
+            for other_key, other in list(data.items()):
+                if other_key == key or not isinstance(other, dict):
+                    continue
+                others = [u for u in (other.get("umos") or []) if str(u) != umo]
+                other["umos"] = others
+            entry = dict(existing) if isinstance(existing, dict) else {"name": name, "umos": []}
+            umos = [str(u) for u in (entry.get("umos") or []) if str(u)]
+            if umo not in umos:
+                umos.append(umo)
+            entry["name"] = name
+            if cid and not str(entry.get("owner") or ""):
+                entry["owner"] = cid
+            entry["umos"] = umos[-1000:]
+            entry["updated_at"] = time.time()
+            data[key] = entry
+            self._save_mobile_chat_registry(data)
+            return True
+        except Exception as exc:
+            logger.debug("[private-memory-bridge] 记录心意连用户映射失败: %s", exc)
+            return True
+
+    def _purge_shared_mobile_memory_rows(self, umos):
+        """清理共享历史库中按 owner_umo 归属的手机端记忆与消息行。"""
+        umos = [str(u) for u in (umos or []) if str(u)]
+        result = {"rows": 0, "messages": 0}
+        if not umos:
+            return result
+        base = None
+        try:
+            base = self._local_base_dir()
+        except Exception:
+            base = None
+        if not base or not os.path.isdir(base):
+            return result
+        ph = ",".join("?" for _ in umos)
+        session_ids = []
+        for u in umos:
+            sid = str(u).rsplit(":", 1)[-1]
+            if sid and sid not in session_ids:
+                session_ids.append(sid)
+        for fn in os.listdir(base):
+            if not ((fn.startswith("history_") and fn.endswith(".db")) or fn == "history.db"):
+                continue
+            path = os.path.join(base, fn)
+            conn = None
+            try:
+                conn = sqlite3.connect(path, timeout=3)
+                tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                changed = False
+                topic_ids = []
+                item_ids = []
+                if "memory_topics" in tables:
+                    topic_ids = [int(r[0]) for r in conn.execute(
+                        "SELECT id FROM memory_topics WHERE owner_umo IN (%s)" % ph, umos
+                    ).fetchall()]
+                if "memory_items" in tables:
+                    item_ids = [int(r[0]) for r in conn.execute(
+                        "SELECT id FROM memory_items WHERE owner_umo IN (%s)" % ph, umos
+                    ).fetchall()]
+
+                def del_ids(table, col, ids):
+                    nonlocal changed
+                    if table not in tables or not ids:
+                        return 0
+                    n = 0
+                    for i in range(0, len(ids), 400):
+                        chunk = ids[i:i + 400]
+                        q = "DELETE FROM %s WHERE %s IN (%s)" % (table, col, ",".join("?" for _ in chunk))
+                        try:
+                            cur = conn.execute(q, chunk)
+                            n += max(0, cur.rowcount)
+                        except Exception:
+                            continue
+                    if n:
+                        changed = True
+                    return n
+
+                result["rows"] += del_ids("memory_sources", "memory_id", topic_ids)
+                result["rows"] += del_ids("memory_revisions", "memory_id", topic_ids)
+                result["rows"] += del_ids("memory_item_sources", "item_id", item_ids)
+                result["rows"] += del_ids("memory_item_revisions", "item_id", item_ids)
+                try:
+                    if "memory_fts" in tables and topic_ids:
+                        for tid in topic_ids:
+                            conn.execute("DELETE FROM memory_fts WHERE topic_id=?", (int(tid),))
+                        changed = True
+                    if "memory_item_fts" in tables and item_ids:
+                        for iid in item_ids:
+                            conn.execute("DELETE FROM memory_item_fts WHERE item_id=?", (int(iid),))
+                        changed = True
+                except Exception:
+                    pass
+                for table in ("memory_items", "memory_topics", "memory_candidates", "memory_working", "memory_meta"):
+                    if table in tables:
+                        try:
+                            cur = conn.execute("DELETE FROM %s WHERE owner_umo IN (%s)" % (table, ph), umos)
+                            result["rows"] += max(0, cur.rowcount)
+                            if cur.rowcount:
+                                changed = True
+                        except Exception:
+                            continue
+                if "memory_relations" in tables:
+                    try:
+                        if topic_ids:
+                            iph = ",".join("?" for _ in topic_ids)
+                            cur = conn.execute(
+                                "DELETE FROM memory_relations WHERE owner_umo IN (%s) OR source_memory_id IN (%s) OR target_memory_id IN (%s)"
+                                % (ph, iph, iph),
+                                umos + topic_ids + topic_ids,
+                            )
+                        else:
+                            cur = conn.execute("DELETE FROM memory_relations WHERE owner_umo IN (%s)" % ph, umos)
+                        result["rows"] += max(0, cur.rowcount)
+                        if cur.rowcount:
+                            changed = True
+                    except Exception:
+                        pass
+                if "memory_embeddings" in tables:
+                    try:
+                        emb_cols = {r[1] for r in conn.execute("PRAGMA table_info(memory_embeddings)")}
+                        if "owner_umo" in emb_cols:
+                            cur = conn.execute("DELETE FROM memory_embeddings WHERE owner_umo IN (%s)" % ph, umos)
+                            result["rows"] += max(0, cur.rowcount)
+                            if cur.rowcount:
+                                changed = True
+                    except Exception:
+                        pass
+                if "messages" in tables and session_ids:
+                    try:
+                        msg_cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
+                        if "conversation_id" in msg_cols:
+                            sph = ",".join("?" for _ in session_ids)
+                            cur = conn.execute("DELETE FROM messages WHERE conversation_id IN (%s)" % sph, session_ids)
+                            result["messages"] += max(0, cur.rowcount)
+                            if cur.rowcount:
+                                changed = True
+                    except Exception:
+                        pass
+                if changed:
+                    conn.commit()
+            except Exception as exc:
+                try:
+                    if conn is not None:
+                        conn.rollback()
+                except Exception:
+                    pass
+                logger.debug("[private-memory-bridge] 清理共享库手机端用户失败 %s: %s", path, exc)
+            finally:
+                try:
+                    if conn is not None:
+                        conn.close()
+                except Exception:
+                    pass
+        return result
+
+    def _purge_mobile_chat_user(self, sender_name, client_id=""):
+        """删除指定用户名关联的心意连本地历史与记忆数据库（校验设备归属）。"""
+        name = self._mobile_chat_normalize_name(sender_name)
+        cid = self._mobile_chat_client_id(client_id)
+        if not name:
+            return {"ok": False, "error": "用户名不能为空"}
+        key = self._mobile_chat_user_key(name)
+        data = self._load_mobile_chat_registry()
+        existing_key, entry = self._mobile_chat_find_user_entry(data, name)
+        if isinstance(entry, dict):
+            owner = str(entry.get("owner") or "")
+            if cid and owner and owner != cid:
+                return {"ok": False, "error": "该用户名属于其他设备，无法删除", "code": "username_owner_mismatch"}
+            key = existing_key or key
+        entry = data.pop(key, None) if isinstance(data, dict) else None
+        umos = []
+        if isinstance(entry, dict):
+            umos = [str(u) for u in (entry.get("umos") or []) if str(u)]
+        deleted_dbs = 0
+        deleted_files = 0
+        for umo in umos:
+            try:
+                path = self._local_db_path(umo)
+            except Exception:
+                path = None
+            if not path:
+                continue
+            existed = os.path.exists(path)
+            for suffix in ("", "-wal", "-shm"):
+                p = path + suffix
+                try:
+                    if os.path.exists(p):
+                        os.remove(p)
+                        deleted_files += 1
+                except Exception as exc:
+                    logger.debug("[private-memory-bridge] 删除用户记忆文件失败 %s: %s", p, exc)
+            if existed:
+                deleted_dbs += 1
+            try:
+                self._local_db_ready.discard(path)
+            except Exception:
+                pass
+        try:
+            self._save_mobile_chat_registry(data)
+        except Exception:
+            pass
+        try:
+            self._cache.clear()
+            self._last_recall.clear()
+            self._kw_cache.clear()
+        except Exception:
+            pass
+        shared = self._purge_shared_mobile_memory_rows(umos)
+        logger.info(
+            "[private-memory-bridge] 心意连用户 %s 的插件记忆已清理：会话库 %d 个，文件 %d 个，共享库行 %d 条",
+            name, deleted_dbs, deleted_files, shared.get("rows", 0),
+        )
+        return {
+            "ok": True, "user": name, "sessions": len(umos),
+            "deleted_databases": deleted_dbs, "deleted_files": deleted_files,
+            "deleted_shared_rows": shared.get("rows", 0),
+            "deleted_messages": shared.get("messages", 0),
+        }
+
+    async def _embedded_mobile_chat(self, text, session_id, attachment_ids=None, sender_name="", client_id=""):
+        """内置直连网关调用：把手机文本/图片送入心意连适配器并等待回复。"""
+        try:
+            if not bool(self._cfg("mobile_chat_enabled", True)):
+                return {"ok": False, "error": "心意连未开启"}
+            control = self._handle_mobile_chat_control(text, client_id=client_id)
+            if control is not None:
+                return control
+            adapter = self._mobile_chat_adapter()
+            if adapter is None:
+                return {"ok": False, "error": "AstrBot 后台尚未启用「心意连」平台适配器"}
+            gateway = getattr(self, "_embedded_gateway", None)
+            if gateway is not None and getattr(gateway, "_loop", None) is None:
+                try:
+                    gateway._loop = asyncio.get_running_loop()
+                except Exception:
+                    pass
+            image_paths = []
+            for aid in attachment_ids or []:
+                path = gateway.resolve_upload(aid) if gateway is not None else None
+                if not path:
+                    return {"ok": False, "error": "图片附件不存在或已过期，请重新发送"}
+                image_paths.append(path)
+            text = str(text or "").strip()
+            if not text and not image_paths:
+                return {"ok": False, "error": "message 不能为空"}
+            if len(text) > 20000:
+                return {"ok": False, "error": "message 超过 20000 字符限制"}
+            session_id = str(session_id or "memorychat_owner").strip() or "memorychat_owner"
+            if len(session_id) > 128 or any(ord(ch) < 32 for ch in session_id):
+                return {"ok": False, "error": "session_id 格式无效或过长"}
+            timeout = float(self._wake_num("mobile_chat_timeout", 60, 5, 300))
+            sender_payload = {"sender_name": sender_name}
+            custom_sender = self._mobile_chat_custom_sender_name(sender_payload)
+            effective_sender = self._mobile_chat_sender_name(sender_payload)
+            if custom_sender:
+                try:
+                    remembered = self._remember_mobile_chat_user(
+                        custom_sender, session_id, str(adapter.meta().id or "memorychat_main"),
+                        client_id=client_id,
+                    )
+                    if not remembered:
+                        suggestion = self._mobile_chat_suggest_name(custom_sender, self._load_mobile_chat_registry())
+                        return {
+                            "ok": False, "code": "username_taken",
+                            "error": f"用户名「{custom_sender}」已被其他设备使用，请更换不重复的用户名（例如：{suggestion}）",
+                        }
+                except Exception:
+                    pass
+            reply = await self._submit_mobile_chat_to_adapter(
+                adapter, text, session_id,
+                sender_name=effective_sender, timeout=timeout, images=image_paths,
+            )
+            if not reply:
+                return {"ok": False, "error": "模型在超时时间内未回复", "timeout": True}
+            return {"ok": True, "reply": reply, "session_id": session_id, "sender_name": effective_sender}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def _submit_mobile_chat_to_adapter(self, adapter, text, session_id, *, sender_name="", timeout=60.0, images=None):
+        """兼容旧版心意连适配器的 submit_message 签名，避免升级插件后旧适配器报 unexpected keyword。"""
+        import inspect
+        fn = getattr(adapter, "submit_message", None)
+        if fn is None:
+            raise RuntimeError("心意连适配器缺少 submit_message 方法，请重启 AstrBot 或重新安装插件")
+        params = {}
+        accepts_var_kw = False
+        try:
+            for name, p in inspect.signature(fn).parameters.items():
+                if name == "self":
+                    continue
+                params[name] = p
+                if p.kind == inspect.Parameter.VAR_KEYWORD:
+                    accepts_var_kw = True
+        except Exception:
+            accepts_var_kw = True
+        image_list = [str(x) for x in (images or []) if x]
+        kwargs = {}
+        if accepts_var_kw or "sender_name" in params:
+            kwargs["sender_name"] = sender_name
+        if accepts_var_kw or "timeout" in params:
+            kwargs["timeout"] = timeout
+        if accepts_var_kw or "images" in params:
+            kwargs["images"] = image_list
+        elif image_list:
+            text = (text + "\n" if text else "") + "[图片]"
+        try:
+            return await fn(text, session_id, **kwargs)
+        except TypeError as exc:
+            msg = str(exc)
+            if "unexpected keyword argument" not in msg:
+                raise
+            dropped = False
+            for key in list(kwargs.keys()):
+                if f"'{key}'" in msg:
+                    if key == "images" and image_list:
+                        text = (text + "\n" if text else "") + "[图片]"
+                    kwargs.pop(key, None)
+                    dropped = True
+            if not dropped:
+                raise
+            return await fn(text, session_id, **kwargs)
 
     def _mobile_chat_adapter(self):
         """优先取运行中的心意连平台适配器实例。"""
@@ -2908,6 +3691,11 @@ class PrivateMemoryBridge(Star):
                 return {"ok": False, "error": "message 不能为空"}
             if len(message) > 20000:
                 return {"ok": False, "error": "message 超过 20000 字符限制"}
+            control = self._handle_mobile_chat_control(
+                message, client_id=str(body.get("client_id") or body.get("device_id") or "")
+            )
+            if control is not None:
+                return control
             session_id = str(body.get("session_id") or "memorychat_owner").strip() or "memorychat_owner"
             if len(session_id) > 128 or any(ord(ch) < 32 for ch in session_id):
                 return {"ok": False, "error": "session_id 格式无效或过长"}
@@ -2915,14 +3703,30 @@ class PrivateMemoryBridge(Star):
             if adapter is None:
                 return {"ok": False, "error": "AstrBot 后台尚未启用「心意连」平台适配器"}
             timeout = float(self._wake_num("mobile_chat_timeout", 60, 5, 300))
-            reply = await adapter.submit_message(
-                message, session_id,
-                sender_name=str(self._cfg("mobile_chat_sender_name", "心意连") or "心意连"),
-                timeout=timeout,
+            client_id = str(body.get("client_id") or body.get("device_id") or "")
+            custom_sender = self._mobile_chat_custom_sender_name(body)
+            effective_sender = self._mobile_chat_sender_name(body)
+            if custom_sender:
+                try:
+                    remembered = self._remember_mobile_chat_user(
+                        custom_sender, session_id, str(adapter.meta().id or "memorychat_main"),
+                        client_id=client_id,
+                    )
+                    if not remembered:
+                        suggestion = self._mobile_chat_suggest_name(custom_sender, self._load_mobile_chat_registry())
+                        return {
+                            "ok": False, "code": "username_taken",
+                            "error": f"用户名「{custom_sender}」已被其他设备使用，请更换不重复的用户名（例如：{suggestion}）",
+                        }
+                except Exception:
+                    pass
+            reply = await self._submit_mobile_chat_to_adapter(
+                adapter, message, session_id,
+                sender_name=effective_sender, timeout=timeout, images=[],
             )
             if not reply:
                 return {"ok": False, "error": "模型在超时时间内未回复", "timeout": True}
-            return {"ok": True, "reply": reply, "session_id": session_id,
+            return {"ok": True, "reply": reply, "session_id": session_id, "sender_name": effective_sender,
                     "umo": f"{adapter.meta().id}:FriendMessage:{session_id}"}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -4100,6 +4904,7 @@ class PrivateMemoryBridge(Star):
             cfg = getattr(self, "config", None) or {}
             keys = ["config_preset", "enabled",
                     "mobile_chat_enabled", "mobile_chat_token", "mobile_chat_sender_name", "mobile_chat_timeout",
+                    "mobile_chat_direct_enabled", "mobile_chat_direct_port",
                     "self_wake_enabled", "self_wake_mode", "self_wake_interval_min",
                     "self_wake_idle_min", "self_wake_force_send", "self_wake_words", "self_wake_tools_enabled", "self_wake_model_id",
                     "self_wake_umo", "self_wake_quiet_hours", "self_wake_max_chars",
@@ -4120,6 +4925,8 @@ class PrivateMemoryBridge(Star):
                 "mobile_chat_token": "",
                 "mobile_chat_sender_name": "心意连",
                 "mobile_chat_timeout": 60,
+                "mobile_chat_direct_enabled": True,
+                "mobile_chat_direct_port": 8790,
                 "keyword_model_id": "", "custom_keywords": "",
                 "min_keyword_len": 2,
                 "experimental_enabled": False, "singleflight_enabled": False,
@@ -4232,6 +5039,7 @@ class PrivateMemoryBridge(Star):
                 old_wake_target = str(self._cfg("self_wake_umo", "") or "").strip()
             allowed = ["config_preset", "enabled",
                        "mobile_chat_enabled", "mobile_chat_token", "mobile_chat_sender_name", "mobile_chat_timeout",
+                    "mobile_chat_direct_enabled", "mobile_chat_direct_port",
                        "self_wake_enabled", "self_wake_mode", "self_wake_interval_min",
                        "self_wake_idle_min", "self_wake_force_send", "self_wake_words", "self_wake_tools_enabled", "self_wake_model_id",
                        "self_wake_umo", "self_wake_quiet_hours", "self_wake_max_chars",
@@ -4244,7 +5052,7 @@ class PrivateMemoryBridge(Star):
                        "adaptive_recall_enabled", "near_decay_rate", "fact_max_items",
                        "experimental_enabled", "singleflight_enabled", "singleflight_timeout", "singleflight_pending_max",
                        "debug_logging"] + _MEMORY_CONFIG_KEYS
-            bool_keys = set(_MEMORY_CONFIG_BOOLS) | {"mobile_chat_enabled", "local_history_enabled", "enabled", "experimental_enabled", "adaptive_recall_enabled",
+            bool_keys = set(_MEMORY_CONFIG_BOOLS) | {"mobile_chat_enabled", "mobile_chat_direct_enabled", "local_history_enabled", "enabled", "experimental_enabled", "adaptive_recall_enabled",
                          "singleflight_enabled", "debug_logging", "context_snapshot_enabled",
                          "import_text_only", "self_wake_enabled", "self_wake_detail", "self_wake_tools_enabled", "self_wake_force_send"}
             if not isinstance(body, dict):
@@ -4263,6 +5071,11 @@ class PrivateMemoryBridge(Star):
                         value = body[k]
                         if k in bool_keys and isinstance(value, str):
                             value = value.strip().lower() in ("1", "true", "yes", "on")
+                        if k == "mobile_chat_direct_port":
+                            try:
+                                value = max(1024, min(65535, int(value)))
+                            except (TypeError, ValueError):
+                                value = 8790
                         cfg[k] = value
                     except Exception as assign_exc:
                         assignment_errors.append(f"{k}: {assign_exc}")
@@ -4694,6 +5507,371 @@ class PrivateMemoryBridge(Star):
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
+    def _read_mobile_memories_from_db(self, path, owner_umo, q=""):
+        """读取某个手机端 UMO 本地库中的主题记忆与原子条目。"""
+        out = []
+        if not path or not os.path.isfile(path):
+            return out
+        conn = None
+        try:
+            conn = sqlite3.connect(path, timeout=3)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON")
+            tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "memory_topics" not in tables:
+                return out
+            items_by_topic = {}
+            if "memory_items" in tables:
+                try:
+                    irows = conn.execute(
+                        "SELECT id,topic_id,content,item_type,importance,confidence,pinned,status,updated_at "
+                        "FROM memory_items WHERE owner_umo=? AND status='active' "
+                        "ORDER BY pinned DESC, importance DESC, updated_at DESC, id DESC LIMIT 500",
+                        (owner_umo,),
+                    ).fetchall()
+                    for ir in irows:
+                        tid = ir["topic_id"]
+                        try:
+                            tid = int(tid) if tid is not None else None
+                        except Exception:
+                            tid = None
+                        items_by_topic.setdefault(tid, []).append({
+                            "id": int(ir["id"]),
+                            "content": str(ir["content"] or ""),
+                            "item_type": str(ir["item_type"] or "fact"),
+                            "importance": float(ir["importance"] if ir["importance"] is not None else 0.5),
+                            "confidence": float(ir["confidence"] if ir["confidence"] is not None else 0.8),
+                            "pinned": bool(ir["pinned"]),
+                            "updated_at": int(ir["updated_at"] or 0),
+                        })
+                except Exception:
+                    items_by_topic = {}
+            try:
+                rows = conn.execute(
+                    "SELECT id,topic_name,topic_key,content,summary,importance,confidence,status,created_at,updated_at "
+                    "FROM memory_topics WHERE owner_umo=? AND status!='deleted' "
+                    "ORDER BY updated_at DESC, id DESC LIMIT 200",
+                    (owner_umo,),
+                ).fetchall()
+            except Exception:
+                return out
+            q_cf = str(q or "").strip().casefold()
+            for row in rows:
+                tid = int(row["id"])
+                items = items_by_topic.get(tid, [])
+                content = str(row["content"] or "")
+                summary = str(row["summary"] or "")
+                if q_cf:
+                    hay = "\n".join(
+                        [str(row["topic_name"] or ""), str(row["topic_key"] or ""), content, summary]
+                        + [str(x.get("content") or "") for x in items]
+                    ).casefold()
+                    if q_cf not in hay:
+                        continue
+                out.append({
+                    "owner_umo": owner_umo,
+                    "topic_id": tid,
+                    "topic_name": str(row["topic_name"] or "未命名主题"),
+                    "topic_key": str(row["topic_key"] or ""),
+                    "content": content,
+                    "summary": summary,
+                    "importance": float(row["importance"] if row["importance"] is not None else 0.5),
+                    "confidence": float(row["confidence"] if row["confidence"] is not None else 0.8),
+                    "status": str(row["status"] or "active"),
+                    "created_at": int(row["created_at"] or 0),
+                    "updated_at": int(row["updated_at"] or 0),
+                    "items": items,
+                    "session_short": owner_umo.rsplit(":", 1)[-1][:10],
+                })
+        except Exception as exc:
+            logger.debug("[private-memory-bridge] 读取手机端记忆库失败: %s", exc)
+        finally:
+            try:
+                if conn is not None:
+                    conn.close()
+            except Exception:
+                pass
+        return out
+
+    def _build_mobile_memory_list(self, q=""):
+        """按 App 用户名聚合手机端会话的主题记忆，未绑定旧会话单独归组。"""
+        q = str(q or "").strip()
+        q_cf = q.casefold()
+        registry = self._load_mobile_chat_registry()
+        users = []
+        umo_to_user = {}
+        umo_paths = {}
+        for key, entry in (registry or {}).items():
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or "").strip() or "未命名用户"
+            owner = str(entry.get("owner") or "").strip()
+            umos = []
+            for u in entry.get("umos") or []:
+                su = str(u or "").strip()
+                if su and su not in umos:
+                    umos.append(su)
+            user = {
+                "key": "user:" + str(key),
+                "name": name,
+                "bound": bool(owner),
+                "device_short": (owner[:10] + "…") if len(owner) > 10 else owner,
+                "umos": umos,
+                "updated_at": int(entry.get("updated_at") or 0),
+                "memories": [],
+            }
+            users.append(user)
+            for u in umos:
+                umo_to_user[u] = user
+                p = self._local_db_path(u)
+                if p and os.path.isfile(p):
+                    umo_paths[u] = p
+        base = None
+        try:
+            base = self._local_base_dir()
+        except Exception:
+            base = None
+        discovered = []
+        if base and os.path.isdir(base):
+            for fn in os.listdir(base):
+                if not ((fn.startswith("history_") and fn.endswith(".db")) or fn == "history.db"):
+                    continue
+                p = os.path.join(base, fn)
+                conn = None
+                try:
+                    conn = sqlite3.connect(p, timeout=2)
+                    tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                    found = set()
+                    for tb in ("memory_topics", "memory_items"):
+                        if tb in tables:
+                            try:
+                                for (umo,) in conn.execute("SELECT DISTINCT owner_umo FROM %s WHERE owner_umo LIKE 'memorychat%%'" % tb):
+                                    if umo:
+                                        found.add(str(umo))
+                            except Exception:
+                                pass
+                    for umo in found:
+                        if umo.startswith("memorychat"):
+                            discovered.append(umo)
+                            umo_paths.setdefault(umo, p)
+                except Exception:
+                    continue
+                finally:
+                    try:
+                        if conn is not None:
+                            conn.close()
+                    except Exception:
+                        pass
+        unbound_umos = []
+        seen_unbound = set()
+        for umo in sorted(set(discovered)):
+            if umo not in umo_to_user and umo not in seen_unbound:
+                seen_unbound.add(umo)
+                unbound_umos.append(umo)
+        if unbound_umos:
+            unbound = {
+                "key": "unbound",
+                "name": "未绑定用户名（旧手机会话）",
+                "bound": False,
+                "device_short": "",
+                "umos": unbound_umos,
+                "updated_at": 0,
+                "memories": [],
+            }
+            users.append(unbound)
+            for u in unbound_umos:
+                umo_to_user[u] = unbound
+        total_memories = 0
+        for user in users:
+            mems = []
+            seen = set()
+            for umo in user.get("umos") or []:
+                p = umo_paths.get(umo) or self._local_db_path(umo)
+                for m in self._read_mobile_memories_from_db(p, umo, ""):
+                    sig = (m.get("owner_umo"), m.get("topic_id"))
+                    if sig in seen:
+                        continue
+                    seen.add(sig)
+                    if q_cf and q_cf not in user["name"].casefold():
+                        hay = "\n".join(
+                            [str(m.get("topic_name") or ""), str(m.get("topic_key") or ""),
+                             str(m.get("content") or ""), str(m.get("summary") or "")]
+                            + [str(x.get("content") or "") for x in m.get("items") or []]
+                        ).casefold()
+                        if q_cf not in hay:
+                            continue
+                    mems.append(m)
+            mems.sort(key=lambda m: (int(m.get("updated_at") or 0), int(m.get("topic_id") or 0)), reverse=True)
+            user["memories"] = mems
+            user["topic_count"] = len(mems)
+            user["item_count"] = sum(len(m.get("items") or []) for m in mems)
+            if mems:
+                user["updated_at"] = max(
+                    int(user.get("updated_at") or 0),
+                    max(int(m.get("updated_at") or 0) for m in mems),
+                )
+            total_memories += len(mems)
+        visible = [u for u in users if u["memories"]] if q else users
+        visible.sort(key=lambda u: (0 if u.get("memories") else 1, -int(u.get("updated_at") or 0), u.get("name") or ""))
+        return {
+            "ok": True,
+            "users": visible,
+            "total_memories": total_memories,
+            "bound_users": sum(1 for u in users if u.get("bound") and (u.get("memories") or not q)),
+            "q": q,
+        }
+
+    def _mobile_memory_action_sync(self, owner, topic_id, action):
+        """对手机端记忆执行动作；优先走记忆管理器，找不到时按实际库文件兜底定位。"""
+        action = str(action or "").strip().lower()
+        targets = {"delete": "deleted", "archive": "archived", "restore": "active"}
+        if action not in targets:
+            return {"ok": False, "error": "不支持的操作: %s" % action}
+        target = targets[action]
+        last_error = ""
+        first_res = None
+        mem = getattr(self, "_memory", None)
+        if mem is not None:
+            try:
+                first_res = mem.topic_action(owner, int(topic_id), action, "user")
+                if isinstance(first_res, dict) and first_res.get("ok") and first_res.get("changed"):
+                    return first_res
+            except Exception as exc:
+                last_error = str(exc)
+        base = None
+        try:
+            base = self._local_base_dir()
+        except Exception:
+            base = None
+        paths = []
+        p0 = self._local_db_path(owner)
+        if p0 and os.path.isfile(p0):
+            paths.append(p0)
+        if base and os.path.isdir(base):
+            try:
+                for fn in os.listdir(base):
+                    if not ((fn.startswith("history_") and fn.endswith(".db")) or fn == "history.db"):
+                        continue
+                    p = os.path.join(base, fn)
+                    if p not in paths:
+                        paths.append(p)
+            except Exception:
+                pass
+        for path in paths:
+            conn = None
+            try:
+                conn = sqlite3.connect(path, timeout=3)
+                conn.row_factory = sqlite3.Row
+                if _memory_store is not None and hasattr(_memory_store, "ensure_schema"):
+                    try:
+                        _memory_store.ensure_schema(conn)
+                    except Exception:
+                        pass
+                row = conn.execute(
+                    "SELECT status FROM memory_topics WHERE id=? AND owner_umo=?",
+                    (int(topic_id), str(owner)),
+                ).fetchone()
+                if row is None:
+                    continue
+                if str(row["status"] or "") == target:
+                    return {"ok": True, "changed": False, "status": target}
+                if _memory_store is not None and hasattr(_memory_store, "set_topic_status"):
+                    changed = _memory_store.set_topic_status(
+                        conn, owner, int(topic_id), target,
+                        reason="action:" + action, changed_by="user",
+                    )
+                    conn.commit()
+                    return {"ok": True, "changed": bool(changed), "status": target}
+                conn.execute(
+                    "UPDATE memory_topics SET status=?, updated_at=? WHERE id=? AND owner_umo=?",
+                    (target, int(time.time()), int(topic_id), str(owner)),
+                )
+                conn.commit()
+                return {"ok": True, "changed": True, "status": target}
+            except Exception as exc:
+                last_error = str(exc)
+            finally:
+                try:
+                    if conn is not None:
+                        conn.close()
+                except Exception:
+                    pass
+        if isinstance(first_res, dict) and first_res.get("ok") is False and first_res.get("error"):
+            return first_res
+        return {"ok": False, "error": "未找到这条手机端记忆，可能已被删除" + (("：" + last_error) if last_error else "")}
+
+    async def api_mobile_memory_action(self, payload=None):
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            body = await self._memory_api_body(payload)
+            owner = self._memory_owner_arg(body)
+            topic_id = body.get("topic_id") or body.get("id")
+            action = str(body.get("action") or "delete").strip().lower()
+            if not owner or topic_id is None:
+                return {"ok": False, "error": "缺少参数"}
+            return await asyncio.get_running_loop().run_in_executor(
+                None, self._mobile_memory_action_sync, owner, int(topic_id), action
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def _delete_mobile_memory_user(self, name="", key=""):
+        """删除心意连用户名绑定及其全部手机端会话与记忆。"""
+        try:
+            data = self._load_mobile_chat_registry()
+        except Exception as exc:
+            return {"ok": False, "error": "读取用户名注册表失败：" + str(exc)}
+        entry_key, entry = None, None
+        raw_key = str(key or "").strip()
+        if raw_key.startswith("user:"):
+            raw_key = raw_key[5:]
+        if raw_key and isinstance(data, dict) and isinstance(data.get(raw_key), dict):
+            entry_key, entry = raw_key, data.get(raw_key)
+        if entry is None and name:
+            entry_key, entry = self._mobile_chat_find_user_entry(data, name)
+        if not isinstance(entry, dict):
+            return {"ok": False, "error": "未找到这个用户名，可能已被删除"}
+        display_name = str(entry.get("name") or name or "").strip()
+        if not display_name:
+            return {"ok": False, "error": "用户名记录缺少名称，无法删除"}
+        umos = []
+        for u in entry.get("umos") or []:
+            su = str(u or "").strip()
+            if su and su not in umos:
+                umos.append(su)
+        res = self._purge_mobile_chat_user(display_name)
+        if not isinstance(res, dict) or not res.get("ok"):
+            return res if isinstance(res, dict) else {"ok": False, "error": "删除用户名失败"}
+        res["user"] = display_name
+        res["sessions"] = max(int(res.get("sessions") or 0), len(umos))
+        return res
+
+    async def api_mobile_user_delete(self, payload=None):
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            body = await self._memory_api_body(payload)
+            name = str((body or {}).get("name") or "").strip()
+            key = str((body or {}).get("key") or "").strip()
+            if not name and not key:
+                return {"ok": False, "error": "缺少用户名参数"}
+            return await asyncio.get_running_loop().run_in_executor(
+                None, self._delete_mobile_memory_user, name, key
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def api_mobile_memory_list(self, payload=None):
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            body = await self._memory_api_body(payload)
+            q = str((body or {}).get("q") or "").strip()
+            return await asyncio.get_running_loop().run_in_executor(None, self._build_mobile_memory_list, q)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
     async def api_memory_overview(self, payload=None):
         try:
             if not self._dashboard_authenticated():
@@ -4809,7 +5987,24 @@ class PrivateMemoryBridge(Star):
             if mem is None or not owner or item_id is None or "content" not in body:
                 return {"ok": False, "error": "缺少参数或长期记忆模块未加载"}
             return await asyncio.get_running_loop().run_in_executor(
-                None, mem.save_memory_item, owner, int(item_id), str(body.get("content") or "")
+                None, mem.save_memory_item, owner, int(item_id), str(body.get("content") or ""),
+                body.get("valid_from"), body.get("valid_to"), bool(body.get("validity", False))
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def api_memory_item_revision_restore(self, payload=None):
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            mem = getattr(self, "_memory", None)
+            body = await self._memory_api_body(payload)
+            owner = self._memory_owner_arg(body)
+            revision_id = body.get("revision_id") or body.get("id")
+            if mem is None or not owner or revision_id is None:
+                return {"ok": False, "error": "缺少参数或长期记忆模块未加载"}
+            return await asyncio.get_running_loop().run_in_executor(
+                None, mem.restore_memory_item_revision, owner, int(revision_id)
             )
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -4974,6 +6169,23 @@ class PrivateMemoryBridge(Star):
             if not owner or not q:
                 return {"ok": False, "error": "缺少参数"}
             return await mem.search_async(owner, q, int(body.get("limit") or 20))
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def api_memory_feedback(self, payload=None):
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            mem = getattr(self, "_memory", None)
+            body = await self._memory_api_body(payload)
+            owner = self._memory_owner_arg(body)
+            feedback_id = body.get("feedback_id") or body.get("id")
+            feedback = str(body.get("feedback") or "").lower()
+            if mem is None or not owner or feedback_id is None:
+                return {"ok": False, "error": "缺少参数或长期记忆模块未加载"}
+            return await asyncio.get_running_loop().run_in_executor(
+                None, mem.review_feedback, owner, int(feedback_id), feedback
+            )
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -5393,6 +6605,14 @@ class PrivateMemoryBridge(Star):
             return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
 
     async def terminate(self):
+        # 停止插件内置手机直连网关
+        try:
+            gateway = getattr(self, "_embedded_gateway", None)
+            if gateway is not None:
+                gateway.stop()
+            self._embedded_gateway = None
+        except Exception:
+            pass
         # 退出前同步落盘一次最新状态，再等待写盘队列里已排队的快照写完，避免丢状态。
         try:
             path = self._wake_state_path()

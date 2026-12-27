@@ -18,6 +18,7 @@ import re
 import time
 import os
 import sqlite3
+import struct
 
 from .schemas import TOPIC_NAMES, normalize_topic_key, normalize_topic_name
 
@@ -203,7 +204,35 @@ _SCHEMA_STATEMENTS = [
         new_content TEXT,
         change_reason TEXT NOT NULL DEFAULT '',
         changed_by TEXT NOT NULL DEFAULT 'plugin',
-        changed_at INTEGER NOT NULL
+        changed_at INTEGER NOT NULL,
+        old_valid_from INTEGER,
+        old_valid_to INTEGER,
+        new_valid_from INTEGER,
+        new_valid_to INTEGER
+    )""",
+    """CREATE TABLE IF NOT EXISTS memory_retrieval_feedback (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        owner_umo TEXT NOT NULL,
+        item_id INTEGER,
+        topic_id INTEGER,
+        query_hash TEXT NOT NULL DEFAULT '',
+        query_text TEXT NOT NULL DEFAULT '',
+        score REAL NOT NULL DEFAULT 0,
+        feedback TEXT NOT NULL DEFAULT 'pending',
+        source TEXT NOT NULL DEFAULT 'injection',
+        created_at INTEGER NOT NULL,
+        reviewed_at INTEGER
+    )""",
+    """CREATE TABLE IF NOT EXISTS memory_session_summaries (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        owner_umo TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        covered_until_message_id INTEGER NOT NULL DEFAULT 0,
+        message_count INTEGER NOT NULL DEFAULT 0,
+        content_hash TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL,
+        UNIQUE(owner_umo, conversation_id)
     )""",
     """CREATE TABLE IF NOT EXISTS memory_companion_sync (
         topic_id INTEGER PRIMARY KEY,
@@ -228,6 +257,9 @@ _SCHEMA_STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS idx_mem_items_hash ON memory_items(owner_umo, content_hash)",
     "CREATE INDEX IF NOT EXISTS idx_mem_item_sources_item ON memory_item_sources(item_id, id DESC)",
     "CREATE INDEX IF NOT EXISTS idx_mem_item_revisions_item ON memory_item_revisions(item_id, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_mem_feedback_owner_time ON memory_retrieval_feedback(owner_umo, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_mem_feedback_item ON memory_retrieval_feedback(item_id, feedback)",
+    "CREATE INDEX IF NOT EXISTS idx_mem_session_summary_owner ON memory_session_summaries(owner_umo, updated_at DESC)",
 ]
 
 
@@ -320,8 +352,8 @@ def search_memory_items(conn, owner, query, limit=30, statuses=('active',), scop
         if not conds:
             return []
         sql += " AND (" + ' OR '.join(conds) + ')'
-    sql += " AND muted=0 AND (valid_to IS NULL OR valid_to>=?)"
-    args.append(now_ts())
+    sql += " AND muted=0 AND (valid_from IS NULL OR valid_from<=?) AND (valid_to IS NULL OR valid_to>=?)"
+    args.extend([now_ts(), now_ts()])
     if statuses:
         sql += " AND status IN (" + ','.join('?' for _ in statuses) + ')'
         args.extend(list(statuses))
@@ -369,7 +401,10 @@ def active_items_for_topic(conn, owner, topic_id, limit=60):
     for row in rows:
         if int(row.get('muted') or 0):
             continue
+        valid_from = row.get('valid_from')
         valid_to = row.get('valid_to')
+        if valid_from is not None and int(valid_from) > now:
+            continue
         if valid_to is not None and int(valid_to) < now:
             continue
         out.append(row)
@@ -451,6 +486,8 @@ def update_memory_item(conn, owner, item_id, content, reason='edit', changed_by=
     new=str(content or '').strip()
     if not new:
         raise ValueError('Empty memory item')
+    if new == str(item.get('content') or ''):
+        return False
     normalized=_normalize_memory_item(new)
     import hashlib
     digest=hashlib.sha256(normalized.encode('utf-8')).hexdigest()
@@ -468,9 +505,31 @@ def update_memory_item(conn, owner, item_id, content, reason='edit', changed_by=
 
 
 def ensure_schema(conn):
-    """向前兼容创建记忆表；首次创建原子层前先做一次 SQLite 在线备份。"""
+    """向前兼容创建记忆表；每次结构升级前先做 SQLite 在线备份。"""
     try:
         existing = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        # v1.6.45 会新增原始聊天 FTS、情景摘要、反馈与向量 BLOB 列。
+        # 已拥有 memory_items 的 1.6.44 数据库同样必须先备份，不能只依赖 1.6.33 旧备份。
+        if existing.intersection({"messages", "memory_topics", "memory_items"}):
+            marker = None
+            if "memory_meta" in existing:
+                try:
+                    marker = conn.execute(
+                        "SELECT value FROM memory_meta WHERE owner_umo='' AND key='__schema_v1645_backup__'"
+                    ).fetchone()
+                except Exception:
+                    marker = None
+            if not marker:
+                db_rows = conn.execute("PRAGMA database_list").fetchall()
+                db_path = str(db_rows[0][2] or '') if db_rows else ''
+                if db_path and db_path != ':memory:':
+                    backup_path = db_path + '.pre-1.6.45.bak'
+                    if not os.path.exists(backup_path):
+                        backup_conn = sqlite3.connect(backup_path)
+                        try:
+                            conn.backup(backup_conn)
+                        finally:
+                            backup_conn.close()
         if 'memory_topics' in existing and 'memory_items' not in existing:
             db_rows = conn.execute("PRAGMA database_list").fetchall()
             db_path = str(db_rows[0][2] or '') if db_rows else ''
@@ -482,12 +541,16 @@ def ensure_schema(conn):
                         conn.backup(backup_conn)
                     finally:
                         backup_conn.close()
-    except Exception:
-        # 备份失败不自动继续迁移，避免静默进入不可回滚状态。
+    except Exception as exc:
+        # 有磁盘数据库且存在聊天/记忆数据时，备份失败必须中止 schema 变更。
         try:
             existing = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            db_rows = conn.execute("PRAGMA database_list").fetchall()
+            db_path = str(db_rows[0][2] or '') if db_rows else ''
+            if db_path and db_path != ':memory:' and existing.intersection({"messages", "memory_topics", "memory_items"}):
+                raise RuntimeError("1.6.45 数据库升级前备份失败，已停止 schema 变更：%s" % exc) from exc
             if 'memory_topics' in existing and 'memory_items' not in existing:
-                raise RuntimeError('1.6.33 原子记忆迁移前备份失败，已停止 schema 变更')
+                raise RuntimeError('1.6.33 原子记忆迁移前备份失败，已停止 schema 变更') from exc
         except RuntimeError:
             raise
         except Exception:
@@ -500,6 +563,10 @@ def ensure_schema(conn):
         conn.execute("ALTER TABLE memory_revisions ADD COLUMN old_topic_name TEXT")
     if "new_topic_name" not in revision_columns:
         conn.execute("ALTER TABLE memory_revisions ADD COLUMN new_topic_name TEXT")
+    item_revision_columns = {row[1] for row in conn.execute("PRAGMA table_info(memory_item_revisions)")}
+    for col in ("old_valid_from", "old_valid_to", "new_valid_from", "new_valid_to"):
+        if col not in item_revision_columns:
+            conn.execute("ALTER TABLE memory_item_revisions ADD COLUMN " + col + " INTEGER")
     fts_ok = 1
     try:
         conn.execute(
@@ -525,6 +592,46 @@ def ensure_schema(conn):
         conn.execute("INSERT OR REPLACE INTO memory_meta(owner_umo,key,value) VALUES('', '__item_fts__', ?)", (str(item_fts_ok),))
     except Exception:
         pass
+    # v1.6.45: float32 BLOB 向量列。保留 vector_json 作为回滚/兼容副本。
+    # 只在本列首次新增时回填旧 JSON 向量（启动迁移一次），避免每次 _db 校验都全表扫描。
+    try:
+        emb_cols = {r[1] for r in conn.execute("PRAGMA table_info(memory_embeddings)")}
+        if "vector_blob" not in emb_cols:
+            conn.execute("ALTER TABLE memory_embeddings ADD COLUMN vector_blob BLOB")
+            import json as _json
+            for topic_id, dimension, vector_json in conn.execute(
+                    "SELECT topic_id, dimension, vector_json FROM memory_embeddings WHERE vector_blob IS NULL").fetchall():
+                try:
+                    values = [float(x) for x in _json.loads(vector_json or "[]")]
+                    if values and len(values) == int(dimension or 0):
+                        conn.execute("UPDATE memory_embeddings SET vector_blob=? WHERE topic_id=?",
+                                     (struct.pack("<%sf" % len(values), *values), int(topic_id)))
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    # v1.6.45: 原始聊天 FTS5。按 Python 预分词写入以改善中文检索；索引是可重建副本。
+    # 注意：这里只创建表和补建摘要索引，不在每次 ensure_schema 后台/请求路径里同步聊天，
+    # 原始聊天由 organize_tick 的 lifecycle 维护按批增量索引，搜索时再按需同步 200 条。
+    try:
+        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(message_id UNINDEXED, conversation_id UNINDEXED, role UNINDEXED, body)")
+        conn.execute("CREATE TABLE IF NOT EXISTS message_fts_state (id INTEGER PRIMARY KEY CHECK(id=1), last_id INTEGER NOT NULL DEFAULT 0)")
+        conn.execute("INSERT OR IGNORE INTO message_fts_state(id,last_id) VALUES(1,0)")
+        summary_fts_existed = "memory_session_summary_fts" in existing
+        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS memory_session_summary_fts USING fts5(summary_id UNINDEXED, owner_umo UNINDEXED, body)")
+        if not summary_fts_existed:
+            for summary_id, summary_owner, summary in conn.execute(
+                    "SELECT id,owner_umo,summary FROM memory_session_summaries").fetchall():
+                if conn.execute("SELECT 1 FROM memory_session_summary_fts WHERE summary_id=? LIMIT 1", (str(summary_id),)).fetchone():
+                    continue
+                conn.execute("INSERT INTO memory_session_summary_fts(summary_id,owner_umo,body) VALUES(?,?,?)",
+                             (str(summary_id), str(summary_owner), " ".join(fts_tokens(summary))))
+        conn.execute("INSERT OR REPLACE INTO memory_meta(owner_umo,key,value) VALUES('', '__message_fts__', '1')")
+    except Exception:
+        try:
+            conn.execute("INSERT OR REPLACE INTO memory_meta(owner_umo,key,value) VALUES('', '__message_fts__', '0')")
+        except Exception:
+            pass
     # 幂等、保守的旧数据迁移：仅将单行主题作为一个 legacy atom 建立索引；
     # 多行/复杂主题不猜测拆分，原文完整保留并继续由旧主题检索兜底。
     try:
@@ -563,6 +670,13 @@ def ensure_schema(conn):
             )
     except Exception:
         # 迁移失败不得影响原有主题库的可读性；下次 ensure_schema 可安全重试。
+        pass
+    # 只有完整执行到此处才写入备份标记；下一次启动可以识别迁移完成。
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO memory_meta(owner_umo,key,value) VALUES('', '__schema_v1645_backup__', '1')"
+        )
+    except Exception:
         pass
     conn.commit()
     return fts_ok
@@ -1401,7 +1515,7 @@ def topic_content_hash(topic):
 
 def list_embedding_records(conn, owner, provider_id, model_fingerprint, limit=None):
     sql = (
-        "SELECT e.topic_id, e.dimension, e.content_hash, e.vector_json FROM memory_embeddings e "
+        "SELECT e.topic_id, e.dimension, e.content_hash, e.vector_json, e.vector_blob FROM memory_embeddings e "
         "JOIN memory_topics t ON t.id=e.topic_id AND t.owner_umo=e.owner_umo AND t.status='active' "
         "WHERE e.owner_umo=? AND e.provider_id=? AND e.model_fingerprint=? "
         "ORDER BY t.importance DESC, t.updated_at DESC, e.indexed_at DESC"
@@ -1421,17 +1535,31 @@ def upsert_embedding(conn, owner, topic_id, provider_id, model_fingerprint,
         raise ValueError("invalid embedding dimension")
     if any(not (v == v and abs(v) != float("inf")) for v in values):
         raise ValueError("embedding contains non-finite values")
+    blob = struct.pack("<%sf" % len(values), *values)
     conn.execute(
         "INSERT INTO memory_embeddings(topic_id, owner_umo, provider_id, model_fingerprint, "
-        "dimension, content_hash, vector_json, indexed_at) VALUES(?,?,?,?,?,?,?,?) "
+        "dimension, content_hash, vector_json, vector_blob, indexed_at) VALUES(?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(topic_id) DO UPDATE SET owner_umo=excluded.owner_umo, "
         "provider_id=excluded.provider_id, model_fingerprint=excluded.model_fingerprint, "
         "dimension=excluded.dimension, content_hash=excluded.content_hash, "
-        "vector_json=excluded.vector_json, indexed_at=excluded.indexed_at",
+        "vector_json=excluded.vector_json, vector_blob=excluded.vector_blob, indexed_at=excluded.indexed_at",
         (int(topic_id), str(owner), str(provider_id), str(model_fingerprint),
-         len(values), str(content_hash), _json.dumps(values, separators=(",", ":")),
+         len(values), str(content_hash), _json.dumps(values, separators=(",", ":")), blob,
          int(ts or now_ts())),
     )
+
+
+def decode_embedding_vector(row):
+    """优先从 float32 BLOB 解码；兼容旧版 JSON 向量。"""
+    blob = row.get("vector_blob") if isinstance(row, dict) else None
+    dim = int(row.get("dimension") or 0) if isinstance(row, dict) else 0
+    if blob:
+        raw = bytes(blob)
+        if dim > 0 and len(raw) == dim * 4:
+            return list(struct.unpack("<%sf" % dim, raw))
+        raise ValueError("embedding blob dimension mismatch")
+    import json as _json
+    return [float(x) for x in _json.loads((row or {}).get("vector_json") or "[]")]
 
 
 def list_pending_companion_topics(conn, owner, limit=12):
@@ -1568,14 +1696,333 @@ def search_topics(conn, owner, query, limit=10, statuses=("active",), scope_type
     return _rows_to_dicts(cur)
 
 
+def sync_message_fts(conn, batch_size=500):
+    """按递增 message id 惰性补建原始聊天 FTS5 索引；不扫描/重写聊天正文表。"""
+    try:
+        state = conn.execute("SELECT last_id FROM message_fts_state WHERE id=1").fetchone()
+        last_id = int(state[0] or 0) if state else 0
+        rows = conn.execute(
+            "SELECT id, conversation_id, role, text FROM messages WHERE id>? ORDER BY id LIMIT ?",
+            (last_id, max(1, min(5000, int(batch_size or 500)))),
+        ).fetchall()
+        if not rows:
+            return 0
+        records = []
+        for mid, conv, role, body in rows:
+            tokens = " ".join(fts_tokens(body))
+            if not tokens:
+                tokens = str(body or "")[:200]
+            records.append((int(mid), str(conv or ""), str(role or ""), tokens))
+        conn.executemany(
+            "INSERT OR REPLACE INTO message_fts(message_id,conversation_id,role,body) VALUES(?,?,?,?)",
+            records,
+        )
+        new_last = max(int(r[0]) for r in rows)
+        conn.execute("UPDATE message_fts_state SET last_id=? WHERE id=1", (new_last,))
+        return len(records)
+    except Exception:
+        return 0
+
+
+def message_fts_progress(conn):
+    try:
+        row = conn.execute("SELECT last_id FROM message_fts_state WHERE id=1").fetchone()
+        indexed = int(row[0] or 0) if row else 0
+        total = int(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] or 0)
+        maximum = int(conn.execute("SELECT COALESCE(MAX(id),0) FROM messages").fetchone()[0] or 0)
+        return {"indexed_through": indexed, "total": total, "max_id": maximum,
+                "complete": indexed >= maximum}
+    except Exception:
+        return {"indexed_through": 0, "total": 0, "max_id": 0, "complete": False}
+
+
 def search_raw_messages(conn, query, limit=20):
-    """在原始聊天记录（messages 表）中做字面子串搜索，用于「记忆搜索」页。"""
+    """用原始聊天 FTS5/BM25 搜索；尚未建索引的尾部消息临时用字面匹配兜底。"""
     q = str(query or "").strip()
     if not q:
         return []
-    cur = conn.execute(
-        "SELECT id, conversation_id, role, text, ts FROM messages "
-        "WHERE instr(lower(text), lower(?)) > 0 ORDER BY ts DESC, id DESC LIMIT ?",
-        (q.lower(), max(1, int(limit))),
+    limit = max(1, min(100, int(limit)))
+    sync_message_fts(conn, batch_size=200)
+    tokens = query_tokens(q, limit=24)
+    indexed_rows = []
+    if tokens:
+        try:
+            match = _fts_query(tokens)
+            indexed_rows = _rows_to_dicts(conn.execute(
+                "SELECT m.id,m.conversation_id,m.role,m.text,m.ts,bm25(message_fts) AS rank "
+                "FROM message_fts f JOIN messages m ON m.id=CAST(f.message_id AS INTEGER) "
+                "WHERE message_fts MATCH ? ORDER BY rank,m.ts DESC,m.id DESC LIMIT ?",
+                (match, max(limit * 4, limit)),
+            ))
+        except Exception:
+            indexed_rows = []
+    # 对尚未建立索引的后续消息做有界回退，索引完成后该分支为空。
+    try:
+        progress = message_fts_progress(conn)
+        tail = []
+        if not progress["complete"]:
+            tail = _rows_to_dicts(conn.execute(
+                "SELECT id,conversation_id,role,text,ts FROM messages WHERE id>? "
+                "AND instr(lower(text),lower(?))>0 ORDER BY ts DESC,id DESC LIMIT ?",
+                (progress["indexed_through"], q, limit),
+            ))
+    except Exception:
+        tail = []
+    combined = {int(x["id"]): x for x in indexed_rows}
+    for item in tail:
+        item.setdefault("rank", 999.0)
+        combined.setdefault(int(item["id"]), item)
+    if not combined:
+        # FTS5 不可用或 query token 化失败时安全回退全文字面匹配。
+        return _rows_to_dicts(conn.execute(
+            "SELECT id,conversation_id,role,text,ts FROM messages "
+            "WHERE instr(lower(text),lower(?))>0 ORDER BY ts DESC,id DESC LIMIT ?",
+            (q.lower(), limit),
+        ))
+    return sorted(combined.values(), key=lambda x: (float(x.get("rank", 999.0)), -float(x.get("ts") or 0), -int(x.get("id") or 0)))[:limit]
+
+
+def restore_memory_item_revision(conn, owner, revision_id):
+    """恢复原子条目历史版本；写入反向修订记录，不覆盖审计历史。"""
+    row = conn.execute(
+        "SELECT r.*,i.owner_umo,i.topic_id,i.content AS current_content,i.valid_from AS current_valid_from,"
+        "i.valid_to AS current_valid_to FROM memory_item_revisions r "
+        "JOIN memory_items i ON i.id=r.item_id WHERE r.id=? AND i.owner_umo=?",
+        (int(revision_id), str(owner)),
+    ).fetchone()
+    if row is None:
+        return {"changed": False, "error": "原子记忆历史版本不存在"}
+    cols = [d[0] for d in conn.execute(
+        "SELECT r.*,i.owner_umo,i.topic_id,i.content AS current_content,i.valid_from AS current_valid_from,"
+        "i.valid_to AS current_valid_to FROM memory_item_revisions r "
+        "JOIN memory_items i ON i.id=r.item_id LIMIT 0").description]
+    rec = dict(zip(cols, row))
+    old_content = str(rec.get("old_content") or "").strip()
+    if not old_content:
+        return {"changed": False, "error": "该历史版本没有可恢复的正文"}
+    reason = str(rec.get("change_reason") or "")
+    current_start = rec.get("current_valid_from")
+    current_end = rec.get("current_valid_to")
+    target_start, target_end = current_start, current_end
+    if reason == "validity_change":
+        target_start = rec.get("old_valid_from")
+        target_end = rec.get("old_valid_to")
+    if target_start is not None and target_end is not None and int(target_end) < int(target_start):
+        return {"changed": False, "error": "历史有效期不合法，拒绝恢复"}
+    item_id = int(rec["item_id"])
+    current_content = str(rec.get("current_content") or "")
+    if current_content == old_content and current_start == target_start and current_end == target_end:
+        return {"changed": False, "item_id": item_id, "topic_id": rec.get("topic_id")}
+    ts = now_ts()
+    conn.execute(
+        "INSERT INTO memory_item_revisions(item_id,old_content,new_content,change_reason,changed_by,changed_at,"
+        "old_valid_from,old_valid_to,new_valid_from,new_valid_to) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (item_id, current_content, old_content, "restore_revision:%s" % int(revision_id), "user", ts,
+         current_start, current_end, target_start, target_end),
     )
-    return _rows_to_dicts(cur)
+    normalized = _normalize_memory_item(old_content)
+    import hashlib
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    conn.execute(
+        "UPDATE memory_items SET content=?,normalized_key=?,content_hash=?,valid_from=?,valid_to=?,updated_at=? "
+        "WHERE id=? AND owner_umo=?",
+        (old_content, normalized, digest, target_start, target_end, ts, item_id, str(owner)),
+    )
+    try:
+        conn.execute("DELETE FROM memory_item_fts WHERE item_id=?", (item_id,))
+        conn.execute("INSERT INTO memory_item_fts(item_id,owner_umo,body) VALUES(?,?,?)",
+                     (item_id, str(owner), " ".join(fts_tokens(old_content))))
+    except Exception:
+        pass
+    return {"changed": True, "item_id": item_id, "topic_id": rec.get("topic_id")}
+
+
+def set_memory_item_validity(conn, owner, item_id, valid_from=None, valid_to=None, changed_by="user"):
+    """设置单条记忆生效区间，并在条目版本表记录区间变更。"""
+    start = int(valid_from) if valid_from not in (None, "") else None
+    end = int(valid_to) if valid_to not in (None, "") else None
+    if start is not None and end is not None and end < start:
+        raise ValueError("valid_to 不能早于 valid_from")
+    row = conn.execute(
+        "SELECT content,valid_from,valid_to FROM memory_items WHERE id=? AND owner_umo=?",
+        (int(item_id), str(owner)),
+    ).fetchone()
+    if row is None:
+        return False
+    old_content, old_start, old_end = row
+    if old_start == start and old_end == end:
+        return False
+    ts = now_ts()
+    conn.execute(
+        "INSERT INTO memory_item_revisions(item_id,old_content,new_content,change_reason,changed_by,changed_at,"
+        "old_valid_from,old_valid_to,new_valid_from,new_valid_to) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (int(item_id), str(old_content or ""), str(old_content or ""), "validity_change",
+         str(changed_by or "user")[:80], ts, old_start, old_end, start, end),
+    )
+    cur = conn.execute(
+        "UPDATE memory_items SET valid_from=?,valid_to=?,updated_at=? WHERE id=? AND owner_umo=?",
+        (start, end, ts, int(item_id), str(owner)),
+    )
+    return cur.rowcount > 0
+
+
+def merge_exact_duplicate_items(conn, owner, limit=50):
+    """安全合并跨主题完全相同的原子事实；保留来源、修订和 superseded_by 链。"""
+    groups = conn.execute(
+        "SELECT scope_type,scope_id,content_hash,valid_from,valid_to,COUNT(*) FROM memory_items "
+        "WHERE owner_umo=? AND status='active' AND muted=0 AND content_hash!='' "
+        "AND (valid_from IS NULL OR valid_from<=?) AND (valid_to IS NULL OR valid_to>=?) "
+        "GROUP BY scope_type,scope_id,content_hash,valid_from,valid_to HAVING COUNT(*)>1 LIMIT ?",
+        (str(owner), now_ts(), now_ts(), max(1, min(200, int(limit)))),
+    ).fetchall()
+    merged = 0
+    touched_topics = set()
+    ts = now_ts()
+    for scope_type, scope_id, digest, valid_from, valid_to, _count in groups:
+        rows = _rows_to_dicts(conn.execute(
+            "SELECT * FROM memory_items WHERE owner_umo=? AND scope_type=? AND scope_id=? "
+            "AND content_hash=? AND valid_from IS ? AND valid_to IS ? AND status='active' AND muted=0 "
+            "ORDER BY pinned DESC,importance DESC,confidence DESC,created_at ASC,id ASC",
+            (str(owner), str(scope_type), str(scope_id), str(digest), valid_from, valid_to),
+        ))
+        if len(rows) < 2:
+            continue
+        canonical = rows[0]
+        canonical_id = int(canonical["id"])
+        for duplicate in rows[1:]:
+            duplicate_id = int(duplicate["id"])
+            if duplicate_id == canonical_id:
+                continue
+            # 来源证据合并到保留条目，旧来源行也继续留在原条目，避免审计断链。
+            conn.execute(
+                "INSERT INTO memory_item_sources(item_id,message_id,conversation_id,source_type,detail,source_ts,created_at) "
+                "SELECT ?,message_id,conversation_id,source_type,detail,source_ts,created_at "
+                "FROM memory_item_sources WHERE item_id=?",
+                (canonical_id, duplicate_id),
+            )
+            conn.execute(
+                "INSERT INTO memory_item_revisions(item_id,old_content,new_content,change_reason,changed_by,changed_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (duplicate_id, duplicate.get("content"), duplicate.get("content"),
+                 "exact_duplicate_merge", "plugin", ts),
+            )
+            conn.execute(
+                "UPDATE memory_items SET status='superseded',superseded_by=?,updated_at=? "
+                "WHERE id=? AND owner_umo=? AND status='active'",
+                (canonical_id, ts, duplicate_id, str(owner)),
+            )
+            if canonical.get("topic_id") is not None:
+                touched_topics.add(int(canonical["topic_id"]))
+            if duplicate.get("topic_id") is not None:
+                touched_topics.add(int(duplicate["topic_id"]))
+            merged += 1
+    for topic_id in touched_topics:
+        refresh_topic_from_items(conn, owner, topic_id, changed_by="plugin", reason="exact_duplicate_merge", ts=ts)
+    return {"merged": merged, "topics_updated": len(touched_topics)}
+
+
+def record_retrieval_feedback(conn, owner, item_id=None, topic_id=None, query="", score=0,
+                              feedback="pending", source="injection", ts=None):
+    import hashlib
+    feedback = str(feedback or "pending").lower()
+    if feedback not in ("pending", "useful", "irrelevant", "corrected"):
+        raise ValueError("invalid feedback")
+    q = " ".join(str(query or "").split())[:300]
+    qhash = hashlib.sha256(q.lower().encode("utf-8")).hexdigest() if q else ""
+    cur = conn.execute(
+        "INSERT INTO memory_retrieval_feedback(owner_umo,item_id,topic_id,query_hash,query_text,score,feedback,source,created_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?)",
+        (str(owner), int(item_id) if item_id is not None else None,
+         int(topic_id) if topic_id is not None else None, qhash, q,
+         float(score or 0), feedback, str(source or "injection")[:40], int(ts or now_ts())),
+    )
+    feedback_id = int(cur.lastrowid)
+    if feedback_id % 128 == 0:
+        conn.execute(
+            "DELETE FROM memory_retrieval_feedback WHERE owner_umo=? AND id NOT IN "
+            "(SELECT id FROM memory_retrieval_feedback WHERE owner_umo=? ORDER BY id DESC LIMIT 10000)",
+            (str(owner), str(owner)),
+        )
+    return feedback_id
+
+
+def review_retrieval_feedback(conn, owner, feedback_id, feedback):
+    feedback = str(feedback or "").lower()
+    if feedback not in ("useful", "irrelevant", "corrected"):
+        raise ValueError("feedback 必须是 useful / irrelevant / corrected")
+    cur = conn.execute(
+        "UPDATE memory_retrieval_feedback SET feedback=?,reviewed_at=? WHERE id=? AND owner_umo=?",
+        (feedback, now_ts(), int(feedback_id), str(owner)),
+    )
+    return cur.rowcount > 0
+
+
+def feedback_summary(conn, owner, limit=1000):
+    rows = conn.execute(
+        "SELECT feedback,COUNT(*) FROM memory_retrieval_feedback WHERE owner_umo=? "
+        "GROUP BY feedback", (str(owner),),
+    ).fetchall()
+    out = {str(k): int(v or 0) for k, v in rows}
+    out["total"] = sum(out.values())
+    return out
+
+
+def upsert_session_summary(conn, owner, conversation_id, summary, covered_until_message_id,
+                            message_count, ts=None):
+    import hashlib
+    text = " ".join(str(summary or "").split()).strip()[:1200]
+    if not text:
+        return False
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    conn.execute(
+        "INSERT INTO memory_session_summaries(owner_umo,conversation_id,summary,covered_until_message_id,message_count,content_hash,updated_at) "
+        "VALUES(?,?,?,?,?,?,?) ON CONFLICT(owner_umo,conversation_id) DO UPDATE SET "
+        "summary=excluded.summary,covered_until_message_id=excluded.covered_until_message_id,"
+        "message_count=excluded.message_count,content_hash=excluded.content_hash,updated_at=excluded.updated_at",
+        (str(owner), str(conversation_id), text, int(covered_until_message_id), int(message_count),
+         digest, int(ts or now_ts())),
+    )
+    row = conn.execute("SELECT id FROM memory_session_summaries WHERE owner_umo=? AND conversation_id=?",
+                       (str(owner), str(conversation_id))).fetchone()
+    if row:
+        try:
+            conn.execute("DELETE FROM memory_session_summary_fts WHERE summary_id=?", (str(row[0]),))
+            conn.execute("INSERT INTO memory_session_summary_fts(summary_id,owner_umo,body) VALUES(?,?,?)",
+                         (str(row[0]), str(owner), " ".join(fts_tokens(text))))
+        except Exception:
+            pass
+    return True
+
+
+def search_session_summaries(conn, owner, query, limit=3):
+    """优先通过摘要 FTS5/BM25 召回；旧数据库/FTS 不可用时回退 token overlap。"""
+    tokens = query_tokens(query, limit=24)
+    if not tokens:
+        return []
+    cap = max(1, min(10, int(limit)))
+    try:
+        match = _fts_query(tokens)
+        rows = _rows_to_dicts(conn.execute(
+            "SELECT s.*,bm25(memory_session_summary_fts) AS rank FROM memory_session_summary_fts f "
+            "JOIN memory_session_summaries s ON s.id=CAST(f.summary_id AS INTEGER) "
+            "WHERE memory_session_summary_fts MATCH ? AND f.owner_umo=? "
+            "ORDER BY rank,s.updated_at DESC LIMIT ?",
+            (match, str(owner), cap),
+        ))
+        if rows:
+            return [dict(row, score=round(1.0 / (1.0 + abs(float(row.get("rank") or 0))), 4))
+                    for row in rows]
+    except Exception:
+        pass
+    qset = set(tokens)
+    rows = _rows_to_dicts(conn.execute(
+        "SELECT * FROM memory_session_summaries WHERE owner_umo=? ORDER BY updated_at DESC LIMIT 300",
+        (str(owner),),
+    ))
+    ranked = []
+    for row in rows:
+        overlap = len(qset & set(fts_tokens(row.get("summary") or ""))) / float(max(1, len(qset)))
+        if overlap >= 0.15:
+            ranked.append((overlap, row))
+    ranked.sort(key=lambda x: (-x[0], -int(x[1].get("updated_at") or 0)))
+    return [dict(row, score=round(float(score), 4)) for score, row in ranked[:cap]]
