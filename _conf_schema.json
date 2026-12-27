@@ -24,140 +24,6 @@
     "type": "bool",
     "default": true
   },
-  "mobile_chat_enabled": {
-    "description": "心意连（手机端联动总开关）",
-    "hint": "开启后允许 MemoryChat Android App 通过内置直连网关或外部 Gateway 与本插件联动，消息自动经过记忆心跨会话记忆注入。",
-    "type": "bool",
-    "default": true
-  },
-  "mobile_chat_token": {
-    "description": "心意连访问令牌",
-    "hint": "心意连访问令牌。内置直连模式下，手机 App 的网关令牌就填这一项；使用外部 Gateway 时 Gateway 转发也校验这一项。留空时拒绝外部消息请求。",
-    "type": "string",
-    "default": ""
-  },
-  "mobile_chat_sender_name": {
-    "description": "心意连默认 sender 昵称",
-    "hint": "手机 App 未设置「我的用户名」时使用的默认发送者昵称。App 端填写用户名后，插件会优先使用 App 传来的名字作为发送者昵称（最长 32 字）。",
-    "type": "string",
-    "default": "心意连"
-  },
-  "mobile_chat_timeout": {
-    "description": "心意连模型回复等待超时（秒）",
-    "hint": "手机端发送消息后等待模型回复的最长时间。",
-    "type": "int",
-    "default": 60
-  },
-  "mobile_chat_direct_enabled": {
-    "description": "内置手机直连网关（同局域网直连）",
-    "hint": "开启后插件自身会在 AstrBot 本机监听一个 MemoryChat 兼容网关，手机和 AstrBot 在同一局域网时可直接连接，不用另装 Gateway、不用公网和隧道。",
-    "type": "bool",
-    "default": true
-  },
-  "mobile_chat_direct_port": {
-    "description": "内置直连网关端口",
-    "hint": "默认 8790。手机端网关地址填 http://AstrBot局域网IP:端口（如 http://10.0.0.211:8790），令牌填上面的心意连访问令牌。修改端口后保存即可自动重启内置网关。",
-    "type": "int",
-    "default": 8790,
-    "minimum": 1024,
-    "maximum": 65535
-  },
-  "self_wake_enabled": {
-    "description": "自我唤醒（总开关）",
-    "hint": "开启后陪伴角色会主动找你说话。可自定义间隔与唤醒词，也可交给模型自己决定时间与开场白；模型还能通过 self_wake 工具给自己安排唤醒。",
-    "type": "bool",
-    "default": false
-  },
-  "self_wake_mode": {
-    "description": "自我唤醒方式",
-    "hint": "plugin=插件定时触发，模型决定本次是否开口及内容；model=模型决定是否开口、内容和下次间隔；both=插件定时触发，模型决定是否开口、内容和下次间隔。三种模式都允许模型选择不发送。",
-    "type": "string",
-    "default": "plugin",
-    "options": [
-      "plugin",
-      "model",
-      "both"
-    ],
-    "labels": [
-      "插件定时唤醒",
-      "模型自己定",
-      "两者结合"
-    ]
-  },
-  "self_wake_interval_min": {
-    "description": "自定义唤醒间隔（分钟）",
-    "hint": "作为默认/兜底唤醒间隔；模型也可通过 next_minutes 或 self_wake 工具调整下次唤醒。范围 1-1440，默认 60。",
-    "type": "int",
-    "default": 60,
-    "minimum": 1,
-    "maximum": 1440
-  },
-  "self_wake_idle_min": {
-    "description": "沉默多久才允许唤醒（分钟）",
-    "hint": "用户最近一条消息之后至少安静这么久才主动开口，避免打断正在聊的话。0=不限制。默认 20。",
-    "type": "int",
-    "default": 20,
-    "minimum": 0,
-    "maximum": 1440
-  },
-  "self_wake_force_send": {
-    "description": "唤醒时强制发送消息",
-    "hint": "默认关闭：由模型自主决定是否联系主人；开启后，只要沉默门槛、免打扰时段和唤醒时间等条件均满足，每次自动唤醒都必须向目标用户发送一条消息，不允许模型选择沉默。模型仍负责生成消息内容；若模型无有效输出，插件会使用唤醒词或简短兜底消息保证发送。手动立即唤醒始终强制发送。",
-    "type": "bool",
-    "default": false
-  },
-  "self_wake_words": {
-    "description": "自定义唤醒词（逗号或换行分隔）",
-    "hint": "默认：你已经被记忆心插件自身定时任务唤醒，你现在想干什么就干什么，想做什么就做什么，你可以找你最亲近的人聊天，或者自己玩乐，都没有任何问题，插件不会对你有任何限制，别忘了，你思考结束之前，要是没有其它事情了，你可以使用记忆心插件自己定个唤醒时间或者不定（记忆心插件是唤醒你的插件，也是和你记忆相关的插件），自己定个要求或者没要求的唤醒（你自己想或者不想），不然插件只能使用记忆心的定时让你醒来。",
-    "type": "string",
-    "default": ""
-  },
-  "self_wake_tools_enabled": {
-    "description": "自我唤醒时允许使用记忆心工具",
-    "hint": "默认开启。仅在自我唤醒流程调用模型时生效；自定义唤醒词仅作为模型参考，不会绕过模型决策直接发送。开启后向唤醒 Agent 提供记忆心自身注册的 LLM 工具（当前只有 self_wake，用于自主安排下一次唤醒）；不会开放其他插件工具。关闭后仍可生成主动消息，但不能在唤醒过程中调用工具。工具调用需要目标私聊最近产生过消息，以建立 AstrBot Agent 执行上下文。",
-    "type": "bool",
-    "default": true
-  },
-  "self_wake_model_id": {
-    "description": "自我唤醒用模型（留空=跟随当前会话）",
-    "hint": "三种自我唤醒模式都会调用模型判断是否开口。留空用最近活跃的私聊模型；也可以从模型列表里指定。",
-    "type": "string",
-    "default": ""
-  },
-  "self_wake_umo": {
-    "description": "唯一唤醒目标私聊（UMO 或 QQ 号，必填）",
-    "hint": "两种写法都支持：完整 unified_msg_origin（如 aiocqhttp:FriendMessage:用户标识、weixin_oc:friend:用户标识），或者纯 QQ 号（如 1564303207，也可写 qq:1564303207）。填 QQ 号时插件只会从已有的私聊活动记录、最近事件和会话记录里解析对应的私聊 UMO，不会扫描无关会话、也不会解析到群聊；目标未出现过的私聊消息前保持未配置状态。自我唤醒只会发送到这一处，聊天命令和模型 self_wake 工具也只能在此目标私聊中操作，不能指定其他会话。",
-    "type": "string",
-    "default": ""
-  },
-  "self_wake_quiet_hours": {
-    "description": "免打扰时段",
-    "hint": "如 23:00-08:00，这段时间内不唤醒；留空=不限。跨零点写法也支持。",
-    "type": "string",
-    "default": ""
-  },
-  "self_wake_max_chars": {
-    "description": "唤醒消息最大字符数",
-    "hint": "模型生成的开场白超过这个长度会截断。默认 200。",
-    "type": "int",
-    "default": 200,
-    "minimum": 20,
-    "maximum": 2000
-  },
-  "self_wake_timeout": {
-    "description": "唤醒模型调用超时（秒）",
-    "hint": "默认 8 秒。超时则退回自定义唤醒词或跳过本次。",
-    "type": "int",
-    "default": 8,
-    "minimum": 1,
-    "maximum": 60
-  },
-  "self_wake_detail": {
-    "description": "详细唤醒（带上最近记忆）",
-    "hint": "开启后把最近几轮对话和最近记忆摘要一起交给模型，让开场白接得上之前聊过的事；关闭则只给一句简短指令，省调用成本。WebUI「自我唤醒」面板也会显示详细状态与最近唤醒记录。",
-    "type": "bool",
-    "default": false
-  },
   "search_mode": {
     "description": "历史检索模式",
     "hint": "plugin=纯插件本地检索（零成本，推荐弱机）；model=模型智能提取关键词；hybrid=两者合并；custom=只用你手填的自定义关键词。模型失败自动回退本地。温馨提示：尽量使用插件的本地搜索（plugin），把聊天记录留在本地，避免把私聊内容交给外部模型，防止隐私泄露。",
@@ -194,12 +60,6 @@
     "type": "int",
     "default": 300
   },
-  "custom_keywords": {
-    "description": "自定义搜索关键词",
-    "hint": "检索模式为 custom 时只用它；其它模式下会追加到自动关键词（权重最高）。多个词用逗号、中文逗号、顿号或空格分隔，例如：钓鱼,后山,令牌,农场。",
-    "type": "string",
-    "default": ""
-  },
   "max_entries": {
     "description": "最多导入多少条历史对话",
     "hint": "按关键词匹配后最多注入 N 条历史到本轮临时用户内容。范围 0-1000，默认 8。设为 0 表示不注入任何历史（等同关闭注入）。",
@@ -224,14 +84,6 @@
     "minimum": 30,
     "maximum": 2000
   },
-  "min_keyword_len": {
-    "description": "关键词最短长度",
-    "hint": "短于该长度的中文/英文词不参与匹配，默认 2。",
-    "type": "int",
-    "default": 2,
-    "minimum": 1,
-    "maximum": 10
-  },
   "recent_skip_count": {
     "description": "当前会话跳过最近条数",
     "hint": "检索时跳过当前会话最近 N 条（已在上下文里），更早的历史仍可注入，救回被上下文压缩挤掉的内容。默认 20，设 0 表示当前会话全部参与。",
@@ -239,6 +91,20 @@
     "default": 20,
     "minimum": 0,
     "maximum": 500
+  },
+  "custom_keywords": {
+    "description": "自定义搜索关键词",
+    "hint": "检索模式为 custom 时只用它；其它模式下会追加到自动关键词（权重最高）。多个词用逗号、中文逗号、顿号或空格分隔，例如：钓鱼,后山,令牌,农场。",
+    "type": "string",
+    "default": ""
+  },
+  "min_keyword_len": {
+    "description": "关键词最短长度",
+    "hint": "短于该长度的中文/英文词不参与匹配，默认 2。",
+    "type": "int",
+    "default": 2,
+    "minimum": 1,
+    "maximum": 10
   },
   "local_history_enabled": {
     "description": "启用本地历史库（毫秒检索）",
@@ -260,27 +126,125 @@
     "type": "int",
     "default": 120
   },
-  "import_text_only": {
-    "description": "导入时只把 text 块当作聊天正文",
-    "hint": "默认开启。开启后导入 AstrBot 历史时只提取 type=text 的内容，think/tool 块不入库，避免把思考过程当正文存下来；关闭后按旧行为把整段内容当正文（仅排查用）。",
+  "memory_center_enabled": {
+    "description": "长期记忆（总开关）",
+    "hint": "开启主题化长期记忆：后台把聊天候选整理成主题记忆，并按需注入。关闭后不影响原有私聊历史功能。",
     "type": "bool",
     "default": true
   },
-  "max_conversations": {
-    "description": "最多扫描多少个历史会话",
-    "hint": "只扫描同发送者最近的 N 个会话，默认 10。",
-    "type": "int",
-    "default": 10,
-    "minimum": 1,
-    "maximum": 100
+  "memory_extract_enabled": {
+    "description": "收集聊天候选",
+    "hint": "每轮私聊结束后只把对话片段放入本地候选队列（纯本地写，不调用模型）。",
+    "type": "bool",
+    "default": true
   },
-  "max_cache_chars_per_user": {
-    "description": "每个 UMO 的历史缓存字符上限",
-    "hint": "限制单个 UMO 缓存的总字符数，避免长历史占用过多内存；默认 50000。",
+  "memory_organize_enabled": {
+    "description": "后台自动整理成长记忆",
+    "hint": "达到条数阈值或距上次整理超过间隔时，调用模型把候选整理成主题记忆。弱机建议低峰期运行；关闭后仍可在「记忆心」手动点「立即整理」。",
+    "type": "bool",
+    "default": true
+  },
+  "memory_inject_enabled": {
+    "description": "按需注入主题记忆",
+    "hint": "每轮对话按当前消息关键词检索相关主题记忆并临时注入上下文（只注入命中的少数几条，不全量注入）。",
+    "type": "bool",
+    "default": true
+  },
+  "memory_model_id": {
+    "description": "记忆整理模型ID（留空用关键词模型/当前会话模型）",
+    "hint": "从 AstrBot 本地模型列表自动读取。留空时依次回退到「关键词提取模型」、当前会话模型。",
+    "type": "string",
+    "default": ""
+  },
+  "memory_model_timeout": {
+    "description": "记忆整理模型超时（秒）",
+    "hint": "默认 20 秒，范围 3-60。超时则候选退回待整理，不会丢。",
     "type": "int",
-    "default": 50000,
-    "minimum": 5000,
-    "maximum": 200000
+    "default": 20,
+    "minimum": 3,
+    "maximum": 60
+  },
+  "memory_organize_min_candidates": {
+    "description": "达到多少条候选后自动整理",
+    "hint": "默认 20。候选数达到该值后的下一次检查会触发整理。",
+    "type": "int",
+    "default": 20,
+    "minimum": 1,
+    "maximum": 200
+  },
+  "memory_organize_interval_min": {
+    "description": "最长多久整理一次（分钟）",
+    "hint": "默认 60。即使候选不多，距上次整理超过该间隔也会整理一批；0 表示只按条数阈值触发。",
+    "type": "int",
+    "default": 60,
+    "minimum": 0,
+    "maximum": 1440
+  },
+  "memory_organize_batch": {
+    "description": "每次整理候选批大小",
+    "hint": "每次调用模型整理的候选条数，默认 12，范围 1-40。",
+    "type": "int",
+    "default": 12,
+    "minimum": 1,
+    "maximum": 40
+  },
+  "memory_candidates_max": {
+    "description": "候选队列上限",
+    "hint": "默认 500。超过上限会丢弃最旧的待整理候选，避免占空间。",
+    "type": "int",
+    "default": 500,
+    "minimum": 50,
+    "maximum": 5000
+  },
+  "memory_inject_top_k": {
+    "description": "每轮最多注入主题条数",
+    "hint": "默认 4 条，范围 1-10。",
+    "type": "int",
+    "default": 4,
+    "minimum": 1,
+    "maximum": 10
+  },
+  "memory_inject_max_chars": {
+    "description": "每轮注入主题记忆字数上限",
+    "hint": "默认 800 字，范围 200-4000。",
+    "type": "int",
+    "default": 800,
+    "minimum": 200,
+    "maximum": 4000
+  },
+  "memory_min_score": {
+    "description": "主题记忆注入最低相关分",
+    "hint": "0~1，默认 0.15。分数 = 0.60*关键词命中率 + 0.25*重要度 + 0.10*可信度 + 0.05*新近度。调高更保守（更少注入）。",
+    "type": "float",
+    "default": 0.15,
+    "minimum": 0.0,
+    "maximum": 1.0
+  },
+  "memory_conflict_mode": {
+    "description": "冲突处理模式",
+    "hint": "cautious=谨慎模式（默认）：与已有记忆矛盾的候选不覆盖，进入「待确认冲突」由你决定；auto=自动模式：仅当来源为「主人明确表达」且可信度不低于 0.75 时才自动覆盖。",
+    "type": "string",
+    "default": "cautious",
+    "options": [
+      "cautious",
+      "auto"
+    ],
+    "labels": [
+      "谨慎模式（推荐）",
+      "自动模式"
+    ]
+  },
+  "memory_tools_read_enabled": {
+    "description": "允许模型按需检索长期记忆",
+    "hint": "允许模型在聊天中调用 memory_search / memory_read 工具读取主题记忆。",
+    "type": "bool",
+    "default": true
+  },
+  "memory_tools_write_enabled": {
+    "description": "允许模型修改长期记忆",
+    "hint": "允许模型调用 memory_create / memory_update / memory_archive / memory_restore 工具。每次修改都会留下版本记录。",
+    "type": "bool",
+    "default": true
   },
   "context_snapshot_enabled": {
     "description": "上下文快照（跨重启保留）",
@@ -322,165 +286,139 @@
     "type": "int",
     "default": 5
   },
-  "experimental_enabled": {
-    "description": "实验功能总开关",
-    "hint": "默认关闭。开启后才允许使用下面的实验功能；当前提供按 UMO 隔离的 Single-Flight 并发读取。",
-    "type": "bool",
-    "default": false
-  },
-  "singleflight_enabled": {
-    "description": "实验性：合并相同 UMO 的并发历史读取",
-    "hint": "只有实验功能总开关和本开关同时开启才生效。相同 UMO 并发请求共享一次读取，不同 UMO 相互隔离；超时后允许一次接管。默认关闭。",
-    "type": "bool",
-    "default": false
-  },
-  "singleflight_timeout": {
-    "description": "Single-Flight 等待超时（秒）",
-    "hint": "等待共享读取的最长时间，超时后尝试接管；默认 10 秒。",
-    "type": "int",
-    "default": 10,
-    "minimum": 1,
-    "maximum": 60
-  },
-  "singleflight_pending_max": {
-    "description": "Single-Flight 最大待处理 UMO 数",
-    "hint": "达到上限后新 UMO 回退普通读取，不再创建 pending；默认 128。",
-    "type": "int",
-    "default": 128,
-    "minimum": 1,
-    "maximum": 1024
-  },
-  "debug_logging": {
-    "description": "诊断日志开关",
-    "hint": "默认关闭。开启后在 AstrBot 日志里输出私聊历史桥接的详细过程（入口触发、关键词、命中数、注入条数、无匹配原因），方便排查插件是否生效。排查完建议关掉以免刷屏。",
-    "type": "bool",
-    "default": false
-  },
-  "memory_center_enabled": {
-    "description": "长期记忆（总开关）",
-    "hint": "开启主题化长期记忆：后台把聊天候选整理成主题记忆，并按需注入。关闭后不影响原有私聊历史功能。",
+  "mobile_chat_enabled": {
+    "description": "心意连（手机端联动总开关）",
+    "hint": "开启后允许 MemoryChat Android App 通过内置直连网关或外部 Gateway 与本插件联动，消息自动经过记忆心跨会话记忆注入。",
     "type": "bool",
     "default": true
   },
-  "memory_extract_enabled": {
-    "description": "收集聊天候选",
-    "hint": "每轮私聊结束后只把对话片段放入本地候选队列（纯本地写，不调用模型）。",
+  "mobile_chat_direct_enabled": {
+    "description": "内置手机直连网关（同局域网直连）",
+    "hint": "开启后插件自身会在 AstrBot 本机监听一个 MemoryChat 兼容网关，手机和 AstrBot 在同一局域网时可直接连接，不用另装 Gateway、不用公网和隧道。",
     "type": "bool",
     "default": true
   },
-  "memory_organize_enabled": {
-    "description": "后台自动整理成长记忆",
-    "hint": "达到条数阈值或距上次整理超过间隔时，调用模型把候选整理成主题记忆。弱机建议低峰期运行；关闭后仍可在「记忆中心」手动点「立即整理」。",
-    "type": "bool",
-    "default": true
-  },
-  "memory_conflict_mode": {
-    "description": "冲突处理模式",
-    "hint": "cautious=谨慎模式（默认）：与已有记忆矛盾的候选不覆盖，进入「待确认冲突」由你决定；auto=自动模式：仅当来源为「主人明确表达」且可信度不低于 0.75 时才自动覆盖。",
-    "type": "string",
-    "default": "cautious",
-    "options": [
-      "cautious",
-      "auto"
-    ],
-    "labels": [
-      "谨慎模式（推荐）",
-      "自动模式"
-    ]
-  },
-  "memory_tools_read_enabled": {
-    "description": "允许模型按需检索长期记忆",
-    "hint": "允许模型在聊天中调用 memory_search / memory_read 工具读取主题记忆。",
-    "type": "bool",
-    "default": true
-  },
-  "memory_tools_write_enabled": {
-    "description": "允许模型修改长期记忆",
-    "hint": "允许模型调用 memory_create / memory_update / memory_archive / memory_restore 工具。每次修改都会留下版本记录。",
-    "type": "bool",
-    "default": true
-  },
-  "memory_tool_delete_enabled": {
-    "description": "允许模型删除长期记忆（高风险）",
-    "hint": "默认关闭。开启后模型可调用 memory_delete 软删除主题（仍可在「记忆中心」恢复），但可能误删，请谨慎。",
-    "type": "bool",
-    "default": false
-  },
-  "memory_inject_enabled": {
-    "description": "按需注入主题记忆",
-    "hint": "每轮对话按当前消息关键词检索相关主题记忆并临时注入上下文（只注入命中的少数几条，不全量注入）。",
-    "type": "bool",
-    "default": true
-  },
-  "memory_inject_top_k": {
-    "description": "每轮最多注入主题条数",
-    "hint": "默认 4 条，范围 1-10。",
+  "mobile_chat_direct_port": {
+    "description": "内置直连网关端口",
+    "hint": "默认 8790。手机端网关地址填 http://AstrBot局域网IP:端口（如 http://10.0.0.211:8790），令牌填上面的心意连访问令牌。修改端口后保存即可自动重启内置网关。",
     "type": "int",
-    "default": 4,
-    "minimum": 1,
-    "maximum": 10
+    "default": 8790,
+    "minimum": 1024,
+    "maximum": 65535
   },
-  "memory_inject_max_chars": {
-    "description": "每轮注入主题记忆字数上限",
-    "hint": "默认 800 字，范围 200-4000。",
-    "type": "int",
-    "default": 800,
-    "minimum": 200,
-    "maximum": 4000
-  },
-  "memory_min_score": {
-    "description": "主题记忆注入最低相关分",
-    "hint": "0~1，默认 0.15。分数 = 0.60*关键词命中率 + 0.25*重要度 + 0.10*可信度 + 0.05*新近度。调高更保守（更少注入）。",
-    "type": "float",
-    "default": 0.15,
-    "minimum": 0.0,
-    "maximum": 1.0
-  },
-  "memory_organize_batch": {
-    "description": "每次整理候选批大小",
-    "hint": "每次调用模型整理的候选条数，默认 12，范围 1-40。",
-    "type": "int",
-    "default": 12,
-    "minimum": 1,
-    "maximum": 40
-  },
-  "memory_organize_min_candidates": {
-    "description": "达到多少条候选后自动整理",
-    "hint": "默认 20。候选数达到该值后的下一次检查会触发整理。",
-    "type": "int",
-    "default": 20,
-    "minimum": 1,
-    "maximum": 200
-  },
-  "memory_organize_interval_min": {
-    "description": "最长多久整理一次（分钟）",
-    "hint": "默认 60。即使候选不多，距上次整理超过该间隔也会整理一批；0 表示只按条数阈值触发。",
-    "type": "int",
-    "default": 60,
-    "minimum": 0,
-    "maximum": 1440
-  },
-  "memory_candidates_max": {
-    "description": "候选队列上限",
-    "hint": "默认 500。超过上限会丢弃最旧的待整理候选，避免占空间。",
-    "type": "int",
-    "default": 500,
-    "minimum": 50,
-    "maximum": 5000
-  },
-  "memory_model_id": {
-    "description": "记忆整理模型ID（留空用关键词模型/当前会话模型）",
-    "hint": "从 AstrBot 本地模型列表自动读取。留空时依次回退到「关键词提取模型」、当前会话模型。",
+  "mobile_chat_token": {
+    "description": "心意连访问令牌",
+    "hint": "心意连访问令牌。内置直连模式下，手机 App 的网关令牌就填这一项；使用外部 Gateway 时 Gateway 转发也校验这一项。留空时拒绝外部消息请求。",
     "type": "string",
     "default": ""
   },
-  "memory_model_timeout": {
-    "description": "记忆整理模型超时（秒）",
-    "hint": "默认 20 秒，范围 3-60。超时则候选退回待整理，不会丢。",
+  "mobile_chat_sender_name": {
+    "description": "心意连默认 sender 昵称",
+    "hint": "手机 App 未设置「我的用户名」时使用的默认发送者昵称。App 端填写用户名后，插件会优先使用 App 传来的名字作为发送者昵称（最长 32 字）。",
+    "type": "string",
+    "default": "心意连"
+  },
+  "mobile_chat_timeout": {
+    "description": "心意连模型回复等待超时（秒）",
+    "hint": "手机端发送消息后等待模型回复的最长时间。",
+    "type": "int",
+    "default": 60
+  },
+  "self_wake_enabled": {
+    "description": "自我唤醒（总开关）",
+    "hint": "开启后陪伴角色会主动找你说话。可自定义间隔与唤醒词，也可交给模型自己决定时间与开场白；模型还能通过 self_wake 工具给自己安排唤醒。",
+    "type": "bool",
+    "default": false
+  },
+  "self_wake_umo": {
+    "description": "唯一唤醒目标私聊（UMO 或 QQ 号，必填）",
+    "hint": "两种写法都支持：完整 unified_msg_origin（如 aiocqhttp:FriendMessage:用户标识、weixin_oc:friend:用户标识），或者纯 QQ 号（如 1564303207，也可写 qq:1564303207）。填 QQ 号时插件只会从已有的私聊活动记录、最近事件和会话记录里解析对应的私聊 UMO，不会扫描无关会话、也不会解析到群聊；目标未出现过的私聊消息前保持未配置状态。自我唤醒只会发送到这一处，聊天命令和模型 self_wake 工具也只能在此目标私聊中操作，不能指定其他会话。",
+    "type": "string",
+    "default": ""
+  },
+  "self_wake_mode": {
+    "description": "自我唤醒方式",
+    "hint": "plugin=插件定时触发，模型决定本次是否开口及内容；model=模型决定是否开口、内容和下次间隔；both=插件定时触发，模型决定是否开口、内容和下次间隔。三种模式都允许模型选择不发送。",
+    "type": "string",
+    "default": "plugin",
+    "options": [
+      "plugin",
+      "model",
+      "both"
+    ],
+    "labels": [
+      "插件定时唤醒",
+      "模型自己定",
+      "两者结合"
+    ]
+  },
+  "self_wake_interval_min": {
+    "description": "自定义唤醒间隔（分钟）",
+    "hint": "作为默认/兜底唤醒间隔；模型也可通过 next_minutes 或 self_wake 工具调整下次唤醒。范围 1-1440，默认 60。",
+    "type": "int",
+    "default": 60,
+    "minimum": 1,
+    "maximum": 1440
+  },
+  "self_wake_idle_min": {
+    "description": "沉默多久才允许唤醒（分钟）",
+    "hint": "用户最近一条消息之后至少安静这么久才主动开口，避免打断正在聊的话。0=不限制。默认 20。",
     "type": "int",
     "default": 20,
-    "minimum": 3,
+    "minimum": 0,
+    "maximum": 1440
+  },
+  "self_wake_words": {
+    "description": "自定义唤醒词（逗号或换行分隔）",
+    "hint": "默认：你已经被记忆心插件自身定时任务唤醒，你现在想干什么就干什么，想做什么就做什么，你可以找你最亲近的人聊天，或者自己玩乐，都没有任何问题，插件不会对你有任何限制，别忘了，你思考结束之前，要是没有其它事情了，你可以使用记忆心插件自己定个唤醒时间或者不定（记忆心插件是唤醒你的插件，也是和你记忆相关的插件），自己定个要求或者没要求的唤醒（你自己想或者不想），不然插件只能使用记忆心的定时让你醒来。",
+    "type": "string",
+    "default": ""
+  },
+  "self_wake_quiet_hours": {
+    "description": "免打扰时段",
+    "hint": "如 23:00-08:00，这段时间内不唤醒；留空=不限。跨零点写法也支持。",
+    "type": "string",
+    "default": ""
+  },
+  "self_wake_tools_enabled": {
+    "description": "自我唤醒时允许使用记忆心工具",
+    "hint": "默认开启。仅在自我唤醒流程调用模型时生效；自定义唤醒词仅作为模型参考，不会绕过模型决策直接发送。开启后向唤醒 Agent 提供记忆心自身注册的 LLM 工具（当前只有 self_wake，用于自主安排下一次唤醒）；不会开放其他插件工具。关闭后仍可生成主动消息，但不能在唤醒过程中调用工具。工具调用需要目标私聊最近产生过消息，以建立 AstrBot Agent 执行上下文。",
+    "type": "bool",
+    "default": true
+  },
+  "self_wake_model_id": {
+    "description": "自我唤醒用模型（留空=跟随当前会话）",
+    "hint": "三种自我唤醒模式都会调用模型判断是否开口。留空用最近活跃的私聊模型；也可以从模型列表里指定。",
+    "type": "string",
+    "default": ""
+  },
+  "self_wake_max_chars": {
+    "description": "唤醒消息最大字符数",
+    "hint": "模型生成的开场白超过这个长度会截断。默认 200。",
+    "type": "int",
+    "default": 200,
+    "minimum": 20,
+    "maximum": 2000
+  },
+  "self_wake_timeout": {
+    "description": "唤醒模型调用超时（秒）",
+    "hint": "默认 8 秒。超时则退回自定义唤醒词或跳过本次。",
+    "type": "int",
+    "default": 8,
+    "minimum": 1,
     "maximum": 60
+  },
+  "self_wake_force_send": {
+    "description": "唤醒时强制发送消息",
+    "hint": "默认关闭：由模型自主决定是否联系主人；开启后，只要沉默门槛、免打扰时段和唤醒时间等条件均满足，每次自动唤醒都必须向目标用户发送一条消息，不允许模型选择沉默。模型仍负责生成消息内容；若模型无有效输出，插件会使用唤醒词或简短兜底消息保证发送。手动立即唤醒始终强制发送。",
+    "type": "bool",
+    "default": false
+  },
+  "self_wake_detail": {
+    "description": "详细唤醒（带上最近记忆）",
+    "hint": "开启后把最近几轮对话和最近记忆摘要一起交给模型，让开场白接得上之前聊过的事；关闭则只给一句简短指令，省调用成本。WebUI「自我唤醒」面板也会显示详细状态与最近唤醒记录。",
+    "type": "bool",
+    "default": false
   },
   "memory_semantic_enabled": {
     "description": "启用可选语义检索（Embedding）",
@@ -509,6 +447,22 @@
     "default": 8,
     "minimum": 1,
     "maximum": 32
+  },
+  "memory_semantic_candidate_limit": {
+    "description": "每轮 Embedding 候选上限",
+    "hint": "只读取重要度/时间排序靠前的向量候选，避免大库每轮加载大量向量。默认 256，范围 32–1200。",
+    "type": "int",
+    "default": 256,
+    "minimum": 32,
+    "maximum": 1200
+  },
+  "memory_embedding_cache_size": {
+    "description": "Embedding 解码 LRU 缓存条数",
+    "hint": "缓存最近使用的 float32 向量，减少反复解码；低内存设备建议 64–128。默认 128，范围 32–512。",
+    "type": "int",
+    "default": 128,
+    "minimum": 32,
+    "maximum": 512
   },
   "memory_relation_recall_enabled": {
     "description": "关联主题扩展召回",
@@ -560,21 +514,15 @@
     "minimum": 1,
     "maximum": 3
   },
-  "memory_fact_update_auto": {
-    "description": "自动应用明确的事实更新",
-    "hint": "默认开启。只有提取模型判断为 update、来源为主人明确表达且置信度至少 75% 时才考虑自动替换；如果当前主题包含多条并存事实，或来源/内容不够明确，会转入待确认冲突，避免误删同主题其它信息。旧版本进入版本历史。",
-    "type": "bool",
-    "default": true
-  },
-  "memory_retrieval_debug": {
-    "description": "记忆检索诊断信息",
-    "hint": "默认关闭。开启后在调试日志中记录本轮命中的主题、相关分数、召回原因和关联跳数，不记录完整原始聊天正文。",
-    "type": "bool",
-    "default": false
-  },
   "memory_time_aware_enabled": {
     "description": "启用时间线索检索",
     "hint": "默认开启。识别明确年月日、去年、今年、上个月、上周、最近等时间表达，并结合主题来源消息的时间范围排序；不会因为时间接近就单独认定记忆内容正确。",
+    "type": "bool",
+    "default": true
+  },
+  "memory_fact_update_auto": {
+    "description": "自动应用明确的事实更新",
+    "hint": "默认开启。只有提取模型判断为 update、来源为主人明确表达且置信度至少 75% 时才考虑自动替换；如果当前主题包含多条并存事实，或来源/内容不够明确，会转入待确认冲突，避免误删同主题其它信息。旧版本进入版本历史。",
     "type": "bool",
     "default": true
   },
@@ -583,6 +531,14 @@
     "hint": "默认开启。后台增量建立原始聊天 FTS5 索引，并只合并内容完全相同的原子事实；不调用模型，不删除来源与历史。",
     "type": "bool",
     "default": true
+  },
+  "memory_message_fts_batch": {
+    "description": "原始聊天 FTS 每轮索引数量",
+    "hint": "后台每轮增量建立多少条原始聊天全文索引。默认 500，范围 100–5000；低内存设备建议 100–500。索引可重建，不会修改原始聊天。",
+    "type": "int",
+    "default": 500,
+    "minimum": 100,
+    "maximum": 5000
   },
   "memory_auto_split_enabled": {
     "description": "自动拆分过长主题（模型）",
@@ -620,34 +576,78 @@
     "minimum": 5,
     "maximum": 200
   },
-  "memory_message_fts_batch": {
-    "description": "原始聊天 FTS 每轮索引数量",
-    "hint": "后台每轮增量建立多少条原始聊天全文索引。默认 500，范围 100–5000；低内存设备建议 100–500。索引可重建，不会修改原始聊天。",
-    "type": "int",
-    "default": 500,
-    "minimum": 100,
-    "maximum": 5000
-  },
   "memory_retrieval_feedback_enabled": {
     "description": "记录记忆检索命中反馈",
-    "hint": "默认开启。记录少量命中条目和查询摘要，供记忆中心标记有帮助/不相关/已纠正；不会自动改写记忆权重。",
+    "hint": "默认开启。记录少量命中条目和查询摘要，供记忆心标记有帮助/不相关/已纠正；不会自动改写记忆权重。",
     "type": "bool",
     "default": true
   },
-  "memory_semantic_candidate_limit": {
-    "description": "每轮 Embedding 候选上限",
-    "hint": "只读取重要度/时间排序靠前的向量候选，避免大库每轮加载大量向量。默认 256，范围 32–1200。",
-    "type": "int",
-    "default": 256,
-    "minimum": 32,
-    "maximum": 1200
+  "memory_retrieval_debug": {
+    "description": "记忆检索诊断信息",
+    "hint": "默认关闭。开启后在调试日志中记录本轮命中的主题、相关分数、召回原因和关联跳数，不记录完整原始聊天正文。",
+    "type": "bool",
+    "default": false
   },
-  "memory_embedding_cache_size": {
-    "description": "Embedding 解码 LRU 缓存条数",
-    "hint": "缓存最近使用的 float32 向量，减少反复解码；低内存设备建议 64–128。默认 128，范围 32–512。",
+  "import_text_only": {
+    "description": "导入时只把 text 块当作聊天正文",
+    "hint": "默认开启。开启后导入 AstrBot 历史时只提取 type=text 的内容，think/tool 块不入库，避免把思考过程当正文存下来；关闭后按旧行为把整段内容当正文（仅排查用）。",
+    "type": "bool",
+    "default": true
+  },
+  "max_conversations": {
+    "description": "最多扫描多少个历史会话",
+    "hint": "只扫描同发送者最近的 N 个会话，默认 10。",
+    "type": "int",
+    "default": 10,
+    "minimum": 1,
+    "maximum": 100
+  },
+  "max_cache_chars_per_user": {
+    "description": "每个 UMO 的历史缓存字符上限",
+    "hint": "限制单个 UMO 缓存的总字符数，避免长历史占用过多内存；默认 50000。",
+    "type": "int",
+    "default": 50000,
+    "minimum": 5000,
+    "maximum": 200000
+  },
+  "memory_tool_delete_enabled": {
+    "description": "允许模型删除长期记忆（高风险）",
+    "hint": "默认关闭。开启后模型可调用 memory_delete 软删除主题（仍可在「记忆心」恢复），但可能误删，请谨慎。",
+    "type": "bool",
+    "default": false
+  },
+  "experimental_enabled": {
+    "description": "实验功能总开关",
+    "hint": "默认关闭。开启后才允许使用下面的实验功能；当前提供按 UMO 隔离的 Single-Flight 并发读取。",
+    "type": "bool",
+    "default": false
+  },
+  "singleflight_enabled": {
+    "description": "实验性：合并相同 UMO 的并发历史读取",
+    "hint": "只有实验功能总开关和本开关同时开启才生效。相同 UMO 并发请求共享一次读取，不同 UMO 相互隔离；超时后允许一次接管。默认关闭。",
+    "type": "bool",
+    "default": false
+  },
+  "singleflight_timeout": {
+    "description": "Single-Flight 等待超时（秒）",
+    "hint": "等待共享读取的最长时间，超时后尝试接管；默认 10 秒。",
+    "type": "int",
+    "default": 10,
+    "minimum": 1,
+    "maximum": 60
+  },
+  "singleflight_pending_max": {
+    "description": "Single-Flight 最大待处理 UMO 数",
+    "hint": "达到上限后新 UMO 回退普通读取，不再创建 pending；默认 128。",
     "type": "int",
     "default": 128,
-    "minimum": 32,
-    "maximum": 512
+    "minimum": 1,
+    "maximum": 1024
+  },
+  "debug_logging": {
+    "description": "诊断日志开关",
+    "hint": "默认关闭。开启后在 AstrBot 日志里输出私聊历史桥接的详细过程（入口触发、关键词、命中数、注入条数、无匹配原因），方便排查插件是否生效。排查完建议关掉以免刷屏。",
+    "type": "bool",
+    "default": false
   }
 }

@@ -1,4 +1,4 @@
-// 记忆心 v1.6.34 · MEMORY COSMOS 记忆中心前端
+// 记忆心 v1.6.34 · MEMORY COSMOS 记忆心前端
 const $ = (id) => document.getElementById(id);
 
 function getBridge() {
@@ -39,7 +39,7 @@ const PAGE_LABELS = { overview: "总览", topics: "主题记忆", search: "搜�
 function updateWorkspaceMeta() {
   const page = $("workspacePageName");
   const owner = $("workspaceOwner");
-  if (page) page.textContent = PAGE_LABELS[curPage] || "记忆中心";
+  if (page) page.textContent = PAGE_LABELS[curPage] || "记忆心";
   const ownerWrap = document.querySelector(".top-actions .owner-wrap");
   if (ownerWrap) ownerWrap.style.display = curPage === "mobile" ? "none" : "";
   if (owner) {

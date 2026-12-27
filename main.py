@@ -5,7 +5,7 @@
 按当前消息关键词筛选其它会话的相关条目，通过本轮临时用户内容块注入，补上跨会话记忆。
 
 v1.6.0 新增长期记忆：主题记忆（memory_topics）、来源追踪、版本历史、候选队列与后台整理、
-按需检索、LLM 记忆工具与 WebUI「记忆中心」；原有 messages 原始聊天记录保持不变。
+按需检索、LLM 记忆工具与 WebUI「记忆心」；原有 messages 原始聊天记录保持不变。
 
 - 不改 AstrBot 核心，不直接读取 AstrBot 裸数据库。
 - 只处理私聊（群聊跳过）。
@@ -100,7 +100,7 @@ if _WAKE_TOOL_DECORATOR is None:
         return lambda f: f
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.6.48"
+_VERSION = "1.7.2"
 _MOBILE_CHAT_CONTROL_PREFIX = "!!__MEMORYCHAT_CONTROL__!!"
 _MOBILE_CHAT_CONTROL_RESP_PREFIX = "!!__MEMORYCHAT_CONTROL_RESP__!!"
 _INJECT_MARK = "<!--private-memory-bridge-->"
@@ -140,7 +140,7 @@ _NO_RECALL_NOTICES = {
     "truncated": "本轮历史记录较多，只带了前几条，后面的没有展开。没展开的部分不要凭印象补。",
 }
 
-# v1.6.0 长期记忆配置项（WebUI 配置表单、记忆中心设置页、api_get_config / api_set_config 共用）
+# v1.6.0 长期记忆配置项（WebUI 配置表单、记忆心设置页、api_get_config / api_set_config 共用）
 _MEMORY_CONFIG_KEYS = [
     "memory_center_enabled", "memory_extract_enabled", "memory_organize_enabled",
     "memory_conflict_mode", "memory_tools_read_enabled", "memory_tools_write_enabled",
@@ -775,7 +775,7 @@ class PrivateMemoryBridge(Star):
                 context.register_web_api(
                     f"/{_PLUGIN_NAME}/mobile_chat/status", self.api_mobile_chat_status, ["GET"], "心意连·连接状态"
                 )
-                # ---- v1.6.0 记忆中心 API ----
+                # ---- v1.6.0 记忆心 API ----
                 context.register_web_api(
                     f"/{_PLUGIN_NAME}/memory_owners", self.api_memory_owners, ["GET"], "记忆所属用户列表"
                 )

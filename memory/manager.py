@@ -1392,7 +1392,7 @@ class MemoryManager:
             for h in hits[:3]:
                 events.append({"ts": ts, "type": "recall",
                                "topic_key": h.get("topic_key"), "topic_name": h.get("topic_name")})
-                # 记录命中待评价记录；用户可在记忆中心的搜索结果中标记有帮助/不相关。
+                # 记录命中待评价记录；用户可在记忆心的搜索结果中标记有帮助/不相关。
                 try:
                     if not self._cfg("memory_retrieval_feedback_enabled", True):
                         continue
