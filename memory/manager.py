@@ -143,8 +143,8 @@ class MemoryManager:
         """把一轮有效对话写入候选队列（pending），不做任何模型调用。"""
         if not owner or not self._cfg("memory_extract_enabled", True):
             return False
-        user_text = " ".join(str(user_text or "").split()).strip()
-        assistant_text = " ".join(str(assistant_text or "").split()).strip()
+        user_text = extractor.strip_memory_noise(user_text)
+        assistant_text = extractor.strip_memory_noise(assistant_text)
         if not user_text and not assistant_text:
             return False
         # 太短的寒暄/单字回复没有长期价值，直接跳过
@@ -268,8 +268,8 @@ class MemoryManager:
                 if user_id in existing_ids:
                     duplicate_count += 1
                     continue
-                user_text = " ".join(" ".join(str(r[3] or "").split()) for r in user_rows).strip()
-                assistant_text = " ".join(" ".join(assistant_parts).split()).strip()
+                user_text = extractor.strip_memory_noise(" ".join(str(r[3] or "") for r in user_rows))
+                assistant_text = extractor.strip_memory_noise(" ".join(assistant_parts))
                 if len(user_text) < 2 and len(assistant_text) < 5:
                     continue
                 eligible.append((user_row, conv_id, user_text[:800], assistant_text[:1200]))
@@ -336,12 +336,20 @@ class MemoryManager:
                 except Exception:
                     provider = None
         if provider is None:
+            # 群成员归属键包含 #m: 后缀，不能直接当 AstrBot UMO 传给模型选择逻辑。
+            lookup_umo = str(owner or "")
+            try:
+                convert = getattr(self.plugin, "_owner_to_umo", None)
+                if callable(convert):
+                    lookup_umo = str(convert(owner) or lookup_umo)
+            except Exception:
+                pass
             for name in ("get_using_provider_async", "get_using_provider"):
                 try:
                     g = getattr(ctx, name, None)
                     if not callable(g):
                         continue
-                    provider = g(owner or None)
+                    provider = g(lookup_umo or None)
                     if asyncio.iscoroutine(provider):
                         provider = await provider
                     if provider is not None:
@@ -1014,10 +1022,16 @@ class MemoryManager:
         except (TypeError, ValueError):
             top_k, max_chars, min_score = 4, 800, 0.15
         conn = None
+        usage_strength = {}
         try:
             conn = self._db(owner)
             if conn is None:
                 return "", []
+            if bool(self._cfg("memory_retrieval_feedback_enabled", True)):
+                try:
+                    usage_strength = store.topic_usage_strength(conn, owner)
+                except Exception:
+                    usage_strength = {}
             episodic = store.search_session_summaries(conn, owner, query, limit=2)
             # 情景摘要与主题记忆共用 memory_inject_max_chars 预算：最多给摘要一半，剩余额度留给主题命中。
             summary_budget = min(600, max_chars // 2) if episodic else 0
@@ -1036,6 +1050,7 @@ class MemoryManager:
                 source_context_limit=self._cfg_int("memory_source_context_limit", 1, 1, 3),
                 vector_candidate_limit=self._cfg_int("memory_semantic_candidate_limit", 256, 32, 1200),
                 embedding_cache_size=self._cfg_int("memory_embedding_cache_size", 128, 32, 512),
+                usage_strength=usage_strength,
             )
             if not hits and not episodic:
                 return "", []
@@ -1084,6 +1099,7 @@ class MemoryManager:
                         source_context_limit=self._cfg_int("memory_source_context_limit", 1, 1, 3),
                         vector_candidate_limit=self._cfg_int("memory_semantic_candidate_limit", 256, 32, 1200),
                         embedding_cache_size=self._cfg_int("memory_embedding_cache_size", 128, 32, 512),
+                        usage_strength=usage_strength,
                     )
                     if hits:
                         return retriever.format_injection(hits), [
@@ -2052,6 +2068,12 @@ class MemoryManager:
             time_window = (retriever.parse_time_window(query)
                            if self._cfg("memory_time_aware_enabled", True) else None)
             topic_hits = []
+            usage_strength = {}
+            if bool(self._cfg("memory_retrieval_feedback_enabled", True)):
+                try:
+                    usage_strength = store.topic_usage_strength(conn, owner)
+                except Exception:
+                    usage_strength = {}
             if q_tokens or query_vector is not None or time_window is not None:
                 topic_hits = retriever.retrieve(
                     conn, owner, query, top_k=limit, max_chars=100000,
@@ -2068,6 +2090,7 @@ class MemoryManager:
                     source_context_limit=self._cfg_int("memory_source_context_limit", 1, 1, 3),
                     vector_candidate_limit=self._cfg_int("memory_semantic_candidate_limit", 256, 32, 1200),
                     embedding_cache_size=self._cfg_int("memory_embedding_cache_size", 128, 32, 512),
+                    usage_strength=usage_strength,
                 )
             raw_hits = store.search_raw_messages(conn, query, limit=limit)
             raw_out = []

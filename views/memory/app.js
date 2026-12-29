@@ -1,4 +1,4 @@
-// 记忆心 v1.9.0 · MEMORY HEART 心忆手帐前端
+// 记忆心 v1.9.4 · MEMORY HEART 心忆手帐前端
 const $ = (id) => document.getElementById(id);
 
 function getBridge() {
@@ -16,6 +16,7 @@ async function waitBridge() {
 let bridge = null;
 let curOwner = "";
 let owners = [];
+let ownerScopes = [];
 let curPage = "overview";
 let topicStatus = "all";
 let topicQ = "";
@@ -43,14 +44,49 @@ function updateWorkspaceMeta() {
   const ownerWrap = document.querySelector(".top-actions .owner-wrap");
   if (ownerWrap) ownerWrap.style.display = "";
   if (owner) {
-    const selected = $("ownerSel")?.selectedOptions?.[0];
-    owner.textContent = curOwner ? (selected?.textContent || shortOwner(curOwner)) : "等待选择用户";
+    const selectedMember = $("memberSel")?.selectedOptions?.[0];
+    const selectedScope = $("ownerSel")?.selectedOptions?.[0];
+    const text = selectedMember?.textContent || selectedScope?.textContent || shortOwner(curOwner);
+    owner.textContent = curOwner ? text : "等待选择用户";
     owner.title = curOwner || "尚未选择记忆用户";
   }
 }
 
+function ownerScopeKey(o) {
+  return String(o?.scope_key || (o?.kind === "private" ? "private" : String(o?.owner || "").split("#m:")[0] || "private"));
+}
+
+function renderOwnerMembers(scopeKey, selectedOwner) {
+  const memberSel = $("memberSel");
+  if (!memberSel) return "";
+  const scope = ownerScopes.find((s) => s.key === scopeKey);
+  if (!scope) {
+    memberSel.hidden = true;
+    memberSel.innerHTML = "";
+    return "";
+  }
+  memberSel.hidden = scope.owners.length <= 1;
+  const active = selectedOwner && scope.owners.some((o) => o.owner === selectedOwner)
+    ? selectedOwner
+    : scope.owners[0]?.owner || "";
+  memberSel.innerHTML = scope.owners.map((o) => {
+    const label = (o.member_label || o.label || shortOwner(o.owner)) + (o.topics ? `（${o.topics} 主题）` : "");
+    return `<option value="${esc(o.owner)}" ${o.owner === active ? "selected" : ""}>${esc(label)}</option>`;
+  }).join("");
+  memberSel.value = active;
+  return active;
+}
+
+async function applyOwnerSelection(owner) {
+  if (!owner) return;
+  curOwner = owner;
+  try { localStorage.setItem("pmb_mem_owner", curOwner); } catch (e) {}
+  updateWorkspaceMeta();
+  await reloadPage();
+}
+
 const SETTINGS_GROUPS = [
-  { id:"general", title:"基础设置", desc:"插件总开关与推荐配置档位；推荐配置档位始终放在第一项。", icon:"settings", keys:["config_preset","enabled"] },
+  { id:"general", title:"基础设置", desc:"插件总开关与推荐配置档位；推荐配置档位始终放在第一项。", icon:"settings", keys:["config_preset","enabled","group_bridge_enabled"] },
   { id:"history", title:"历史检索", desc:"本地聊天搜索策略、关键词、召回数量和注入预算。", icon:"search", keys:["search_mode","keyword_model_id","keyword_model_timeout","keyword_cache_ttl","custom_keywords","max_entries","max_chars","max_chars_per_entry","min_keyword_len","recent_skip_count"] },
   { id:"storage", title:"数据管理", desc:"本地聊天数据库、历史导入、缓存与保留上限。", icon:"database", keys:["local_history_enabled","local_history_max","local_cache_ttl","import_text_only","max_conversations","max_cache_chars_per_user"] },
   { id:"context", title:"上下文管理", desc:"跨重启上下文快照、自适应召回与事实记忆注入。", icon:"layers", keys:["context_snapshot_enabled","context_snapshot_rounds","context_snapshot_chars","adaptive_recall_enabled","near_decay_rate","fact_max_items"] },
@@ -149,7 +185,13 @@ async function init() {
 function bindEvents() {
   $("navTabs").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => switchPage(b.dataset.p)));
   document.querySelectorAll("[data-page-shortcut]").forEach((b) => b.addEventListener("click", () => switchPage(b.dataset.pageShortcut)));
-  $("ownerSel").addEventListener("change", async () => { curOwner = $("ownerSel").value; updateWorkspaceMeta(); await reloadPage(); });
+  $("ownerSel").addEventListener("change", async () => {
+    const owner = renderOwnerMembers($("ownerSel").value, "");
+    await applyOwnerSelection(owner);
+  });
+  $("memberSel")?.addEventListener("change", async () => {
+    await applyOwnerSelection($("memberSel").value);
+  });
   $("btnReload").addEventListener("click", async () => { await loadOwners(); await reloadPage(); });
   $("btnOrganize").addEventListener("click", doOrganizeNow);
   $("btnExport").addEventListener("click", doExport);
@@ -224,10 +266,14 @@ function reviewBadge(status, ageDays) {
 
 async function loadOwners() {
   setMsg($("globalMsg"), "加载用户列表…", true);
-  const d = await apiGet("memory_owners");
   const sel = $("ownerSel");
+  const memberSel = $("memberSel");
+  const d = await apiGet("memory_owners");
   if (!d || !d.ok) {
+    owners = [];
+    ownerScopes = [];
     sel.innerHTML = "<option value=''>（加载失败）</option>";
+    if (memberSel) { memberSel.hidden = true; memberSel.innerHTML = ""; }
     setMsg($("globalMsg"), "加载用户列表失败：" + ((d && d.error) || "未知错误"), false);
     updateWorkspaceMeta();
     return;
@@ -235,7 +281,9 @@ async function loadOwners() {
   owners = d.owners || [];
   const orphan = d.unmatched_history || [];
   if (!owners.length) {
+    ownerScopes = [];
     sel.innerHTML = "<option value=''>（暂无可识别的记忆用户）</option>";
+    if (memberSel) { memberSel.hidden = true; memberSel.innerHTML = ""; }
     const rawCount = orphan.reduce((n, x) => n + Number(x.messages || 0), 0);
     setMsg($("globalMsg"), orphan.length
       ? `发现 ${orphan.length} 个无法匹配用户身份的历史数据库，共 ${rawCount} 条原始聊天。数据库只保存了文件哈希，无法反向还原 UMO；请检查自我唤醒目标或重新导入历史。`
@@ -244,15 +292,46 @@ async function loadOwners() {
     updateWorkspaceMeta();
     return;
   }
+  // 按 API 提供的 scope_key 折叠：私聊归为一组，每个群一组，成员在第二层下拉选择。
+  const scopes = new Map();
+  owners.forEach((o) => {
+    const key = ownerScopeKey(o);
+    let scope = scopes.get(key);
+    if (!scope) {
+      scope = {
+        key,
+        label: o.scope_label || (o.kind === "private" ? "私聊" : o.owner),
+        owners: [],
+      };
+      scopes.set(key, scope);
+    }
+    scope.owners.push(o);
+  });
+  ownerScopes = Array.from(scopes.values()).map((scope) => ({
+    ...scope,
+    owners: scope.owners.slice().sort((a, b) => (
+      (Number(b.topics) || 0) - (Number(a.topics) || 0)
+      || String(a.member_label || "").localeCompare(String(b.member_label || ""))
+    )),
+  })).sort((a, b) => {
+    if (a.key === "private") return -1;
+    if (b.key === "private") return 1;
+    const at = a.owners.reduce((n, x) => n + (Number(x.topics) || 0), 0);
+    const bt = b.owners.reduce((n, x) => n + (Number(x.topics) || 0), 0);
+    return bt - at || String(a.label).localeCompare(String(b.label));
+  });
   let saved = "";
   try { saved = localStorage.getItem("pmb_mem_owner") || ""; } catch (e) {}
   if (!curOwner || !owners.some((o) => o.owner === curOwner)) {
     curOwner = (saved && owners.some((o) => o.owner === saved)) ? saved : owners[0].owner;
   }
-  sel.innerHTML = owners.map((o) => {
-    const label = (o.label ? o.label + " · " : "") + shortOwner(o.owner) + (o.topics ? "（" + o.topics + " 主题）" : "");
-    return `<option value="${esc(o.owner)}" ${o.owner === curOwner ? "selected" : ""}>${esc(label)}</option>`;
-  }).join("");
+  const current = owners.find((o) => o.owner === curOwner) || owners[0];
+  const scopeKey = ownerScopeKey(current);
+  sel.innerHTML = ownerScopes.map((s) => (
+    `<option value="${esc(s.key)}" ${s.key === scopeKey ? "selected" : ""}>${esc(s.label + "（" + s.owners.length + "）")}</option>`
+  )).join("");
+  sel.value = scopeKey;
+  renderOwnerMembers(scopeKey, curOwner);
   try { localStorage.setItem("pmb_mem_owner", curOwner); } catch (e) {}
   updateWorkspaceMeta();
   if (orphan.length) {

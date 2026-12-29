@@ -983,13 +983,17 @@
     }
 
 </style>
+<style>
+#memberSel{max-width:150px!important}
+@media(max-width:760px){.owner-wrap{gap:4px!important}.owner-wrap #memberSel{max-width:84px!important;width:84px!important}}
+</style>
 </head>
 <body>
 <div class="atlas">
   <header class="rail" aria-label="主导航">
     <div class="brand">
       <div class="brand-mark"><img src="./logo.png" alt="记忆心插件图标"></div>
-      <div class="brand-copy"><div class="brand-name">记忆心</div><span class="brand-sub">MEMORY HEART / 1.9.0</span></div>
+      <div class="brand-copy"><div class="brand-name">记忆心</div><span class="brand-sub">MEMORY HEART / 1.9.4</span></div>
     </div>
     <div class="rail-label">WORKSPACE</div>
     <nav class="nav-list" id="navTabs" aria-label="记忆心导航">
@@ -1009,7 +1013,7 @@
     <header class="topbar">
       <div class="breadcrumbs"><span>记忆心</span><span> / </span><strong id="workspacePageName">总览</strong></div>
       <div class="top-actions">
-        <div class="owner-wrap"><label for="ownerSel">当前对象</label><select id="ownerSel" aria-label="选择记忆用户"><option value="">正在读取…</option></select></div>
+        <div class="owner-wrap"><label for="ownerSel">当前对象</label><select id="ownerSel" aria-label="选择记忆用户或群聊"><option value="">正在读取…</option></select><select id="memberSel" aria-label="选择私聊联系人或群成员" hidden><option value="">选择成员</option></select></div>
         <button class="icon-btn" id="btnReload" type="button" title="刷新数据" aria-label="刷新数据"><svg viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M5.5 9a7 7 0 0 1 12-2L20 12M4 12l2.5 5a7 7 0 0 0 12-2"/></svg></button>
       </div>
     </header>

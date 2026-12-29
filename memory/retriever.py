@@ -146,7 +146,7 @@ def _temporal_score(source_range, window):
 
 
 def score_topic(topic, q_tokens, now=None, semantic_score=None, time_window=None,
-                source_range=None, relation_score=0.0):
+                source_range=None, relation_score=0.0, strength=0.0):
     now = float(now or time.time())
     text_tokens = set(store.fts_tokens(_topic_text(topic)))
     hits = sum(1 for t in q_tokens if t in text_tokens)
@@ -170,6 +170,9 @@ def score_topic(topic, q_tokens, now=None, semantic_score=None, time_window=None
             base = 0.70 * base + 0.30 * float(semantic_score)
     if relation_score > 0:
         base = max(base, float(relation_score))
+    # 回想强化只做小幅加分：被反复正确用到的话题更稳，长期未用则自动衰减；不能救活无关话题。
+    if strength and float(strength) > 0:
+        base = min(1.0, base + 0.06 * max(0.0, min(1.0, float(strength))))
     return max(0.0, min(1.0, base)), hits, temporal
 
 
@@ -178,13 +181,14 @@ def retrieve(conn, owner, query, top_k=4, max_chars=800, min_score=0.15,
              related_enabled=True, related_limit=4, time_aware=True,
              related_depth=2, rerank_enabled=True, source_context_enabled=True,
              source_context_radius=0, source_context_limit=1,
-             vector_candidate_limit=256, embedding_cache_size=128):
+             vector_candidate_limit=256, embedding_cache_size=128, usage_strength=None):
     """混合召回：关键词 + 可选 Embedding + 时间线索 + 有界多跳关系 + 证据二次排序。
 
     向量缺失/超时/模型变化不会阻断检索，始终退回 FTS5 本地关键词通道。
     """
     q_tokens = store.query_tokens(query, limit=32)
     now = time.time()
+    usage_strength = usage_strength or {}
     time_window = parse_time_window(query, now=now) if time_aware else None
     if not q_tokens and query_vector is None and time_window is None:
         return []
@@ -333,6 +337,7 @@ def retrieve(conn, owner, query, top_k=4, max_chars=800, min_score=0.15,
             topic, q_tokens, now=now, semantic_score=semantic,
             time_window=time_window, source_range=source_ranges.get(tid),
             relation_score=relation_score,
+            strength=usage_strength.get(tid, 0.0),
         )
         if hits <= 0 and semantic is None and not topic.get("_related_from") and tid not in time_match_ids:
             continue
@@ -435,6 +440,8 @@ def retrieve(conn, owner, query, top_k=4, max_chars=800, min_score=0.15,
             reason_tags.append("时间")
         if topic.get("_related_from"):
             reason_tags.append("关联%d跳" % int(topic.get("_relation_depth") or 1))
+        if float(usage_strength.get(tid, 0.0)) >= 0.25:
+            reason_tags.append("回想强化")
         if evidence:
             reason_tags.append("原文来源")
         picked.append({
@@ -455,6 +462,7 @@ def retrieve(conn, owner, query, top_k=4, max_chars=800, min_score=0.15,
             "source_count": source_count,
             "source_quality": round(float(quality), 4),
             "evidence_quality": round(float(evidence_quality), 4),
+            "strength": round(float(usage_strength.get(tid, 0.0)), 4),
             "rerank_enabled": bool(rerank_enabled),
             "reasons": reason_tags,
             "sources": evidence,
@@ -502,9 +510,15 @@ def retrieve(conn, owner, query, top_k=4, max_chars=800, min_score=0.15,
         score = 0.72 * overlap + 0.16 * float(atom.get("importance") or .5) + 0.12 * float(atom.get("confidence") or .8)
         if int(atom.get("pinned") or 0):
             score = min(1.0, score + 0.06)
+        atom_strength = float(usage_strength.get(int(atom.get("topic_id") or 0), 0.0))
+        if atom_strength > 0:
+            score = min(1.0, score + 0.05 * atom_strength)
         if score < float(min_score):
             continue
-        _add_atom(atom, toks, score, score, ["原子记忆", "BM25候选", "规则精排"])
+        atom_reasons = ["原子记忆", "BM25候选", "规则精排"]
+        if atom_strength >= 0.25:
+            atom_reasons.append("回想强化")
+        _add_atom(atom, toks, score, score, atom_reasons)
 
     # 时间/语义/关系命中的已原子化主题：展开为有效且未静音的原子条目，避免整桶正文漏出静音/归档旧事实。
     for tid, meta in item_topic_seeds.items():
@@ -603,6 +617,7 @@ def retrieve(conn, owner, query, top_k=4, max_chars=800, min_score=0.15,
             "source_count": int(seed.get("source_count") or 0),
             "source_quality": round(float(seed.get("quality") or 0.0), 4),
             "evidence_quality": round(float(seed.get("evidence_quality") or 0.0), 4),
+            "strength": round(float(usage_strength.get(int(atom.get("topic_id") or 0), 0.0)), 4),
             "rerank_enabled": True,
             "reasons": reason_tags,
             "sources": evidence, "_evidence_line": evidence_text,

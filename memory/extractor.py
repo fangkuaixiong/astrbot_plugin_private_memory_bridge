@@ -2,6 +2,7 @@
 """记忆提取 / 单主题重新整理的提示词构造与结果解析（纯函数，不访问 DB）。"""
 
 import json
+import re
 
 from .schemas import TOPIC_PRESETS, VALID_SOURCE_TYPES, validate_candidate
 
@@ -31,7 +32,37 @@ _EXTRACT_SYSTEM_RULES = (
     "7. 如果新旧说法看似矛盾，但主人没有明确说明是更新、纠正或替代，使用 conflict，不要擅自覆盖。\n"
     "8. 临时尝试、假设、计划草案与一次性情绪通常不要写成稳定长期事实；不确定时 ignore 或 inferred。\n"
     "9. 只输出 JSON 数组本身，不要解释、不要 markdown 代码块。\n"
+    "10. 严格区分说话人：只有 [user] 片段能作为主人事实、经历、偏好或承诺的依据；"
+    "[assistant] 只是对话上下文，不能把助手的自述、推测、示例、安慰或承诺记成主人的事实。"
+    "如果一条候选无法在 [user] 片段中找到直接依据，使用 inferred 或 ignore。\n"
 )
+
+
+_NOISE_BLOCK_RE = re.compile(
+    r"<\s*(system_reminder|private_memory_topics|private_memory_facts|private_memory_episodes|"
+    r"tool_call|tool_result|tool_response)\b[^>]*>.*?<\s*/\s*\1\s*>",
+    re.I | re.S,
+)
+_NOISE_UNCLOSED_RE = re.compile(
+    r"<\s*(system_reminder|private_memory_topics|private_memory_facts|private_memory_episodes|"
+    r"tool_call|tool_result|tool_response)\b[^>]*>.*$",
+    re.I | re.S,
+)
+_CRON_CONTEXT_RE = re.compile(r"^\s*#\s*CRON JOB CONTEXT\b.*$", re.I | re.M)
+
+
+def strip_memory_noise(text):
+    """整理前剔除 AstrBot 系统提示、插件注入和工具调用包装，只留真实对话文本。
+
+    原始聊天库保持原样；这里只影响写入长期记忆候选的内容，避免把系统元数据、
+    定时任务提示或工具中间过程当成用户/角色事实。
+    """
+    raw = str(text or "")
+    cleaned = _NOISE_BLOCK_RE.sub(" ", raw)
+    cleaned = _NOISE_UNCLOSED_RE.sub(" ", cleaned)
+    cleaned = _CRON_CONTEXT_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"<\s*/?\s*(?:system_reminder|tool_call|tool_result|tool_response)\s*>", " ", cleaned, flags=re.I)
+    return " ".join(cleaned.split()).strip()
 
 
 def build_extract_prompt(turns, existing_topics=None):

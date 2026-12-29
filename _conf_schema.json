@@ -24,6 +24,12 @@
     "type": "bool",
     "default": true
   },
+  "group_bridge_enabled": {
+    "description": "群聊桥接",
+    "hint": "默认关闭。关闭后不再记录群聊消息、群成员长期记忆，也不再对群聊注入历史和记忆，群内 /记住 与记忆工具同步停用；已有群聊记忆会保留，重新开启后继续记录。",
+    "type": "bool",
+    "default": false
+  },
   "search_mode": {
     "description": "历史检索模式",
     "hint": "plugin=纯插件本地检索（零成本，推荐弱机）；model=模型智能提取关键词；hybrid=两者合并；custom=只用你手填的自定义关键词。模型失败自动回退本地。温馨提示：尽量使用插件的本地搜索（plugin），把聊天记录留在本地，避免把私聊内容交给外部模型，防止隐私泄露。",

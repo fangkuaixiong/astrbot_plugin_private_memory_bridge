@@ -1957,6 +1957,51 @@ def review_retrieval_feedback(conn, owner, feedback_id, feedback):
     return cur.rowcount > 0
 
 
+def topic_usage_strength(conn, owner, now=None, days=30):
+    """把最近命中反馈折算成 0~1 的回想强度：被反复用到会加强，长期不用会自然衰减。
+
+    不新增表或列，直接复用 memory_retrieval_feedback 的注入记录；用户明确标记
+    irrelevant / corrected 的命中记为负权重。滚动天数之外的旧命中自动退出，避免旧话题永远占优。
+    """
+    now_i = int(now or now_ts())
+    try:
+        window_days = max(1, min(365, int(days or 30)))
+    except (TypeError, ValueError):
+        window_days = 30
+    since = now_i - window_days * 86400
+    try:
+        rows = conn.execute(
+            "SELECT topic_id, feedback, created_at FROM memory_retrieval_feedback "
+            "WHERE owner_umo=? AND source='injection' AND topic_id IS NOT NULL AND created_at>=?",
+            (str(owner), since),
+        ).fetchall()
+    except Exception:
+        return {}
+    net = {}
+    recent = {}
+    for row in rows:
+        try:
+            tid = int(row[0])
+            fb = str(row[1] or "pending").lower()
+            created = int(row[2] or 0)
+        except (TypeError, ValueError, IndexError):
+            continue
+        weight = -1.0 if fb in ("irrelevant", "corrected") else 1.0
+        net[tid] = net.get(tid, 0.0) + weight
+        if created > recent.get(tid, 0):
+            recent[tid] = created
+    out = {}
+    for tid, value in net.items():
+        if value <= 0:
+            continue
+        age_days = max(0.0, (now_i - recent.get(tid, now_i)) / 86400.0)
+        decay = 1.0 / (1.0 + age_days / float(window_days))
+        strength = max(0.0, min(1.0, (value / 5.0) * decay))
+        if strength >= 0.02:
+            out[tid] = strength
+    return out
+
+
 def feedback_summary(conn, owner, limit=1000):
     rows = conn.execute(
         "SELECT feedback,COUNT(*) FROM memory_retrieval_feedback WHERE owner_umo=? "
