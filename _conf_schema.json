@@ -226,6 +226,28 @@
     "minimum": 0.0,
     "maximum": 1.0
   },
+  "coexist_yield_mode": {
+    "description": "心意共存",
+    "hint": "设置记忆心与其它记忆插件同装时的共存方式：减量＝别家已带入记忆时，主题记忆与历史检索字数减半；让位＝本轮跳过这两路（只留上下文快照与明确记住的事实）；关闭＝各按各的。卸掉别家后自动恢复全量。",
+    "type": "string",
+    "default": "reduce",
+    "options": [
+      "reduce",
+      "off",
+      "cede"
+    ],
+    "labels": [
+      "减量（推荐）",
+      "关闭",
+      "让位"
+    ]
+  },
+  "coexist_yield_markers": {
+    "description": "共存识别标记",
+    "hint": "每行一个标记。本轮请求里出现这些标记（且带有正文）就认为别家已带入记忆。默认匹配从绫、MemoryCompanion、记忆日记三家，可按需增删。",
+    "type": "string",
+    "default": "<!--congling:memory-->\n<memory_companion_context>\n<memory_diary>"
+  },
   "memory_conflict_mode": {
     "description": "冲突处理模式",
     "hint": "cautious=谨慎模式（默认）：与已有记忆矛盾的候选不覆盖，进入「待确认冲突」由你决定；auto=自动模式：仅当来源为「主人明确表达」且可信度不低于 0.75 时才自动覆盖。",

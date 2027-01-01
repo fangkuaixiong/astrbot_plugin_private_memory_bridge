@@ -1,4 +1,4 @@
-// 记忆心 v1.9.7 · MEMORY HEART 心忆手帐前端
+// 记忆心 v1.9.8 · MEMORY HEART 心忆手帐前端
 const $ = (id) => document.getElementById(id);
 
 function getBridge() {
@@ -92,6 +92,7 @@ const SETTINGS_GROUPS = [
   { id:"context", title:"上下文管理", desc:"设置最近聊天内容怎样接续到新一轮对话。", icon:"layers", keys:["context_snapshot_enabled","context_snapshot_rounds","context_snapshot_chars","adaptive_recall_enabled","near_decay_rate","fact_max_items"] },
   { id:"memory", title:"长期记忆", desc:"设置记忆提取、读写和删除权限。", icon:"brain", keys:["memory_center_enabled","memory_extract_enabled","memory_organize_enabled","memory_conflict_mode","memory_tools_read_enabled","memory_tools_write_enabled","memory_tool_delete_enabled"] },
   { id:"theme", title:"心意主题", desc:"切换新春红金与原版心忆手帐主题，立即生效。", icon:"palette", keys:[], kind:"theme" },
+  { id:"coexist", title:"心意共存", desc:"别家记忆插件已带入记忆时，记忆心要不要让一步。", icon:"heart", keys:["coexist_yield_mode","coexist_yield_markers"] },
   { id:"fact_evolution", title:"事实演变与有效期", desc:"设置新事实怎样更新旧事实，也可以恢复旧版本。", icon:"git-branch", keys:["memory_fact_update_auto"] },
   { id:"organize", title:"自动整理", desc:"把聊天整理成记忆；也可拆分过长的主题。", icon:"sparkles", keys:["memory_organize_batch","memory_organize_min_candidates","memory_organize_interval_min","memory_candidates_max","memory_model_id","memory_model_timeout","memory_auto_split_enabled","memory_auto_split_min_chars","memory_auto_split_interval_min"] },
   { id:"lifecycle", title:"记忆生命周期", desc:"更新搜索索引，合并完全相同的重复记忆。", icon:"refresh-cw", keys:["memory_lifecycle_enabled","memory_message_fts_batch"] },
@@ -2337,7 +2338,7 @@ function renderSettings(group) {
       const min = def.minimum == null ? "" : `min="${esc(def.minimum)}"`;
       const max = def.maximum == null ? "" : `max="${esc(def.maximum)}"`;
       control = `<input type="number" data-sk="${esc(key)}" ${min} ${max} step="${step}" value="${esc(value == null ? "" : value)}"/>`;
-    } else if (["self_wake_words", "custom_keywords"].includes(key)) {
+    } else if (["self_wake_words", "custom_keywords", "coexist_yield_markers"].includes(key)) {
       control = `<textarea data-sk="${esc(key)}" rows="4">${esc(value || "")}</textarea>`;
     } else if (key === "mobile_chat_token") {
       control = `<input type="password" data-sk="${esc(key)}" autocomplete="new-password" value="${esc(value == null ? "" : value)}"/>`;
@@ -2361,6 +2362,11 @@ function renderSettings(group) {
   const notice = group.id === "mobile_chat"
     ? `${directNotice}<div class="setting-form-section"><div class="setting-switch notice-card notice-warm" style="min-height:0;align-items:flex-start;gap:12px">
         <div class="txt" style="flex:1"><b>温馨提示 · 测试阶段</b><span style="display:block;margin-top:5px;line-height:1.7">「心意连」手机端联动功能目前正在测试中，可能与后续版本存在差异。等后续稳定版本发布并完善后，再作为正式功能提供；期间如遇连接不稳定或需重新配置，属正常现象。</span></div>
+        <span style="font-size:20px;line-height:1" aria-hidden="true">✦</span>
+      </div></div>`
+    : group.id === "coexist"
+    ? `<div class="setting-form-section"><div class="setting-switch notice-card notice-info" style="min-height:0;align-items:flex-start;gap:12px">
+        <div class="txt" style="flex:1"><b>心意共存 · 怎么让</b><span style="display:block;margin-top:5px;line-height:1.7">当从绫、MemoryCompanion、记忆日记等插件本轮已把记忆带进请求时，记忆心按这里的档位主动让一步：<b>减量</b>＝主题记忆与关键词历史字数各减半；<b>让位</b>＝本轮跳过这两路，只留上下文快照与明确记住的事实；<b>关闭</b>＝各按各的。只影响本轮注入，记录、整理、WebUI、心意连与自我唤醒照常；卸掉别家后自动恢复全量。检测的是下方标记是否出现在本轮请求里，带「没有检索到记忆」的空包不算。</span></div>
         <span style="font-size:20px;line-height:1" aria-hidden="true">✦</span>
       </div></div>`
     : "";

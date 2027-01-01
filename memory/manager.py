@@ -966,13 +966,16 @@ class MemoryManager:
                 self._log("debug", "[private-memory-bridge] 语义索引暂不可用，保留本地检索: %s", exc)
                 return 0
 
-    async def retrieve_for_injection_async(self, owner, query):
-        """聊天主钩子使用的异步入口：Embedding 失败/超时自动退回 FTS5。"""
+    async def retrieve_for_injection_async(self, owner, query, budget_scale=1.0):
+        """聊天主钩子使用的异步入口：Embedding 失败/超时自动退回 FTS5。
+
+        budget_scale 用于「心意共存」减量：只按比例缩放注入字数预算，不改检索逻辑与数据。
+        """
         if self._shutting_down:
             return "", []
         if not self._cfg("memory_semantic_enabled", False):
             return await asyncio.get_running_loop().run_in_executor(
-                None, self.retrieve_for_injection, owner, query
+                None, self.retrieve_for_injection, owner, query, budget_scale
             )
         try:
             provider_id, fingerprint, provider = await self._get_embedding_provider()
@@ -981,7 +984,7 @@ class MemoryManager:
             provider_id, fingerprint, provider = "", "", None
         if provider is None:
             return await asyncio.get_running_loop().run_in_executor(
-                None, self.retrieve_for_injection, owner, query
+                None, self.retrieve_for_injection, owner, query, budget_scale
             )
         try:
             timeout = max(0.5, min(15.0, float(self._cfg("memory_semantic_timeout", 2.5))))
@@ -998,7 +1001,7 @@ class MemoryManager:
             query_vector = None
         if query_vector is None:
             return await asyncio.get_running_loop().run_in_executor(
-                None, self.retrieve_for_injection, owner, query
+                None, self.retrieve_for_injection, owner, query, budget_scale
             )
         # 首轮不等待建库：先用现有索引召回，后台逐批补齐旧主题向量。
         task = asyncio.create_task(
@@ -1008,11 +1011,11 @@ class MemoryManager:
         task.add_done_callback(self._semantic_tasks.discard)
         return await asyncio.get_running_loop().run_in_executor(
             None, self._retrieve_for_injection_sync, owner, query,
-            query_vector, provider_id, fingerprint,
+            query_vector, provider_id, fingerprint, budget_scale,
         )
 
     def _retrieve_for_injection_sync(self, owner, query, query_vector=None,
-                                     provider_id="", model_fingerprint=""):
+                                     provider_id="", model_fingerprint="", budget_scale=1.0):
         if not owner or not str(query or "").strip() or not self._cfg("memory_inject_enabled", True):
             return "", []
         try:
@@ -1021,6 +1024,12 @@ class MemoryManager:
             min_score = max(0.0, min(1.0, float(self._cfg("memory_min_score", 0.15))))
         except (TypeError, ValueError):
             top_k, max_chars, min_score = 4, 800, 0.15
+        try:
+            scale = max(0.1, min(1.0, float(budget_scale)))
+        except (TypeError, ValueError):
+            scale = 1.0
+        if scale < 1.0:
+            max_chars = max(120, int(max_chars * scale))
         conn = None
         usage_strength = {}
         try:
@@ -1396,9 +1405,9 @@ class MemoryManager:
 
     # ---------------- 检索与注入 ----------------
 
-    def retrieve_for_injection(self, owner, query):
+    def retrieve_for_injection(self, owner, query, budget_scale=1.0):
         """同步回退入口；与异步 Embedding 路径共用同一套检索配置。"""
-        return self._retrieve_for_injection_sync(owner, query)
+        return self._retrieve_for_injection_sync(owner, query, budget_scale=budget_scale)
 
     def _note_retrieval(self, conn, owner, hits, query=""):
         try:

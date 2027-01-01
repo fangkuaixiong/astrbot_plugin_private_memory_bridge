@@ -510,7 +510,7 @@ class _GatewayRequestHandler(BaseHTTPRequestHandler):
         if result.get("ok"):
             self._json(200, result)
         else:
-            self._json(409 if result.get("code") == "username_owner_mismatch" else 400, result)
+            self._json(409 if result.get("code") in ("username_owner_mismatch", "username_owner_required") else 400, result)
 
     # ---------------- username check / claim ----------------
     def _handle_user_claim(self, claim=True, verify=False):

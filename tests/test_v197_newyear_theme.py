@@ -99,9 +99,10 @@ class NewYearExtrasTests(unittest.TestCase):
 
 
 class VersionSyncTests(unittest.TestCase):
-    def test_version_is_197_everywhere(self):
+    def test_version_is_consistent_everywhere(self):
+        main_text = (ROOT / "main.py").read_text(encoding="utf-8")
+        expected = re.search(r'_VERSION = "(\d+\.\d+\.\d+)"', main_text).group(1)
         files = {
-            "main.py": re.compile(r'_VERSION = "(\d+\.\d+\.\d+)"'),
             "metadata.yaml": re.compile(r'version: "(\d+\.\d+\.\d+)"'),
             "docs/使用说明.md": re.compile(r"# 记忆心 (\d+\.\d+\.\d+) 使用说明"),
             "views/memory/index.html": re.compile(r"MEMORY HEART / (\d+\.\d+\.\d+)"),
@@ -110,7 +111,7 @@ class VersionSyncTests(unittest.TestCase):
         for rel, pattern in files.items():
             text = (ROOT / rel).read_text(encoding="utf-8")
             found = sorted(set(pattern.findall(text)))
-            self.assertEqual(found, ["1.9.7"], f"{rel}: {found}")
+            self.assertEqual(found, [expected], f"{rel}: {found} != {expected}")
 
     def test_changelog_has_197_and_full_history(self):
         text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
@@ -118,6 +119,7 @@ class VersionSyncTests(unittest.TestCase):
         self.assertIn("## v1.9.7", text)
         for ver in ("1.6.8", "1.6.25", "1.6.26", "1.6.27", "1.9.7", "1.9.6", "1.0.0"):
             self.assertIn(f"## v{ver}", text, ver)
+        self.assertIn("## v1.9.8", text)
         versions = re.findall(r"^## v(\d+\.\d+\.\d+)", text, re.M)
         self.assertEqual(len(versions), len(set(versions)), "版本条目不应重复")
         # 1.6.x 系列必须连续，v1.6.8 补入后不再有缺号

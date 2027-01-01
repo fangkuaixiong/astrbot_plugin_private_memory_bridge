@@ -102,7 +102,7 @@ if _WAKE_TOOL_DECORATOR is None:
         return lambda f: f
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.9.7"
+_VERSION = "1.9.8"
 _MOBILE_CHAT_CONTROL_PREFIX = "!!__MEMORYCHAT_CONTROL__!!"
 _MOBILE_CHAT_CONTROL_RESP_PREFIX = "!!__MEMORYCHAT_CONTROL_RESP__!!"
 _INJECT_MARK = "<!--private-memory-bridge-->"
@@ -147,7 +147,8 @@ _MEMORY_CONFIG_KEYS = [
     "memory_center_enabled", "memory_extract_enabled", "memory_organize_enabled",
     "memory_conflict_mode", "memory_tools_read_enabled", "memory_tools_write_enabled",
     "memory_tool_delete_enabled", "memory_inject_enabled", "memory_inject_top_k",
-    "memory_inject_max_chars", "memory_min_score", "memory_organize_batch",
+    "memory_inject_max_chars", "memory_min_score", "coexist_yield_mode",
+    "coexist_yield_markers", "memory_organize_batch",
     "memory_organize_min_candidates", "memory_organize_interval_min", "memory_candidates_max",
     "memory_model_id", "memory_model_timeout",
     "memory_semantic_enabled", "memory_embedding_provider_id", "memory_semantic_timeout",
@@ -172,6 +173,8 @@ _MEMORY_CONFIG_DEFAULTS = {
     "memory_inject_top_k": 4,
     "memory_inject_max_chars": 800,
     "memory_min_score": 0.15,
+    "coexist_yield_mode": "reduce",
+    "coexist_yield_markers": "<!--congling:memory-->\n<memory_companion_context>\n<memory_diary>",
     "memory_organize_batch": 12,
     "memory_organize_min_candidates": 20,
     "memory_organize_interval_min": 60,
@@ -552,6 +555,78 @@ def _already_injected(req):
         except Exception:
             continue
     return False
+
+
+# ---------------- 心意共存：与其它记忆插件同装时的避让 ----------------
+_COEXIST_MODES = ("reduce", "off", "cede")
+_COEXIST_BUILTIN_MARKERS = (
+    "<!--congling:memory-->",
+    "<memory_companion_context>",
+    "<memory_diary>",
+)
+_COEXIST_MARKER_NAMES = {
+    "<!--congling:memory-->": "从绫",
+    "<memory_companion_context>": "MemoryCompanion",
+    "<memory_diary>": "记忆日记",
+}
+# 对方注入了“没找到记忆”的空包时不算命中，避免被空块挤掉自己的注入。
+_COEXIST_EMPTY_HINTS = ("没有检索到足够相关", "记忆内容因预算不足未展开")
+_COEXIST_MIN_CHARS = 60
+_COEXIST_MIN_SCALE_CHARS = 150
+
+
+def _coexist_marker_list(raw):
+    """解析“共存识别标记”配置（每行一个）；留空回退内置三家。"""
+    if isinstance(raw, (list, tuple)):
+        lines = [str(x or "") for x in raw]
+    else:
+        lines = str(raw or "").splitlines()
+    out = []
+    for line in lines:
+        text = str(line or "").strip()
+        if text and text not in out:
+            out.append(text)
+    return out or list(_COEXIST_BUILTIN_MARKERS)
+
+
+def _coexist_detect(req, markers):
+    """只读扫描本轮请求，判断是否已有别的记忆插件注入了记忆。
+
+    只看 extra_user_content_parts 的文本与 system_prompt（只读，绝不改写）。
+    命中要求：出现标记、去掉标记后的有效正文不少于 60 字、且不是“没找到记忆”的空包。
+    返回 [(marker, 显示名, 有效字数)]。
+    """
+    if not markers:
+        return []
+    chunks = []
+    try:
+        for part in (getattr(req, "extra_user_content_parts", None) or []):
+            text = getattr(part, "text", "") or ""
+            if isinstance(text, str) and text:
+                chunks.append(text)
+    except Exception:
+        pass
+    try:
+        sp = getattr(req, "system_prompt", "") or ""
+        if isinstance(sp, str) and sp:
+            chunks.append(sp)
+    except Exception:
+        pass
+    hits = []
+    seen = set()
+    for text in chunks:
+        if _INJECT_MARK in text:  # 记忆心自己的注入块
+            continue
+        if any(hint in text for hint in _COEXIST_EMPTY_HINTS):
+            continue
+        for marker in markers:
+            if marker in text and marker not in seen:
+                body = "".join(text.replace(marker, "").split())
+                if len(body) < _COEXIST_MIN_CHARS:
+                    continue
+                seen.add(marker)
+                hits.append((marker, _COEXIST_MARKER_NAMES.get(marker, marker), len(body)))
+    return hits
 
 
 # 记忆噪音:机器人"不记得/没去过"这类元话语,反复注入会形成自我强化死循环,不应当作记忆
@@ -3582,11 +3657,19 @@ class PrivateMemoryBridge(Star):
                     except Exception:
                         pass
                 if "messages" in tables and session_ids:
+                    # Shared history databases may contain messages from multiple users.
+                    # A conversation_id is not globally unique, so never delete by it alone.
+                    # Only purge messages when the table itself carries an explicit UMO owner.
                     try:
-                        msg_cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
-                        if "conversation_id" in msg_cols:
+                        msg_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(messages)")}
+                        owner_col = next((c for c in ("owner_umo", "umo", "session_umo", "conversation_umo") if c in msg_cols), None)
+                        if owner_col and "conversation_id" in msg_cols:
                             sph = ",".join("?" for _ in session_ids)
-                            cur = conn.execute("DELETE FROM messages WHERE conversation_id IN (%s)" % sph, session_ids)
+                            cur = conn.execute(
+                                "DELETE FROM messages WHERE %s IN (%s) AND conversation_id IN (%s)"
+                                % (owner_col, ph, sph),
+                                umos + session_ids,
+                            )
                             result["messages"] += max(0, cur.rowcount)
                             if cur.rowcount:
                                 changed = True
@@ -3609,8 +3692,12 @@ class PrivateMemoryBridge(Star):
                     pass
         return result
 
-    def _purge_mobile_chat_user(self, sender_name, client_id=""):
-        """删除指定用户名关联的心意连本地历史与记忆数据库（校验设备归属）。"""
+    def _purge_mobile_chat_user(self, sender_name, client_id="", trusted_admin=False):
+        """删除指定用户名关联的心意连本地历史与记忆数据库（校验设备归属）。
+
+        trusted_admin 仅供已通过 AstrBot WebUI 登录校验的管理入口使用，
+        允许在不知道绑定设备 client_id 的情况下删除已绑定用户名。
+        """
         name = self._mobile_chat_normalize_name(sender_name)
         cid = self._mobile_chat_client_id(client_id)
         if not name:
@@ -3619,8 +3706,14 @@ class PrivateMemoryBridge(Star):
         data = self._load_mobile_chat_registry()
         existing_key, entry = self._mobile_chat_find_user_entry(data, name)
         if isinstance(entry, dict):
-            owner = str(entry.get("owner") or "")
-            if cid and owner and owner != cid:
+            owner = str(entry.get("owner") or "").strip()
+            if owner and not cid and not trusted_admin:
+                return {
+                    "ok": False,
+                    "error": "该用户名已绑定设备，请提供绑定设备的 client_id 后再删除",
+                    "code": "username_owner_required",
+                }
+            if owner and cid and owner != cid:
                 return {"ok": False, "error": "该用户名属于其他设备，无法删除", "code": "username_owner_mismatch"}
             key = existing_key or key
         entry = data.pop(key, None) if isinstance(data, dict) else None
@@ -4321,7 +4414,36 @@ class PrivateMemoryBridge(Star):
         except Exception as exc:
             logger.debug("[private-memory-bridge] 私聊入口记录失败: %s", exc)
 
-    @filter.on_llm_request()
+    async def _inject_fact_memory(self, req, text, owner, scope, diag=False):
+        """把“明确让我记住的事实”作为独立临时 part 注入；正常与心意共存让位两条路径共用。"""
+        try:
+            fact_hits = await asyncio.get_running_loop().run_in_executor(
+                None, self._fact_search, text, self._fact_limit(), owner
+            )
+            if fact_hits:
+                fact_lines = [("【已核验】" if v else "【待核验】") + f for _s, f, v in fact_hits]
+                fact_payload = json.dumps(fact_lines, ensure_ascii=False)
+                fact_payload = fact_payload.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+                fact_scope = (
+                    "该成员在当前群内明确让我记住的事实"
+                    if scope == "group_member"
+                    else "主人明确让我记住的事实"
+                )
+                fact_injection = (
+                    f"\n{_INJECT_MARK}\n"
+                    f"【事实记忆】以下是{fact_scope}，是可靠的背景信息，可直接采信。\n"
+                    f"<private_memory_facts>\n{fact_payload}\n</private_memory_facts>\n"
+                    f"{_INJECT_MARK}\n"
+                )
+                ok = _inject_temp(req, fact_injection)
+                if diag:
+                    logger.info("[pmb-diag] 事实记忆注入 %d 条 (temp=%s)", len(fact_lines), ok)
+                return len(fact_lines)
+        except Exception as fact_exc:
+            logger.debug("[private-memory-bridge] 事实注入失败: %s", fact_exc)
+        return 0
+
+    @filter.on_llm_request(priority=-30)
     async def inject_history(self, event, req):
         try:
             diag = self._diag()
@@ -4344,6 +4466,24 @@ class PrivateMemoryBridge(Star):
                 self._wake_last_event_umo = umo
             if _already_injected(req):
                 return
+            # 心意共存：别的记忆插件本轮已带入记忆时，按设置减量或让位（只影响本轮注入）。
+            # 钩子优先级为 -30，排在从绫、记忆日记（0）与 MemoryCompanion（-20）之后，能读到它们的块。
+            coexist_mode = str(self._cfg("coexist_yield_mode", "reduce") or "reduce").strip().lower()
+            if coexist_mode not in _COEXIST_MODES:
+                coexist_mode = "reduce"
+            coexist_hits = []
+            if coexist_mode != "off":
+                try:
+                    coexist_hits = _coexist_detect(
+                        req, _coexist_marker_list(self._cfg("coexist_yield_markers", ""))
+                    )
+                except Exception:
+                    coexist_hits = []
+            if not coexist_hits:
+                coexist_mode = "off"
+            elif diag:
+                logger.info("[pmb-diag] 心意共存 mode=%s 命中=%s", coexist_mode,
+                            "、".join("%s(%d字)" % (hit[1], hit[2]) for hit in coexist_hits))
 
             text = _current_text(event)
             try:
@@ -4412,12 +4552,20 @@ class PrivateMemoryBridge(Star):
                         _mark_event_user_recorded(event)
             # v1.6.0 主题长期记忆：按当前消息检索已整理的主题记忆并临时注入（按需，不全量注入）
             mem = getattr(self, "_memory", None)
-            if (mem is not None and text and self._cfg("memory_center_enabled", True)
+            if coexist_mode == "cede":
+                if diag:
+                    logger.info("[pmb-diag] 心意共存：本轮让位，跳过主题记忆与关键词历史注入")
+            elif (mem is not None and text and self._cfg("memory_center_enabled", True)
                     and self._cfg("memory_inject_enabled", True)):
                 try:
-                    topic_injection, topic_hits = await mem.retrieve_for_injection_async(
-                        owner, text
-                    )
+                    if coexist_mode == "reduce":
+                        topic_injection, topic_hits = await mem.retrieve_for_injection_async(
+                            owner, text, budget_scale=0.5
+                        )
+                    else:
+                        topic_injection, topic_hits = await mem.retrieve_for_injection_async(
+                            owner, text
+                        )
                     if topic_injection:
                         ok_t = _inject_temp(req, topic_injection)
                         if diag:
@@ -4426,6 +4574,10 @@ class PrivateMemoryBridge(Star):
                                         [h.get("topic_name") for h in topic_hits])
                 except Exception as topic_exc:
                     logger.debug("[private-memory-bridge] 主题长期记忆注入失败: %s", topic_exc)
+            if coexist_mode == "cede":
+                # 让位：只保留已完成的上下文快照与“明确让我记住的事实”，这一轮不再检索关键词历史。
+                await self._inject_fact_memory(req, text, owner, scope, diag)
+                return
             try:
                 min_len = max(1, min(10, int(self._cfg("min_keyword_len", 2))))
                 max_entries = max(0, min(1000, int(self._cfg("max_entries", 8))))
@@ -4433,6 +4585,11 @@ class PrivateMemoryBridge(Star):
                 max_per_entry = max(30, min(2000, int(self._cfg("max_chars_per_entry", 150))))
             except (TypeError, ValueError):
                 min_len, max_entries, max_chars, max_per_entry = 2, 8, 500, 150
+            if coexist_mode == "reduce":
+                raw_max_chars = max_chars
+                max_chars = max(_COEXIST_MIN_SCALE_CHARS, int(max_chars * 0.5))
+                if diag:
+                    logger.info("[pmb-diag] 心意共存：关键词历史字数 %d→%d（条数不变）", raw_max_chars, max_chars)
             if max_entries <= 0:
                 return
             # 搜索模式：plugin=本地 / model=模型 / hybrid=两者合并
@@ -4576,30 +4733,7 @@ class PrivateMemoryBridge(Star):
                     logger.debug("[private-memory-bridge] 时间型检索失败: %s", tq_exc)
 
             # 优先查事实库(外部大脑): 命中就作为独立临时 part 注入
-            try:
-                fact_hits = await asyncio.get_running_loop().run_in_executor(
-                    None, self._fact_search, text, self._fact_limit(), owner
-                )
-                if fact_hits:
-                    fact_lines = [("【已核验】" if v else "【待核验】") + f for _s, f, v in fact_hits]
-                    fact_payload = json.dumps(fact_lines, ensure_ascii=False)
-                    fact_payload = fact_payload.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
-                    fact_scope = (
-                        "该成员在当前群内明确让我记住的事实"
-                        if scope == "group_member"
-                        else "主人明确让我记住的事实"
-                    )
-                    fact_injection = (
-                        f"\n{_INJECT_MARK}\n"
-                        f"【事实记忆】以下是{fact_scope}，是可靠的背景信息，可直接采信。\n"
-                        f"<private_memory_facts>\n{fact_payload}\n</private_memory_facts>\n"
-                        f"{_INJECT_MARK}\n"
-                    )
-                    ok = _inject_temp(req, fact_injection)
-                    if diag:
-                        logger.info("[pmb-diag] 事实记忆注入 %d 条 (temp=%s)", len(fact_lines), ok)
-            except Exception as fact_exc:
-                logger.debug("[private-memory-bridge] 事实注入失败: %s", fact_exc)
+            await self._inject_fact_memory(req, text, owner, scope, diag)
 
             # 优先查本地历史库；无结果再回退 AstrBot ConversationManager
             local_hits = []
@@ -6387,7 +6521,8 @@ class PrivateMemoryBridge(Star):
             su = str(u or "").strip()
             if su and su not in umos:
                 umos.append(su)
-        res = self._purge_mobile_chat_user(display_name)
+        # 这里只能从已登录 AstrBot WebUI 的管理接口进入，管理员删除不必知道对方的设备号。
+        res = self._purge_mobile_chat_user(display_name, trusted_admin=True)
         if not isinstance(res, dict) or not res.get("ok"):
             return res if isinstance(res, dict) else {"ok": False, "error": "删除用户名失败"}
         res["user"] = display_name
