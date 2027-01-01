@@ -116,10 +116,13 @@ class VersionSyncTests(unittest.TestCase):
         text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertTrue(text.startswith("让陪伴，更有年味"))
         self.assertIn("## v1.9.7", text)
-        for ver in ("1.6.25", "1.6.26", "1.6.27", "1.9.6", "1.0.0"):
+        for ver in ("1.6.8", "1.6.25", "1.6.26", "1.6.27", "1.9.7", "1.9.6", "1.0.0"):
             self.assertIn(f"## v{ver}", text, ver)
         versions = re.findall(r"^## v(\d+\.\d+\.\d+)", text, re.M)
         self.assertEqual(len(versions), len(set(versions)), "版本条目不应重复")
+        # 1.6.x 系列必须连续，v1.6.8 补入后不再有缺号
+        patch = sorted(int(v.split(".")[2]) for v in versions if v.startswith("1.6."))
+        self.assertEqual(patch, list(range(patch[0], patch[-1] + 1)), "1.6.x 日志存在缺号")
 
 
 if __name__ == "__main__":
