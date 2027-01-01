@@ -180,7 +180,7 @@ body:before{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;opa
 </style>
 <style id="theme-newyear-style">
 /* ═══════════════════════════════════════════════════════════════
-   v1.9.6 新春红金 · 回忆心同款主题（默认）
+   v1.9.7 新春红金 · 回忆心同款主题（默认）
    仅作用于 html[data-pmb-theme="newyear"]，原「心忆手帐」粉白主题保持不动。
    ═══════════════════════════════════════════════════════════════ */
 html[data-pmb-theme="newyear"]{
@@ -291,10 +291,20 @@ html[data-pmb-theme="newyear"] .ny-old-decor{display:none}
   html[data-pmb-theme="newyear"] .ny-old-decor{display:flex;position:absolute;right:8px;top:-4px;gap:1px;pointer-events:none;filter:drop-shadow(0 6px 8px rgba(50,0,0,.25));z-index:2}
   html[data-pmb-theme="newyear"] .ny-old-decor .ny-lantern{width:38px;height:72px;display:block}
 }
+
+/* v1.9.7 剪纸团花 · 页脚氛围（桌面端） */
+html[data-pmb-theme="newyear"]:after{
+  content:"";position:fixed;inset:0;z-index:0;pointer-events:none;opacity:.16;background-repeat:no-repeat;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Cg fill='none' stroke='%23c8102e' stroke-width='3'%3E%3Ccircle cx='60' cy='60' r='54'/%3E%3Ccircle cx='60' cy='60' r='46' stroke-width='2' stroke-dasharray='2 6'/%3E%3Ccircle cx='60' cy='60' r='26'/%3E%3C/g%3E%3Cg fill='%23d21c2b' opacity='.45'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3Cg transform='rotate(45 60 60)'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3C/g%3E%3Cg transform='rotate(90 60 60)'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3C/g%3E%3Cg transform='rotate(135 60 60)'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3C/g%3E%3Cg transform='rotate(180 60 60)'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3C/g%3E%3Cg transform='rotate(225 60 60)'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3C/g%3E%3Cg transform='rotate(270 60 60)'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3C/g%3E%3Cg transform='rotate(315 60 60)'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3C/g%3E%3C/g%3E%3Cg fill='none' stroke='%23c58b26' stroke-width='2'%3E%3Ccircle cx='60' cy='60' r='17'/%3E%3C/g%3E%3Crect x='53' y='53' width='14' height='14' transform='rotate(45 60 60)' fill='none' stroke='%23c8102e' stroke-width='2.4'/%3E%3C/svg%3E"),url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Cg fill='none' stroke='%23c8102e' stroke-width='3'%3E%3Ccircle cx='60' cy='60' r='54'/%3E%3Ccircle cx='60' cy='60' r='46' stroke-width='2' stroke-dasharray='2 6'/%3E%3Ccircle cx='60' cy='60' r='26'/%3E%3C/g%3E%3Cg fill='%23d21c2b' opacity='.45'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3Cg transform='rotate(45 60 60)'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3C/g%3E%3Cg transform='rotate(90 60 60)'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3C/g%3E%3Cg transform='rotate(135 60 60)'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3C/g%3E%3Cg transform='rotate(180 60 60)'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3C/g%3E%3Cg transform='rotate(225 60 60)'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3C/g%3E%3Cg transform='rotate(270 60 60)'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3C/g%3E%3Cg transform='rotate(315 60 60)'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3C/g%3E%3C/g%3E%3Cg fill='none' stroke='%23c58b26' stroke-width='2'%3E%3Ccircle cx='60' cy='60' r='17'/%3E%3C/g%3E%3Crect x='53' y='53' width='14' height='14' transform='rotate(45 60 60)' fill='none' stroke='%23c8102e' stroke-width='2.4'/%3E%3C/svg%3E");
+  background-position:left -52px bottom -52px,right -52px bottom -52px;background-size:140px auto,140px auto;
+}
+@media(max-width:620px){
+  html[data-pmb-theme="newyear"]:after{opacity:.1;background-size:92px auto,92px auto;background-position:left -34px bottom -34px,right -34px bottom -34px}
+}
 </style>
 </head>
 <body><div class="shell">
-<header class="top"><div class="identity"><div class="mark"><img src="./logo.png" alt="记忆心插件图标"></div><div><b>记忆心 · 回忆心</b><small>MEMORY HEART / 1.9.6</small></div></div><div class="top-note">LOCAL HISTORY · IMPORT · SELF WAKE</div><div class="ny-old-decor" aria-hidden="true"><svg class="ny-lantern" viewBox="0 0 64 120" aria-hidden="true">
+<header class="top"><div class="identity"><div class="mark"><img src="./logo.png" alt="记忆心插件图标"></div><div><b>记忆心 · 回忆心</b><small>MEMORY HEART / 1.9.7</small></div></div><div class="top-note">LOCAL HISTORY · IMPORT · SELF WAKE</div><div class="ny-old-decor" aria-hidden="true"><svg class="ny-lantern" viewBox="0 0 64 120" aria-hidden="true">
 <ellipse cx="32" cy="48" rx="31" ry="32" fill="rgba(255,205,90,.11)"/>
 <path d="M32 0v10" stroke="#f6d27a" stroke-width="2.4" stroke-linecap="round"/>
 <circle cx="32" cy="4" r="2.1" fill="none" stroke="#ffe1a0" stroke-width="1.3"/>

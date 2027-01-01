@@ -1,4 +1,4 @@
-// 记忆心 v1.9.6 · MEMORY HEART 心忆手帐前端
+// 记忆心 v1.9.7 · MEMORY HEART 心忆手帐前端
 const $ = (id) => document.getElementById(id);
 
 function getBridge() {
@@ -1601,6 +1601,12 @@ function drawGalaxy() {
     g.raf = 0;
     return;
   }
+  if (document.hidden) {
+    // 页面不可见时挂起重绘，回到前台再继续，避免后台空转占 CPU（小机器更明显）。
+    g.raf = requestAnimationFrame(drawGalaxy);
+    g.lastDraw = 0;
+    return;
+  }
   const now = performance.now();
   const dtMs = g.lastDraw ? Math.max(1, Math.min(50, now - g.lastDraw)) : 16.667;
   g.lastDraw = now;
@@ -2370,6 +2376,31 @@ const UI_THEMES = {
   pink: { label: "心忆手帐", color: "#fff6fb" },
 };
 const THEME_STORAGE_KEY = "pmb_ui_theme";
+// 后端已保存的主题：与当前值一致时不再重复 POST，避免每次切换都写盘。
+let lastSavedTheme = null;
+
+// 主卡文案随主题切换：新春主题用祝福语，原版心忆手帐恢复原有文案。
+const MAST_COPY = {
+  newyear: { title: "记忆心，<br><em>祝您新年快乐！</em>", sub: "你的美好记忆与回忆，由我保存！" },
+  pink: {
+    title: "重要的事情，<br><em>值得被好好记住。</em>",
+    sub: "将日常对话沉淀为主题记忆，让偏好、经历、关系和计划彼此连接。每一条记忆都有来源，每一次变化都有记录。",
+  },
+};
+
+function syncMastCopy(theme) {
+  const copy = MAST_COPY[theme] || MAST_COPY.newyear;
+  const title = $("mastTitle");
+  const sub = $("mastSub");
+  if (title && title.dataset.theme !== theme) {
+    title.innerHTML = copy.title;
+    title.dataset.theme = theme;
+  }
+  if (sub && sub.dataset.theme !== theme) {
+    sub.textContent = copy.sub;
+    sub.dataset.theme = theme;
+  }
+}
 
 function normalizeUiTheme(name) {
   return name === "pink" ? "pink" : "newyear";
@@ -2392,15 +2423,18 @@ function syncThemePicker() {
 
 function applyUiTheme(name, persist) {
   const theme = normalizeUiTheme(name);
+  const changed = document.documentElement.getAttribute("data-pmb-theme") !== theme;
   document.documentElement.setAttribute("data-pmb-theme", theme);
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) meta.setAttribute("content", UI_THEMES[theme].color);
-  try { localStorage.setItem(THEME_STORAGE_KEY, theme); } catch (e) {}
-  if (persist !== false) {
+  if (changed) { try { localStorage.setItem(THEME_STORAGE_KEY, theme); } catch (e) {} }
+  if (persist !== false && theme !== lastSavedTheme) {
     apiPost("ui_theme", { theme }).then((d) => {
-      if (!d || !d.ok) console.warn("界面主题保存失败：", d && d.error);
+      if (d && d.ok) lastSavedTheme = theme;
+      else console.warn("界面主题保存失败：", d && d.error);
     }).catch((e) => console.warn("界面主题保存失败：", e));
   }
+  syncMastCopy(theme);
   syncThemePicker();
 }
 
@@ -2409,6 +2443,7 @@ async function loadUiThemeFromServer() {
   try {
     const d = await bridge.apiGet("ui_theme");
     if (d && d.ok && (d.theme === "newyear" || d.theme === "pink")) {
+      lastSavedTheme = d.theme;
       applyUiTheme(d.theme, false);
     }
   } catch (e) {}

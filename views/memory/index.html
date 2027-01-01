@@ -1006,7 +1006,7 @@
 </style>
 <style id="theme-newyear-style">
 /* ═══════════════════════════════════════════════════════════════
-   v1.9.6 新春红金 · New Year Festival Theme（默认主题）
+   v1.9.7 新春红金 · New Year Festival Theme（默认主题）
    朱砂红 × 鎏金 × 米白宣纸；与原有「心忆手帐」粉白主题并存，可随时切换。
    本块全部限定在 html[data-pmb-theme="newyear"] 下，不影响原主题。
    ═══════════════════════════════════════════════════════════════ */
@@ -1382,6 +1382,7 @@ html[data-pmb-theme="newyear"] .ny-frame i:nth-child(1){left:-1px;top:-1px;borde
 html[data-pmb-theme="newyear"] .ny-frame i:nth-child(2){right:-1px;top:-1px;border-right-width:2px;border-top-width:2px;border-top-right-radius:8px}
 html[data-pmb-theme="newyear"] .ny-frame i:nth-child(3){left:-1px;bottom:-1px;border-left-width:2px;border-bottom-width:2px;border-bottom-left-radius:8px}
 html[data-pmb-theme="newyear"] .ny-frame i:nth-child(4){right:-1px;bottom:-1px;border-right-width:2px;border-bottom-width:2px;border-bottom-right-radius:8px}
+html[data-pmb-theme="newyear"] .ny-frame:after{content:"";position:absolute;left:16px;right:16px;bottom:7px;height:6px;opacity:.42;background-repeat:repeat-x;background-size:16px 6px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='6' viewBox='0 0 16 6'%3E%3Cpath d='M0 5h3V2h3v3h3V2h3v3h4' fill='none' stroke='%23f0c368' stroke-width='1'/%3E%3C/svg%3E")}
 html[data-pmb-theme="newyear"] .ny-plum{position:absolute;left:-8px;top:-6px;width:176px;opacity:.62;pointer-events:none}
 html[data-pmb-theme="newyear"] .ny-spark{position:absolute;color:#ffe8a8;font-size:10px;line-height:1;text-shadow:0 0 8px rgba(255,215,120,.75);animation:ny-twinkle 2.8s ease-in-out infinite;pointer-events:none}
 html[data-pmb-theme="newyear"] .ny-spark.s1{left:46%;top:14px;font-size:9px;animation-delay:-.6s}
@@ -1413,10 +1414,34 @@ html[data-pmb-theme="newyear"] .settings-intro-art b:after{content:"福";font:90
   html[data-pmb-theme="newyear"] .ny-cloud.c2{width:76px;right:84px;top:10px}
   html[data-pmb-theme="newyear"] body:after{opacity:.34;background-position:left -32px bottom 104px,right -20px top 188px;background-size:120px auto,62px auto}
 }
+
+/* ─────────────────────────────────────────────────────────────
+   v1.9.7 新春元素补充：剪纸团花、烟花、铜钱串、岁岁平安印、标题篆印
+   （桌面端展示，手机端隐藏以控制渲染开销与避免遮挡）
+   ───────────────────────────────────────────────────────────── */
+html[data-pmb-theme="newyear"]:after{
+  content:"";position:fixed;inset:0;z-index:0;pointer-events:none;opacity:.2;background-repeat:no-repeat;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Cg fill='none' stroke='%23c8102e' stroke-width='3'%3E%3Ccircle cx='60' cy='60' r='54'/%3E%3Ccircle cx='60' cy='60' r='46' stroke-width='2' stroke-dasharray='2 6'/%3E%3Ccircle cx='60' cy='60' r='26'/%3E%3C/g%3E%3Cg fill='%23d21c2b' opacity='.45'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3Cg transform='rotate(45 60 60)'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3C/g%3E%3Cg transform='rotate(90 60 60)'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3C/g%3E%3Cg transform='rotate(135 60 60)'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3C/g%3E%3Cg transform='rotate(180 60 60)'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3C/g%3E%3Cg transform='rotate(225 60 60)'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3C/g%3E%3Cg transform='rotate(270 60 60)'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3C/g%3E%3Cg transform='rotate(315 60 60)'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3C/g%3E%3C/g%3E%3Cg fill='none' stroke='%23c58b26' stroke-width='2'%3E%3Ccircle cx='60' cy='60' r='17'/%3E%3C/g%3E%3Crect x='53' y='53' width='14' height='14' transform='rotate(45 60 60)' fill='none' stroke='%23c8102e' stroke-width='2.4'/%3E%3C/svg%3E"),url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Cg fill='none' stroke='%23c8102e' stroke-width='3'%3E%3Ccircle cx='60' cy='60' r='54'/%3E%3Ccircle cx='60' cy='60' r='46' stroke-width='2' stroke-dasharray='2 6'/%3E%3Ccircle cx='60' cy='60' r='26'/%3E%3C/g%3E%3Cg fill='%23d21c2b' opacity='.45'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3Cg transform='rotate(45 60 60)'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3C/g%3E%3Cg transform='rotate(90 60 60)'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3C/g%3E%3Cg transform='rotate(135 60 60)'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3C/g%3E%3Cg transform='rotate(180 60 60)'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3C/g%3E%3Cg transform='rotate(225 60 60)'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3C/g%3E%3Cg transform='rotate(270 60 60)'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3C/g%3E%3Cg transform='rotate(315 60 60)'%3E%3Cellipse cx='60' cy='29' rx='8.5' ry='14'/%3E%3C/g%3E%3C/g%3E%3Cg fill='none' stroke='%23c58b26' stroke-width='2'%3E%3Ccircle cx='60' cy='60' r='17'/%3E%3C/g%3E%3Crect x='53' y='53' width='14' height='14' transform='rotate(45 60 60)' fill='none' stroke='%23c8102e' stroke-width='2.4'/%3E%3C/svg%3E");
+  background-position:left -48px top 58px,right -48px top 58px;background-size:150px auto,150px auto;
+}
+html[data-pmb-theme="newyear"] .ny-fireworks{position:absolute;left:44%;top:4px;width:146px;opacity:.62;pointer-events:none}
+html[data-pmb-theme="newyear"] .ny-fw-a{transform-origin:46px 34px;animation:ny-burst 5.4s ease-in-out infinite}
+html[data-pmb-theme="newyear"] .ny-fw-b{transform-origin:120px 64px;animation:ny-burst 6.8s ease-in-out infinite;animation-delay:-2.4s}
+@keyframes ny-burst{0%,100%{opacity:.28;transform:scale(.86)}42%{opacity:.95;transform:scale(1.05)}70%{opacity:.5;transform:scale(.94)}}
+html[data-pmb-theme="newyear"] .ny-motto{position:absolute;right:182px;bottom:20px;padding:6px 5px;border:2px solid rgba(255,226,158,.92);border-radius:7px;color:#ffe9b4;font:900 10px/1.3 "Songti SC","Noto Serif SC",serif;letter-spacing:.1em;writing-mode:vertical-rl;text-orientation:upright;opacity:.92;box-shadow:inset 0 0 0 1px rgba(120,10,18,.35);pointer-events:none}
+html[data-pmb-theme="newyear"] .ny-seal{display:inline-grid;place-items:center;width:50px;height:50px;margin-left:12px;border-radius:9px;border:2px solid #f2bf55;background:linear-gradient(150deg,#c8102e,#8a0c1a);color:#fff2d2;font:900 13px/1.12 "Songti SC","Noto Serif SC",serif;letter-spacing:.02em;writing-mode:vertical-rl;text-orientation:upright;transform:translateY(-12px) rotate(-3.5deg);box-shadow:0 8px 18px rgba(140,18,24,.26),inset 0 0 0 1px rgba(255,236,190,.35);vertical-align:middle}
+@media(max-width:760px){
+  html[data-pmb-theme="newyear"]:after{opacity:.13;background-size:104px auto,104px auto;background-position:left -34px top 54px,right -34px top 54px}
+  html[data-pmb-theme="newyear"] .ny-fireworks,
+  html[data-pmb-theme="newyear"] .ny-motto,html[data-pmb-theme="newyear"] .ny-seal{display:none}
+}
+@media(prefers-reduced-motion:reduce){
+  html[data-pmb-theme="newyear"] .ny-fw-a,html[data-pmb-theme="newyear"] .ny-fw-b{animation:none}
+}
 </style>
 <style id="theme-picker-style">
 /* 新春装饰默认隐藏，仅在新春主题显示 */
-.ny-mast-deco,.ny-old-decor{display:none}
+.ny-mast-deco,.ny-old-decor,.ny-seal{display:none}
 /* 心意主题 · 设置详情面板（随当前主题变量自动变色） */
 .theme-panel{padding:4px 2px 8px}
 .theme-panel-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px}
@@ -1456,7 +1481,7 @@ html[data-pmb-theme="newyear"] .settings-intro-art b:after{content:"福";font:90
   <header class="rail" aria-label="主导航">
     <div class="brand">
       <div class="brand-mark"><img src="./logo.png" alt="记忆心插件图标"></div>
-      <div class="brand-copy"><div class="brand-name">记忆心</div><span class="brand-sub">MEMORY HEART / 1.9.6</span></div>
+      <div class="brand-copy"><div class="brand-name">记忆心</div><span class="brand-sub">MEMORY HEART / 1.9.7</span></div>
     </div>
     <div class="rail-label">WORKSPACE</div>
     <nav class="nav-list" id="navTabs" aria-label="记忆心导航">
@@ -1483,7 +1508,7 @@ html[data-pmb-theme="newyear"] .settings-intro-art b:after{content:"福";font:90
     <div class="status-line"><div class="msg" id="globalMsg" role="status" aria-live="polite"></div></div>
 
     <section class="page on" id="page-overview">
-      <div class="page-head"><div><div class="head-kicker">YOUR MEMORY, IN CONTEXT</div><h1>记忆的全景。</h1><p>角色记住了什么、这些记忆从何而来，以及它们如何随着每一次对话持续生长。</p></div><div class="head-tools"><button class="btn" id="btnExport" type="button">导出档案 ↗</button><button class="btn primary" id="btnOrganize" type="button">立即整理记忆</button></div></div>
+      <div class="page-head"><div><div class="head-kicker">YOUR MEMORY, IN CONTEXT</div><h1>记忆的全景。<span class="ny-seal" aria-hidden="true">记忆心</span></h1><p>角色记住了什么、这些记忆从何而来，以及它们如何随着每一次对话持续生长。</p></div><div class="head-tools"><button class="btn" id="btnExport" type="button">导出档案 ↗</button><button class="btn primary" id="btnOrganize" type="button">立即整理记忆</button></div></div>
       <div class="overview-mast">
         <div class="mast-card"><div class="ny-mast-deco" aria-hidden="true">
   <div class="ny-lanterns">
@@ -1663,7 +1688,9 @@ html[data-pmb-theme="newyear"] .settings-intro-art b:after{content:"福";font:90
     <g fill="#f6cf78" opacity=".8"><circle cx="58" cy="52" r="2"/><circle cx="152" cy="49" r="1.8"/><circle cx="92" cy="24" r="1.6"/><circle cx="122" cy="76" r="1.5"/></g>
   </svg>
   <span class="ny-spark s1">✦</span><span class="ny-spark s2">✦</span><span class="ny-spark s3">✦</span><span class="ny-spark s4">✦</span>
-</div><h2>记忆心，<br><em>祝您新年快乐！</em></h2><p>你的美好记忆与回忆，由我保存！</p><div class="mast-actions"><button class="btn lime" data-page-shortcut="topics" type="button">浏览记忆库 →</button><button class="btn" data-page-shortcut="search" type="button">探索过往对话</button></div></div>
+  <svg class='ny-fireworks' viewBox='0 0 170 90' aria-hidden='true'><g class='ny-fw-a'><path d='M55.0 34.0L72.0 34.0 M53.8 38.5L68.5 47.0 M50.5 41.8L59.0 56.5 M46.0 43.0L46.0 60.0 M41.5 41.8L33.0 56.5 M38.2 38.5L23.5 47.0 M37.0 34.0L20.0 34.0 M38.2 29.5L23.5 21.0 M41.5 26.2L33.0 11.5 M46.0 25.0L46.0 8.0 M50.5 26.2L59.0 11.5 M53.8 29.5L68.5 21.0' fill='none' stroke='#f7cd79' stroke-width='1.7' stroke-linecap='round'/><circle cx='46' cy='34' r='29' fill='none' stroke='#f7cd79' stroke-width='1' stroke-dasharray='2 3' opacity='.7'/><circle cx='72.0' cy='34.0' r='1.5' fill='#fff3c9'/><circle cx='59.0' cy='56.5' r='1.5' fill='#fff3c9'/><circle cx='33.0' cy='56.5' r='1.5' fill='#fff3c9'/><circle cx='20.0' cy='34.0' r='1.5' fill='#fff3c9'/><circle cx='33.0' cy='11.5' r='1.5' fill='#fff3c9'/><circle cx='59.0' cy='11.5' r='1.5' fill='#fff3c9'/><circle cx='46' cy='34' r='3.4' fill='#fff6dc' opacity='.95'/></g><g class='ny-fw-b'><path d='M125.0 64.0L134.0 64.0 M123.5 67.5L129.9 73.9 M120.0 69.0L120.0 78.0 M116.5 67.5L110.1 73.9 M115.0 64.0L106.0 64.0 M116.5 60.5L110.1 54.1 M120.0 59.0L120.0 50.0 M123.5 60.5L129.9 54.1' fill='none' stroke='#ffe0a8' stroke-width='1.3' stroke-linecap='round'/><circle cx='134.0' cy='64.0' r='1.5' fill='#fff3c9'/><circle cx='120.0' cy='78.0' r='1.5' fill='#fff3c9'/><circle cx='106.0' cy='64.0' r='1.5' fill='#fff3c9'/><circle cx='120.0' cy='50.0' r='1.5' fill='#fff3c9'/><circle cx='120' cy='64' r='3.4' fill='#fff6dc' opacity='.95'/></g></svg>
+  <span class="ny-motto" aria-hidden="true">岁岁平安</span>
+</div><h2 id="mastTitle">记忆心，<br><em>祝您新年快乐！</em></h2><p id="mastSub">你的美好记忆与回忆，由我保存！</p><div class="mast-actions"><button class="btn lime" data-page-shortcut="topics" type="button">浏览记忆库 →</button><button class="btn" data-page-shortcut="search" type="button">探索过往对话</button></div></div>
       </div>
       <div class="stats-grid" id="ovStats"><div class="panel stat"><div class="num">—</div><div class="lbl">记忆统计</div><div class="sub">正在读取数据</div></div></div>
       <div class="overview-grid">

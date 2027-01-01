@@ -102,7 +102,7 @@ if _WAKE_TOOL_DECORATOR is None:
         return lambda f: f
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.9.6"
+_VERSION = "1.9.7"
 _MOBILE_CHAT_CONTROL_PREFIX = "!!__MEMORYCHAT_CONTROL__!!"
 _MOBILE_CHAT_CONTROL_RESP_PREFIX = "!!__MEMORYCHAT_CONTROL_RESP__!!"
 _INJECT_MARK = "<!--private-memory-bridge-->"
@@ -5085,14 +5085,24 @@ class PrivateMemoryBridge(Star):
         return os.path.join(os.path.dirname(hist), "ui_theme.json")
 
     def _read_ui_theme(self):
+        """读取界面主题；按文件 mtime 缓存，避免每次打开 WebUI 都读盘解析 JSON。"""
         try:
             path = self._ui_theme_path()
             if not path:
                 return "newyear"
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                mtime = None
+            cache = getattr(self, "_ui_theme_cache", None)
+            if mtime is not None and cache and cache[0] == mtime:
+                return cache[1]
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             theme = str((data or {}).get("theme", "")).strip().lower()
-            return theme if theme in ("newyear", "pink") else "newyear"
+            theme = theme if theme in ("newyear", "pink") else "newyear"
+            self._ui_theme_cache = (mtime, theme)
+            return theme
         except Exception:
             return "newyear"
 
@@ -5134,6 +5144,8 @@ class PrivateMemoryBridge(Star):
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({"theme": theme}, f, ensure_ascii=False)
             os.replace(tmp, path)
+            # 写盘后作废缓存，下次读取按新 mtime 重建，避免同秒写入读到旧值。
+            self._ui_theme_cache = None
             return {"ok": True, "theme": theme}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
