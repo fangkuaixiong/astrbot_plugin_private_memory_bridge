@@ -1116,20 +1116,70 @@ function galaxyComponents(nodes, edges) {
 // 记忆星图 · 星夜宇宙
 // 视觉借鉴 dsh-xingxi 的三维宝石星群思路：深空底、暖金核心、彩色玻璃珠星点、
 // 三维球状星云与悬停聚焦；数据结构仍完全使用记忆心自己的主题 / 日星 / 真实关联。
-// 新春红金星图调色：朱砂红、鎏金、暖橙与少量翡翠青提亮。
-const GALAXY_GEM_PALETTE = [
-  "#ffd166", "#f6b84a", "#ffe9a8", "#ffb347",
-  "#ff7a59", "#e8503a", "#ffb199",
-  "#d6202d", "#b3121f", "#ff8a8a",
-  "#f06a8a", "#c9365a", "#ffc2cf",
-  "#7fc8a9", "#3d8f73", "#c8e6c0",
-];
-
-const GALAXY_MONTH_COLORS = {
-  1: "#e8503a", 2: "#f06a8a", 3: "#7fc8a9", 4: "#ffb347",
-  5: "#ff7a59", 6: "#d6202d", 7: "#e8503a", 8: "#f06a8a",
-  9: "#ffb347", 10: "#c9365a", 11: "#3d8f73", 12: "#b3121f",
+// 星图配色随主题切换：新春朱霞红金 / 原版心忆手帐深空蓝紫。两套值都固定在 JS 里，
+// 不依赖 CSS，画布换主题时直接重建调色即可，避免出现“界面切回粉白、星图还是红夜”的串色。
+const GALAXY_THEMES = {
+  newyear: {
+    gem: [
+      "#ffd166", "#f6b84a", "#ffe9a8", "#ffb347",
+      "#ff7a59", "#e8503a", "#ffb199",
+      "#d6202d", "#b3121f", "#ff8a8a",
+      "#f06a8a", "#c9365a", "#ffc2cf",
+      "#7fc8a9", "#3d8f73", "#c8e6c0",
+    ],
+    month: {
+      1: "#e8503a", 2: "#f06a8a", 3: "#7fc8a9", 4: "#ffb347",
+      5: "#ff7a59", 6: "#d6202d", 7: "#e8503a", 8: "#f06a8a",
+      9: "#ffb347", 10: "#c9365a", 11: "#3d8f73", 12: "#b3121f",
+    },
+    monthFallback: "#e8503a",
+    core: "#ffe3a2",
+    dust: ["#ffd9a0", "#ff9b7a", "#ffc76b", "#ffe8bf"],
+    bg: ["#3a0b14", "#26070e", "#170409", "#0c0205"],
+    band: ["rgba(255,180,110,0)", "rgba(255,180,110,.03)", "rgba(255,224,170,.07)", "rgba(230,120,90,.03)", "rgba(255,180,110,0)"],
+    clouds: [
+      [0.16, 0.22, 0.48, "rgba(214, 60, 50, .125)", 1.75, 0.55],
+      [0.82, 0.28, 0.40, "rgba(240, 170, 70, .085)", 1.55, 0.52],
+      [0.77, 0.80, 0.46, "rgba(160, 40, 70, .095)", 1.72, 0.50],
+      [0.22, 0.80, 0.40, "rgba(255, 130, 90, .07)", 1.65, 0.48],
+    ],
+    halo: ["rgba(255,240,202,.30)", "rgba(255,205,130,.17)", "rgba(230,120,80,.05)", "rgba(120,20,30,0)"],
+    dayEdge: "rgba(255, 206, 128, .8)",
+  },
+  pink: {
+    gem: [
+      "#74aaff", "#4f8df0", "#9ed2ff", "#42b8ff",
+      "#33d6ba", "#1aa89c", "#8fe8d3",
+      "#a681ff", "#7d5de8", "#cbb2ff",
+      "#ff8a58", "#e85f42", "#ffc36e",
+      "#f265a4", "#d94586", "#ffa8c9",
+      "#b5d64b", "#89a72e", "#dcef91",
+    ],
+    month: {
+      1: "#6da8ff", 2: "#3bcbaa", 3: "#b6d95c", 4: "#ffd166",
+      5: "#ff9466", 6: "#f36788", 7: "#dc74cf", 8: "#a98aff",
+      9: "#7584ff", 10: "#58cbe4", 11: "#2fae9f", 12: "#e06086",
+    },
+    monthFallback: "#52cfe8",
+    core: "#ffe3a2",
+    dust: ["#a9c8ff", "#8fe0dc", "#d8b8ff", "#ffe0ac"],
+    bg: ["#101b34", "#0a1327", "#060b18", "#03050c"],
+    band: ["rgba(96,136,230,0)", "rgba(96,136,230,.025)", "rgba(180,202,255,.07)", "rgba(100,170,210,.025)", "rgba(96,136,230,0)"],
+    clouds: [
+      [0.16, 0.22, 0.48, "rgba(72, 110, 226, .125)", 1.75, 0.55],
+      [0.82, 0.28, 0.40, "rgba(56, 176, 178, .075)", 1.55, 0.52],
+      [0.77, 0.80, 0.46, "rgba(124, 92, 224, .095)", 1.72, 0.50],
+      [0.22, 0.80, 0.40, "rgba(224, 96, 152, .055)", 1.65, 0.48],
+    ],
+    halo: ["rgba(255,240,202,.30)", "rgba(255,215,150,.17)", "rgba(166,142,255,.048)", "rgba(56,98,190,0)"],
+    dayEdge: "rgba(138, 180, 255, .8)",
+  },
 };
+
+function galaxySpec() {
+  const theme = document.documentElement.getAttribute("data-pmb-theme");
+  return GALAXY_THEMES[theme === "pink" ? "pink" : "newyear"];
+}
 
 function galaxyAlpha(hex, alpha) {
   const m = /^#([0-9a-f]{6})$/i.exec(String(hex || ""));
@@ -1146,13 +1196,14 @@ function galaxyHashIndex(text, mod) {
 }
 
 function galaxyStarColor(node) {
-  if (node && node.isCore) return "#ffe3a2";
+  const spec = galaxySpec();
+  if (node && node.isCore) return spec.core;
   if (node && node.kind === "day") {
     const month = Number(String(node.date || "").slice(5, 7));
-    return GALAXY_MONTH_COLORS[month] || "#52cfe8";
+    return spec.month[month] || spec.monthFallback;
   }
   const key = String(node.topic_key || node.id || "");
-  return GALAXY_GEM_PALETTE[galaxyHashIndex(key, GALAXY_GEM_PALETTE.length)];
+  return spec.gem[galaxyHashIndex(key, spec.gem.length)];
 }
 
 const galaxySpriteCache = new Map();
@@ -1302,13 +1353,14 @@ function createGalaxyLayout() {
 
   // 记忆碎星：每颗主题星周围的彩色宝石微粒。没有足够数据时也保证画面是丰盈的星域。
   const microStars = [];
+  const gemPalette = galaxySpec().gem;
   const addMicro = (parent, count, spread, sizeBase) => {
     const p = result.get(parent);
     if (!p) return;
     for (let i = 0; i < count; i++) {
       const dir = galaxySphereVector("micro-" + parent + "-" + i);
       const distance = 0.018 + Math.cbrt(hashFloat("micro-d-" + parent + "-" + i)) * spread;
-      const color = GALAXY_GEM_PALETTE[(galaxyHashIndex(parent + "-" + i, GALAXY_GEM_PALETTE.length) + i * 5 + 3) % GALAXY_GEM_PALETTE.length];
+      const color = gemPalette[(galaxyHashIndex(parent + "-" + i, gemPalette.length) + i * 5 + 3) % gemPalette.length];
       microStars.push({
         x: p.x + dir.x * distance,
         y: p.y + dir.y * distance * 0.98,
@@ -1341,7 +1393,7 @@ function createGalaxyLayout() {
       y: dir.y * radius * 0.98,
       z: dir.z * radius,
       size: 4.4 + hashFloat("ambient-s-" + i) * 5.0,
-      color: GALAXY_GEM_PALETTE[galaxyHashIndex("ambient-c-" + i, GALAXY_GEM_PALETTE.length)],
+      color: gemPalette[galaxyHashIndex("ambient-c-" + i, gemPalette.length)],
       alpha: 0.42 + hashFloat("ambient-a-" + i) * 0.48,
       phase: hashFloat("ambient-p-" + i) * Math.PI * 2,
       parentId: null,
@@ -1379,6 +1431,28 @@ function renderGraph() {
   galaxyState.raf = requestAnimationFrame(drawGalaxy);
 }
 
+// 切换主题时重建星图调色：星体颜色在布局阶段就已写入，必须重建才能整体变色。
+function refreshGalaxyTheme() {
+  if (!graphData || !galaxyState) return;
+  const pageOn = document.getElementById("page-graph")?.classList.contains("on");
+  if (!pageOn) { stopGalaxy(); galaxyState = null; return; }
+  const keep = {
+    quat: galaxyState.quat, zoom: galaxyState.zoom, showEdges: galaxyState.showEdges,
+    timeCutoff: galaxyState.timeCutoff, selectedId: galaxyState.selectedId, hoverId: galaxyState.hoverId,
+  };
+  stopGalaxy();
+  galaxyState = null;
+  renderGraph();
+  if (!galaxyState) return;
+  galaxyState.quat = keep.quat || galaxyState.quat;
+  galaxyState.zoom = keep.zoom || 1;
+  galaxyState.showEdges = keep.showEdges !== false;
+  galaxyState.timeCutoff = keep.timeCutoff ?? 100;
+  galaxyState.selectedId = keep.selectedId || null;
+  galaxyState.hoverId = keep.hoverId || null;
+  galaxyState.needsDraw = true;
+}
+
 function bindGalaxyCanvas(g) {
   const canvas = g.canvas;
   g.particles = Array.from({ length: 300 }, (_, i) => {
@@ -1389,7 +1463,7 @@ function bindGalaxyCanvas(g) {
       alpha: bright ? 0.22 + hashFloat("dust-a-" + i) * 0.22 : 0.04 + Math.pow(hashFloat("dust-a-" + i), 2) * 0.16,
       bright,
       phase: hashFloat("dust-p-" + i) * Math.PI * 2,
-      color: ["#ffd9a0", "#ff9b7a", "#ffc76b", "#ffe8bf"][i % 4],
+      colorIndex: i % 4,
     };
   });
   const pointerPos = (e) => {
@@ -1634,12 +1708,13 @@ function drawGalaxy() {
   const time = now / 1000;
   c.clearRect(0, 0, w, h);
 
-  // 新春朱霞夜空：深酒红底让金色星点像灯笼与烟火一样发光。
+  // 底色随主题：新春为朱霞酒红夜空，心忆手帐回到深空蓝黑穹顶。
+  const spec = galaxySpec();
   const bg = c.createRadialGradient(w * 0.5, h * 0.48, 0, w * 0.5, h * 0.48, Math.max(w, h) * 0.78);
-  bg.addColorStop(0, "#3a0b14");
-  bg.addColorStop(0.38, "#26070e");
-  bg.addColorStop(0.72, "#170409");
-  bg.addColorStop(1, "#0c0205");
+  bg.addColorStop(0, spec.bg[0]);
+  bg.addColorStop(0.38, spec.bg[1]);
+  bg.addColorStop(0.72, spec.bg[2]);
+  bg.addColorStop(1, spec.bg[3]);
   c.fillStyle = bg;
   c.fillRect(0, 0, w, h);
 
@@ -1648,11 +1723,11 @@ function drawGalaxy() {
   c.translate(w / 2, h / 2);
   c.rotate(-0.35);
   const band = c.createLinearGradient(0, -h * 0.30, 0, h * 0.30);
-  band.addColorStop(0, "rgba(255,180,110,0)");
-  band.addColorStop(0.30, "rgba(255,180,110,.03)");
-  band.addColorStop(0.50, "rgba(255,224,170,.07)");
-  band.addColorStop(0.70, "rgba(230,120,90,.03)");
-  band.addColorStop(1, "rgba(255,180,110,0)");
+  band.addColorStop(0, spec.band[0]);
+  band.addColorStop(0.30, spec.band[1]);
+  band.addColorStop(0.50, spec.band[2]);
+  band.addColorStop(0.70, spec.band[3]);
+  band.addColorStop(1, spec.band[4]);
   c.fillStyle = band;
   c.fillRect(-w, -h, w * 2, h * 2);
   c.restore();
@@ -1660,12 +1735,7 @@ function drawGalaxy() {
   // 低对比度星云：蓝 / 青 / 紫 / 玫瑰四团，拉成长椭圆漫反射光带。
   c.save();
   c.globalCompositeOperation = "screen";
-  const clouds = [
-    [0.16, 0.22, 0.48, "rgba(214, 60, 50, .125)", 1.75, 0.55],
-    [0.82, 0.28, 0.40, "rgba(240, 170, 70, .085)", 1.55, 0.52],
-    [0.77, 0.80, 0.46, "rgba(160, 40, 70, .095)", 1.72, 0.50],
-    [0.22, 0.80, 0.40, "rgba(255, 130, 90, .07)", 1.65, 0.48],
-  ];
+  const clouds = spec.clouds;
   clouds.forEach(([u, v, rad, color, sx, sy], i) => {
     const driftX = g.reduced ? 0 : Math.sin(time * 0.035 + i * 1.4) * 6;
     const driftY = g.reduced ? 0 : Math.cos(time * 0.03 + i * 1.1) * 5;
@@ -1693,7 +1763,7 @@ function drawGalaxy() {
     const py = (((p.v + dustY + (g.reduced ? 0 : time * 0.0008)) % 1) + 1) % 1 * h;
     const pulse = g.reduced ? 1 : 0.7 + 0.3 * Math.sin(time * (0.22 + (i % 9) * 0.02) + p.phase);
     c.globalAlpha = p.alpha * pulse;
-    c.fillStyle = p.color;
+    c.fillStyle = spec.dust[p.colorIndex % spec.dust.length];
     if (p.bright) {
       c.beginPath(); c.arc(px, py, p.radius * (0.75 + 0.3 * pulse), 0, Math.PI * 2); c.fill();
     } else {
@@ -1713,10 +1783,10 @@ function drawGalaxy() {
   const corePulse = g.reduced ? 1 : 0.96 + 0.04 * Math.sin(time * 0.55);
   const coreR = Math.max(94, Math.min(w, h) * 0.38) * corePulse * (0.92 + g.zoom * 0.08);
   const halo = c.createRadialGradient(corePoint.x, corePoint.y, 0, corePoint.x, corePoint.y, coreR);
-  halo.addColorStop(0, "rgba(255,240,202,.30)");
-  halo.addColorStop(0.20, "rgba(255,205,130,.17)");
-  halo.addColorStop(0.52, "rgba(230,120,80,.05)");
-  halo.addColorStop(1, "rgba(120,20,30,0)");
+  halo.addColorStop(0, spec.halo[0]);
+  halo.addColorStop(0.20, spec.halo[1]);
+  halo.addColorStop(0.52, spec.halo[2]);
+  halo.addColorStop(1, spec.halo[3]);
   c.save();
   c.globalCompositeOperation = "screen";
   c.fillStyle = halo;
@@ -1752,7 +1822,7 @@ function drawGalaxy() {
         c.save();
         c.setLineDash([2, 5]);
         c.globalAlpha = focusNeighbors ? (focused ? .55 : .04) : .13;
-        c.strokeStyle = "rgba(255, 206, 128, .8)";
+        c.strokeStyle = spec.dayEdge;
         c.lineWidth = focused ? 1.0 : .65;
         c.beginPath(); c.moveTo(a.screen.x, a.screen.y); c.lineTo(b.screen.x, b.screen.y); c.stroke();
         c.restore();
@@ -2435,6 +2505,7 @@ function applyUiTheme(name, persist) {
     }).catch((e) => console.warn("界面主题保存失败：", e));
   }
   syncMastCopy(theme);
+  refreshGalaxyTheme();
   syncThemePicker();
 }
 
