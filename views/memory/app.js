@@ -2366,7 +2366,7 @@ function renderSettings(group) {
       </div></div>`
     : group.id === "coexist"
     ? `<div class="setting-form-section"><div class="setting-switch notice-card notice-info" style="min-height:0;align-items:flex-start;gap:12px">
-        <div class="txt" style="flex:1"><b>心意共存 · 怎么让</b><span style="display:block;margin-top:5px;line-height:1.7">当从绫、MemoryCompanion、记忆日记等插件本轮已把记忆带进请求时，记忆心按这里的档位主动让一步：<b>减量</b>＝主题记忆与关键词历史字数各减半；<b>让位</b>＝本轮跳过这两路，只留上下文快照与明确记住的事实；<b>关闭</b>＝各按各的。只影响本轮注入，记录、整理、WebUI、心意连与自我唤醒照常；卸掉别家后自动恢复全量。检测的是下方标记是否出现在本轮请求里，带「没有检索到记忆」的空包不算。</span></div>
+        <div class="txt" style="flex:1"><b>心意共存 · 怎么让</b><span style="display:block;margin-top:5px;line-height:1.7">当其它记忆插件本轮已把记忆带进请求时，记忆心按这里的档位主动让一步：<b>减量</b>＝主题记忆与关键词历史字数各减半；<b>让位</b>＝本轮跳过这两路，只留上下文快照与明确记住的事实；<b>关闭</b>＝各按各的。只影响本轮注入，记录、整理、WebUI、心意连与自我唤醒照常；卸掉别家后自动恢复全量。检测的是下方标记是否出现在本轮请求里，带「没有检索到记忆」的空包不算。</span></div>
         <span style="font-size:20px;line-height:1" aria-hidden="true">✦</span>
       </div></div>`
     : "";

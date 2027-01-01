@@ -565,9 +565,9 @@ _COEXIST_BUILTIN_MARKERS = (
     "<memory_diary>",
 )
 _COEXIST_MARKER_NAMES = {
-    "<!--congling:memory-->": "从绫",
-    "<memory_companion_context>": "MemoryCompanion",
-    "<memory_diary>": "记忆日记",
+    "<!--congling:memory-->": "记忆插件A",
+    "<memory_companion_context>": "记忆插件B",
+    "<memory_diary>": "记忆插件C",
 }
 # 对方注入了“没找到记忆”的空包时不算命中，避免被空块挤掉自己的注入。
 _COEXIST_EMPTY_HINTS = ("没有检索到足够相关", "记忆内容因预算不足未展开")
@@ -4467,7 +4467,7 @@ class PrivateMemoryBridge(Star):
             if _already_injected(req):
                 return
             # 心意共存：别的记忆插件本轮已带入记忆时，按设置减量或让位（只影响本轮注入）。
-            # 钩子优先级为 -30，排在从绫、记忆日记（0）与 MemoryCompanion（-20）之后，能读到它们的块。
+            # 钩子优先级为 -30，排在常见记忆插件之后，能读到本轮已注入的记忆块。
             coexist_mode = str(self._cfg("coexist_yield_mode", "reduce") or "reduce").strip().lower()
             if coexist_mode not in _COEXIST_MODES:
                 coexist_mode = "reduce"
