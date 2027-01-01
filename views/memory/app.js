@@ -1,4 +1,4 @@
-// 记忆心 v1.9.4 · MEMORY HEART 心忆手帐前端
+// 记忆心 v1.9.6 · MEMORY HEART 心忆手帐前端
 const $ = (id) => document.getElementById(id);
 
 function getBridge() {
@@ -86,22 +86,23 @@ async function applyOwnerSelection(owner) {
 }
 
 const SETTINGS_GROUPS = [
-  { id:"general", title:"基础设置", desc:"插件总开关与推荐配置档位；推荐配置档位始终放在第一项。", icon:"settings", keys:["config_preset","enabled","group_bridge_enabled"] },
-  { id:"history", title:"历史检索", desc:"本地聊天搜索策略、关键词、召回数量和注入预算。", icon:"search", keys:["search_mode","keyword_model_id","keyword_model_timeout","keyword_cache_ttl","custom_keywords","max_entries","max_chars","max_chars_per_entry","min_keyword_len","recent_skip_count"] },
-  { id:"storage", title:"数据管理", desc:"本地聊天数据库、历史导入、缓存与保留上限。", icon:"database", keys:["local_history_enabled","local_history_max","local_cache_ttl","import_text_only","max_conversations","max_cache_chars_per_user"] },
-  { id:"context", title:"上下文管理", desc:"跨重启上下文快照、自适应召回与事实记忆注入。", icon:"layers", keys:["context_snapshot_enabled","context_snapshot_rounds","context_snapshot_chars","adaptive_recall_enabled","near_decay_rate","fact_max_items"] },
-  { id:"memory", title:"长期记忆", desc:"候选采集、记忆读写权限以及冲突处理方式。", icon:"brain", keys:["memory_center_enabled","memory_extract_enabled","memory_organize_enabled","memory_conflict_mode","memory_tools_read_enabled","memory_tools_write_enabled","memory_tool_delete_enabled"] },
-  { id:"fact_evolution", title:"事实演变与有效期", desc:"明确事实更新、有效时间范围、替代关系和历史恢复。", icon:"git-branch", keys:["memory_fact_update_auto"] },
-  { id:"organize", title:"自动整理", desc:"后台候选整理、将长主题拆为独立原子事实与整理模型。", icon:"sparkles", keys:["memory_organize_batch","memory_organize_min_candidates","memory_organize_interval_min","memory_candidates_max","memory_model_id","memory_model_timeout","memory_auto_split_enabled","memory_auto_split_min_chars","memory_auto_split_interval_min"] },
-  { id:"lifecycle", title:"记忆生命周期", desc:"增量原始聊天索引、精确重复事实合并。只合并完全相同的事实，保留来源和版本。", icon:"refresh-cw", keys:["memory_lifecycle_enabled","memory_message_fts_batch"] },
-  { id:"episodic", title:"情景记忆", desc:"跨轮滚动会话摘要。原始聊天仍完整保留，摘要仅作检索线索。", icon:"history", keys:["memory_session_summary_enabled","memory_session_summary_min_messages"] },
-  { id:"injection", title:"记忆注入", desc:"控制每轮召回多少条记忆，以及注入长度与相关度。", icon:"book-open", keys:["memory_inject_enabled","memory_inject_top_k","memory_inject_max_chars","memory_min_score"] },
-  { id:"semantic", title:"语义与关联检索", desc:"可选 Embedding、时间线索、多跳关联、证据排序和原始来源回溯。", icon:"brain", keys:["memory_semantic_enabled","memory_embedding_provider_id","memory_semantic_timeout","memory_semantic_backfill_batch","memory_relation_recall_enabled","memory_relation_limit","memory_relation_max_depth","memory_rerank_enabled","memory_source_context_enabled","memory_source_context_radius","memory_source_context_limit","memory_time_aware_enabled","memory_semantic_candidate_limit","memory_embedding_cache_size"] },
-  { id:"feedback", title:"反馈与评测", desc:"记录命中反馈，支持标记有帮助、不相关或已纠正。检索回归集与性能基准由离线测试运行。", icon:"message-square-heart", keys:["memory_retrieval_feedback_enabled","memory_retrieval_debug"] },
-  { id:"mobile_chat", title:"心意连", desc:"手机端联动、内置直连网关与访问令牌配置。", icon:"smartphone", keys:["mobile_chat_enabled","mobile_chat_token","mobile_chat_sender_name","mobile_chat_timeout","mobile_chat_direct_enabled","mobile_chat_direct_port"] },
-  { id:"mobile_memory", title:"手机端记忆", desc:"按 App 用户名查看、搜索与管理「心意连」保存下来的手机端主题记忆。", icon:"heart", keys:[], kind:"mobile" },
-  { id:"self_wake", title:"自我唤醒", desc:"主动联系目标、唤醒方式、免打扰时段与模型权限。", icon:"message-circle-heart", keys:["self_wake_enabled","self_wake_mode","self_wake_interval_min","self_wake_idle_min","self_wake_force_send","self_wake_words","self_wake_tools_enabled","self_wake_model_id","self_wake_umo","self_wake_quiet_hours","self_wake_max_chars","self_wake_timeout","self_wake_detail"] },
-  { id:"experimental", title:"实验功能与诊断", desc:"实验功能默认关闭；开启总开关后才能使用 Single-Flight。", icon:"flask-conical", keys:["experimental_enabled","singleflight_enabled","singleflight_timeout","singleflight_pending_max","debug_logging"] },
+  { id:"general", title:"基础设置", desc:"开启插件，并选择适合自己的记忆档位。", icon:"settings", keys:["config_preset","enabled","group_bridge_enabled"] },
+  { id:"history", title:"历史检索", desc:"设置机器人怎样从以前的聊天里找内容。", icon:"search", keys:["search_mode","keyword_model_id","keyword_model_timeout","keyword_cache_ttl","custom_keywords","max_entries","max_chars","max_chars_per_entry","min_keyword_len","recent_skip_count"] },
+  { id:"storage", title:"数据管理", desc:"管理聊天记录、历史导入和保存数量。", icon:"database", keys:["local_history_enabled","local_history_max","local_cache_ttl","import_text_only","max_conversations","max_cache_chars_per_user"] },
+  { id:"context", title:"上下文管理", desc:"设置最近聊天内容怎样接续到新一轮对话。", icon:"layers", keys:["context_snapshot_enabled","context_snapshot_rounds","context_snapshot_chars","adaptive_recall_enabled","near_decay_rate","fact_max_items"] },
+  { id:"memory", title:"长期记忆", desc:"设置记忆提取、读写和删除权限。", icon:"brain", keys:["memory_center_enabled","memory_extract_enabled","memory_organize_enabled","memory_conflict_mode","memory_tools_read_enabled","memory_tools_write_enabled","memory_tool_delete_enabled"] },
+  { id:"theme", title:"心意主题", desc:"切换新春红金与原版心忆手帐主题，立即生效。", icon:"palette", keys:[], kind:"theme" },
+  { id:"fact_evolution", title:"事实演变与有效期", desc:"设置新事实怎样更新旧事实，也可以恢复旧版本。", icon:"git-branch", keys:["memory_fact_update_auto"] },
+  { id:"organize", title:"自动整理", desc:"把聊天整理成记忆；也可拆分过长的主题。", icon:"sparkles", keys:["memory_organize_batch","memory_organize_min_candidates","memory_organize_interval_min","memory_candidates_max","memory_model_id","memory_model_timeout","memory_auto_split_enabled","memory_auto_split_min_chars","memory_auto_split_interval_min"] },
+  { id:"lifecycle", title:"记忆生命周期", desc:"更新搜索索引，合并完全相同的重复记忆。", icon:"refresh-cw", keys:["memory_lifecycle_enabled","memory_message_fts_batch"] },
+  { id:"episodic", title:"情景记忆", desc:"按会话生成摘要，帮你找回以前聊过的内容。", icon:"history", keys:["memory_session_summary_enabled","memory_session_summary_min_messages"] },
+  { id:"injection", title:"记忆注入", desc:"设置回答时带入多少条记忆、带入多长。", icon:"book-open", keys:["memory_inject_enabled","memory_inject_top_k","memory_inject_max_chars","memory_min_score"] },
+  { id:"semantic", title:"语义与关联检索", desc:"按内容意思、时间和关联关系查找记忆。", icon:"brain", keys:["memory_semantic_enabled","memory_embedding_provider_id","memory_semantic_timeout","memory_semantic_backfill_batch","memory_relation_recall_enabled","memory_relation_limit","memory_relation_max_depth","memory_rerank_enabled","memory_source_context_enabled","memory_source_context_radius","memory_source_context_limit","memory_time_aware_enabled","memory_semantic_candidate_limit","memory_embedding_cache_size"] },
+  { id:"self_wake", title:"自我唤醒", desc:"设置机器人什么时候、通过什么方式主动联系你。", icon:"message-circle-heart", keys:["self_wake_enabled","self_wake_mode","self_wake_interval_min","self_wake_idle_min","self_wake_force_send","self_wake_words","self_wake_tools_enabled","self_wake_model_id","self_wake_umo","self_wake_quiet_hours","self_wake_max_chars","self_wake_timeout","self_wake_detail"] },
+  { id:"mobile_chat", title:"心意连", desc:"设置手机 App 如何连接 AstrBot。", icon:"smartphone", keys:["mobile_chat_enabled","mobile_chat_token","mobile_chat_sender_name","mobile_chat_timeout","mobile_chat_direct_enabled","mobile_chat_direct_port"] },
+  { id:"mobile_memory", title:"手机端记忆", desc:"查看和管理手机 App 保存的记忆。", icon:"heart", keys:[], kind:"mobile" },
+  { id:"feedback", title:"反馈与评测", desc:"给检索结果做评价，看看哪些记忆找得准不准。", icon:"message-square-heart", keys:["memory_retrieval_feedback_enabled","memory_retrieval_debug"] },
+  { id:"experimental", title:"实验功能与诊断", desc:"用于排查问题和测试功能，平时建议保持关闭。", icon:"flask-conical", keys:["experimental_enabled","singleflight_enabled","singleflight_timeout","singleflight_pending_max","debug_logging"] },
 ];
 
 function esc(s) {
@@ -177,6 +178,8 @@ async function apiPost(path, body) {
 async function init() {
   bridge = await waitBridge();
   if (!bridge) { setMsg($("globalMsg"), "无法连接插件页面桥接，请从 AstrBot WebUI 插件页进入。", false); return; }
+  try { await bridge.ready(); } catch (e) {}
+  await loadUiThemeFromServer();
   bindEvents();
   await loadOwners();
   await reloadPage();
@@ -1113,19 +1116,19 @@ function galaxyComponents(nodes, edges) {
 // 记忆星图 · 星夜宇宙
 // 视觉借鉴 dsh-xingxi 的三维宝石星群思路：深空底、暖金核心、彩色玻璃珠星点、
 // 三维球状星云与悬停聚焦；数据结构仍完全使用记忆心自己的主题 / 日星 / 真实关联。
+// 新春红金星图调色：朱砂红、鎏金、暖橙与少量翡翠青提亮。
 const GALAXY_GEM_PALETTE = [
-  "#74aaff", "#4f8df0", "#9ed2ff", "#42b8ff",
-  "#33d6ba", "#1aa89c", "#8fe8d3",
-  "#a681ff", "#7d5de8", "#cbb2ff",
-  "#ff8a58", "#e85f42", "#ffc36e",
-  "#f265a4", "#d94586", "#ffa8c9",
-  "#b5d64b", "#89a72e", "#dcef91",
+  "#ffd166", "#f6b84a", "#ffe9a8", "#ffb347",
+  "#ff7a59", "#e8503a", "#ffb199",
+  "#d6202d", "#b3121f", "#ff8a8a",
+  "#f06a8a", "#c9365a", "#ffc2cf",
+  "#7fc8a9", "#3d8f73", "#c8e6c0",
 ];
 
 const GALAXY_MONTH_COLORS = {
-  1: "#6da8ff", 2: "#3bcbaa", 3: "#b6d95c", 4: "#ffd166",
-  5: "#ff9466", 6: "#f36788", 7: "#dc74cf", 8: "#a98aff",
-  9: "#7584ff", 10: "#58cbe4", 11: "#2fae9f", 12: "#e06086",
+  1: "#e8503a", 2: "#f06a8a", 3: "#7fc8a9", 4: "#ffb347",
+  5: "#ff7a59", 6: "#d6202d", 7: "#e8503a", 8: "#f06a8a",
+  9: "#ffb347", 10: "#c9365a", 11: "#3d8f73", 12: "#b3121f",
 };
 
 function galaxyAlpha(hex, alpha) {
@@ -1386,7 +1389,7 @@ function bindGalaxyCanvas(g) {
       alpha: bright ? 0.22 + hashFloat("dust-a-" + i) * 0.22 : 0.04 + Math.pow(hashFloat("dust-a-" + i), 2) * 0.16,
       bright,
       phase: hashFloat("dust-p-" + i) * Math.PI * 2,
-      color: ["#a9c8ff", "#8fe0dc", "#d8b8ff", "#ffe0ac"][i % 4],
+      color: ["#ffd9a0", "#ff9b7a", "#ffc76b", "#ffe8bf"][i % 4],
     };
   });
   const pointerPos = (e) => {
@@ -1625,12 +1628,12 @@ function drawGalaxy() {
   const time = now / 1000;
   c.clearRect(0, 0, w, h);
 
-  // 深夜蓝黑底：像一块安静的天文馆穹顶，让宝石色星点自己发光。
+  // 新春朱霞夜空：深酒红底让金色星点像灯笼与烟火一样发光。
   const bg = c.createRadialGradient(w * 0.5, h * 0.48, 0, w * 0.5, h * 0.48, Math.max(w, h) * 0.78);
-  bg.addColorStop(0, "#101b34");
-  bg.addColorStop(0.38, "#0a1327");
-  bg.addColorStop(0.72, "#060b18");
-  bg.addColorStop(1, "#03050c");
+  bg.addColorStop(0, "#3a0b14");
+  bg.addColorStop(0.38, "#26070e");
+  bg.addColorStop(0.72, "#170409");
+  bg.addColorStop(1, "#0c0205");
   c.fillStyle = bg;
   c.fillRect(0, 0, w, h);
 
@@ -1639,11 +1642,11 @@ function drawGalaxy() {
   c.translate(w / 2, h / 2);
   c.rotate(-0.35);
   const band = c.createLinearGradient(0, -h * 0.30, 0, h * 0.30);
-  band.addColorStop(0, "rgba(96,136,230,0)");
-  band.addColorStop(0.30, "rgba(96,136,230,.025)");
-  band.addColorStop(0.50, "rgba(180,202,255,.07)");
-  band.addColorStop(0.70, "rgba(100,170,210,.025)");
-  band.addColorStop(1, "rgba(96,136,230,0)");
+  band.addColorStop(0, "rgba(255,180,110,0)");
+  band.addColorStop(0.30, "rgba(255,180,110,.03)");
+  band.addColorStop(0.50, "rgba(255,224,170,.07)");
+  band.addColorStop(0.70, "rgba(230,120,90,.03)");
+  band.addColorStop(1, "rgba(255,180,110,0)");
   c.fillStyle = band;
   c.fillRect(-w, -h, w * 2, h * 2);
   c.restore();
@@ -1652,10 +1655,10 @@ function drawGalaxy() {
   c.save();
   c.globalCompositeOperation = "screen";
   const clouds = [
-    [0.16, 0.22, 0.48, "rgba(72, 110, 226, .125)", 1.75, 0.55],
-    [0.82, 0.28, 0.40, "rgba(56, 176, 178, .075)", 1.55, 0.52],
-    [0.77, 0.80, 0.46, "rgba(124, 92, 224, .095)", 1.72, 0.50],
-    [0.22, 0.80, 0.40, "rgba(224, 96, 152, .055)", 1.65, 0.48],
+    [0.16, 0.22, 0.48, "rgba(214, 60, 50, .125)", 1.75, 0.55],
+    [0.82, 0.28, 0.40, "rgba(240, 170, 70, .085)", 1.55, 0.52],
+    [0.77, 0.80, 0.46, "rgba(160, 40, 70, .095)", 1.72, 0.50],
+    [0.22, 0.80, 0.40, "rgba(255, 130, 90, .07)", 1.65, 0.48],
   ];
   clouds.forEach(([u, v, rad, color, sx, sy], i) => {
     const driftX = g.reduced ? 0 : Math.sin(time * 0.035 + i * 1.4) * 6;
@@ -1705,9 +1708,9 @@ function drawGalaxy() {
   const coreR = Math.max(94, Math.min(w, h) * 0.38) * corePulse * (0.92 + g.zoom * 0.08);
   const halo = c.createRadialGradient(corePoint.x, corePoint.y, 0, corePoint.x, corePoint.y, coreR);
   halo.addColorStop(0, "rgba(255,240,202,.30)");
-  halo.addColorStop(0.20, "rgba(255,215,150,.17)");
-  halo.addColorStop(0.52, "rgba(166,142,255,.048)");
-  halo.addColorStop(1, "rgba(56,98,190,0)");
+  halo.addColorStop(0.20, "rgba(255,205,130,.17)");
+  halo.addColorStop(0.52, "rgba(230,120,80,.05)");
+  halo.addColorStop(1, "rgba(120,20,30,0)");
   c.save();
   c.globalCompositeOperation = "screen";
   c.fillStyle = halo;
@@ -1743,7 +1746,7 @@ function drawGalaxy() {
         c.save();
         c.setLineDash([2, 5]);
         c.globalAlpha = focusNeighbors ? (focused ? .55 : .04) : .13;
-        c.strokeStyle = "rgba(138, 180, 255, .8)";
+        c.strokeStyle = "rgba(255, 206, 128, .8)";
         c.lineWidth = focused ? 1.0 : .65;
         c.beginPath(); c.moveTo(a.screen.x, a.screen.y); c.lineTo(b.screen.x, b.screen.y); c.stroke();
         c.restore();
@@ -2151,14 +2154,19 @@ function renderSettingsHome() {
   $("settingsForm").style.display = "";
   $("settingsSavebar").style.display = "";
   $("settingsMobilePanel").style.display = "none";
+  if ($("themePanel")) $("themePanel").style.display = "none";
   const countEl = $("settingsCount");
   if (countEl) countEl.textContent = `${SETTINGS_GROUPS.length} 个配置与记忆分区`;
-  $("settingsCategories").innerHTML = SETTINGS_GROUPS.map((g, index) => `
-    <button type="button" class="setting-category${g.kind === "mobile" ? " setting-category-mobile" : ""}" data-setting-cat="${esc(g.id)}">
+  $("settingsCategories").innerHTML = SETTINGS_GROUPS.map((g, index) => {
+    const kindClass = g.kind === "mobile" ? " setting-category-mobile" : (g.kind === "theme" ? " setting-category-theme" : "");
+    const metaText = g.kind === "mobile" ? "记忆管理入口" : (g.kind === "theme" ? "外观主题入口" : g.keys.length + " 项配置");
+    return `
+    <button type="button" class="setting-category${kindClass}" data-setting-cat="${esc(g.id)}">
       <span class="setting-cat-icon" aria-hidden="true">${settingIcon(g.icon)}</span>
-      <span class="setting-cat-text"><b>${esc(g.title)}</b><small>${esc(g.desc)}</small><span class="setting-cat-count">${g.kind === "mobile" ? "记忆管理入口" : g.keys.length + " 项配置"} · ${String(index + 1).padStart(2,"0")}</span></span>
+      <span class="setting-cat-text"><b>${esc(g.title)}</b><small>${esc(g.desc)}</small><span class="setting-cat-count">${metaText} · ${String(index + 1).padStart(2,"0")}</span></span>
       <span class="setting-cat-arrow" aria-hidden="true">↗</span>
-    </button>`).join("");
+    </button>`;
+  }).join("");
   $("settingsCategories").querySelectorAll("[data-setting-cat]").forEach((btn) => {
     btn.addEventListener("click", () => openSettingsCategory(btn.dataset.settingCat));
   });
@@ -2168,7 +2176,7 @@ function renderSettingsHome() {
 function settingIcon(name) {
   const icons = {
     settings:"⚙", "message-circle-heart":"♡", search:"⌕", database:"▤",
-    layers:"▱", brain:"✧", sparkles:"✦", "book-open":"▤", "flask-conical":"⚗", heart:"♡"
+    layers:"▱", brain:"✧", sparkles:"✦", "book-open":"▤", "flask-conical":"⚗", heart:"♡", palette:"◐"
   };
   return icons[name] || "✦";
 }
@@ -2183,11 +2191,18 @@ function openSettingsCategory(id) {
   $("settingsCategoryDesc").textContent = group.desc;
   setMsg($("settingsMsg"), "", true);
   const isMobile = group.kind === "mobile";
-  $("settingsForm").style.display = isMobile ? "none" : "";
+  const isTheme = group.kind === "theme";
+  $("settingsForm").style.display = (isMobile || isTheme) ? "none" : "";
   $("settingsMobilePanel").style.display = isMobile ? "block" : "none";
-  $("settingsSavebar").style.display = isMobile ? "none" : "";
+  if ($("themePanel")) $("themePanel").style.display = isTheme ? "block" : "none";
+  $("settingsSavebar").style.display = (isMobile || isTheme) ? "none" : "";
   if (isMobile) {
     loadMobilePage();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    return;
+  }
+  if (isTheme) {
+    syncThemePicker();
     window.scrollTo({ top: 0, behavior: "smooth" });
     return;
   }
@@ -2349,5 +2364,64 @@ function setupStickyTopbar() {
   window.addEventListener("resize", schedule, { passive: true });
 }
 
+// ---------------- 心意主题（本地保存，不改插件配置） ----------------
+const UI_THEMES = {
+  newyear: { label: "新春红金", color: "#8e0d1b" },
+  pink: { label: "心忆手帐", color: "#fff6fb" },
+};
+const THEME_STORAGE_KEY = "pmb_ui_theme";
+
+function normalizeUiTheme(name) {
+  return name === "pink" ? "pink" : "newyear";
+}
+
+function currentUiTheme() {
+  return normalizeUiTheme(document.documentElement.getAttribute("data-pmb-theme"));
+}
+
+function syncThemePicker() {
+  const theme = currentUiTheme();
+  document.querySelectorAll("[data-theme-option]").forEach((btn) => {
+    const on = btn.dataset.themeOption === theme;
+    btn.classList.toggle("on", on);
+    btn.setAttribute("aria-checked", String(on));
+  });
+  const cur = $("themeCurrent");
+  if (cur) cur.textContent = `当前：${UI_THEMES[theme].label}`;
+}
+
+function applyUiTheme(name, persist) {
+  const theme = normalizeUiTheme(name);
+  document.documentElement.setAttribute("data-pmb-theme", theme);
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute("content", UI_THEMES[theme].color);
+  try { localStorage.setItem(THEME_STORAGE_KEY, theme); } catch (e) {}
+  if (persist !== false) {
+    apiPost("ui_theme", { theme }).then((d) => {
+      if (!d || !d.ok) console.warn("界面主题保存失败：", d && d.error);
+    }).catch((e) => console.warn("界面主题保存失败：", e));
+  }
+  syncThemePicker();
+}
+
+async function loadUiThemeFromServer() {
+  if (!bridge) return;
+  try {
+    const d = await bridge.apiGet("ui_theme");
+    if (d && d.ok && (d.theme === "newyear" || d.theme === "pink")) {
+      applyUiTheme(d.theme, false);
+    }
+  } catch (e) {}
+}
+
+function initThemePicker() {
+  const buttons = document.querySelectorAll("[data-theme-option]");
+  buttons.forEach((btn) => {
+    btn.addEventListener("click", () => applyUiTheme(btn.dataset.themeOption, true));
+  });
+  syncThemePicker();
+}
+
 setupStickyTopbar();
+initThemePicker();
 init();

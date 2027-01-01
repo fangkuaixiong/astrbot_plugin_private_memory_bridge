@@ -452,6 +452,19 @@ function bind() {
   if (clearBtn2) clearBtn2.addEventListener("click", (e) => doClearHistory(e.target, $("clearMsg")));
 }
 
+
+async function loadUiThemeFromServer(bridge) {
+  try {
+    const d = await bridge.apiGet("ui_theme");
+    if (!d || !d.ok) return;
+    const theme = d.theme === "pink" ? "pink" : "newyear";
+    document.documentElement.setAttribute("data-pmb-theme", theme);
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content", theme === "pink" ? "#fff6fb" : "#8e0d1b");
+    try { localStorage.setItem("pmb_ui_theme", theme); } catch (e) {}
+  } catch (e) {}
+}
+
 (async function init() {
   const bridge = await waitBridge();
   if (!bridge) {
@@ -460,6 +473,7 @@ function bind() {
     return;
   }
   try { await bridge.ready(); } catch (e) {}
+  await loadUiThemeFromServer(bridge);
   bind();
   await Promise.all([loadHistory(), loadConfig(), loadWakeStatus()]);
 })();

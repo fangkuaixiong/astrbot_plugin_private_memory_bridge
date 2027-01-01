@@ -102,7 +102,7 @@ if _WAKE_TOOL_DECORATOR is None:
         return lambda f: f
 
 _PLUGIN_NAME = "astrbot_plugin_private_memory_bridge"
-_VERSION = "1.9.4"
+_VERSION = "1.9.6"
 _MOBILE_CHAT_CONTROL_PREFIX = "!!__MEMORYCHAT_CONTROL__!!"
 _MOBILE_CHAT_CONTROL_RESP_PREFIX = "!!__MEMORYCHAT_CONTROL_RESP__!!"
 _INJECT_MARK = "<!--private-memory-bridge-->"
@@ -918,6 +918,12 @@ class PrivateMemoryBridge(Star):
                 )
                 context.register_web_api(
                     f"/{_PLUGIN_NAME}/config", self.api_set_config, ["POST"], "写配置"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/ui_theme", self.api_ui_theme_get, ["GET"], "读取界面主题"
+                )
+                context.register_web_api(
+                    f"/{_PLUGIN_NAME}/ui_theme", self.api_ui_theme_set, ["POST"], "保存界面主题"
                 )
                 context.register_web_api(
                     f"/{_PLUGIN_NAME}/refresh", self.api_refresh, ["POST"], "手动刷新"
@@ -5068,6 +5074,67 @@ class PrivateMemoryBridge(Star):
                         "cleared": result["cleared"], "files": result["files"]}
             return {"ok": True, "cleared": result["cleared"], "files": result["files"],
                     "message": f"已清空插件聊天记录 {result['cleared']} 条（未改动 AstrBot 会话数据）"}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def _ui_theme_path(self):
+        """界面主题偏好文件：放在插件数据目录，不改写宿主配置。"""
+        hist = self._local_base_dir()
+        if not hist:
+            return None
+        return os.path.join(os.path.dirname(hist), "ui_theme.json")
+
+    def _read_ui_theme(self):
+        try:
+            path = self._ui_theme_path()
+            if not path:
+                return "newyear"
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            theme = str((data or {}).get("theme", "")).strip().lower()
+            return theme if theme in ("newyear", "pink") else "newyear"
+        except Exception:
+            return "newyear"
+
+    async def api_ui_theme_get(self):
+        """读取当前选择的界面主题。"""
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            return {"ok": True, "theme": self._read_ui_theme()}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def api_ui_theme_set(self, payload=None):
+        """保存界面主题到插件数据目录。"""
+        try:
+            if not self._dashboard_authenticated():
+                return {"ok": False, "error": "需要登录 AstrBot WebUI 后访问"}
+            body = payload or {}
+            if _web_request is not None:
+                try:
+                    body = await _web_request.json(default={})
+                except Exception:
+                    try:
+                        body = await _web_request.get_json(silent=True) or {}
+                    except Exception:
+                        pass
+            if isinstance(body, str):
+                body = json.loads(body)
+            if not isinstance(body, dict):
+                return {"ok": False, "error": "请求参数格式错误"}
+            theme = str(body.get("theme", "")).strip().lower()
+            if theme not in ("newyear", "pink"):
+                return {"ok": False, "error": "未知主题"}
+            path = self._ui_theme_path()
+            if not path:
+                return {"ok": False, "error": "插件数据目录不可用"}
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"theme": theme}, f, ensure_ascii=False)
+            os.replace(tmp, path)
+            return {"ok": True, "theme": theme}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 

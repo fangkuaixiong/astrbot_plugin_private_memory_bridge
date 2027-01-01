@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#fff6fb"><title>记忆心 · 回忆心</title>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#8e0d1b"><script>(function(){var t="newyear";try{if(localStorage.getItem("pmb_ui_theme")==="pink")t="pink";}catch(e){}document.documentElement.setAttribute("data-pmb-theme",t);var m=document.querySelector('meta[name="theme-color"]');if(m)m.setAttribute("content",t==="pink"?"#fff6fb":"#8e0d1b");})();</script><title>记忆心 · 回忆心</title>
 <style>
  :root{color-scheme:light;--paper:#fff6fb;--surface:#fffefe;--ink:#2b1d2b;--muted:#89788a;--line:#eedde9;--blue:#d45ba8;--lime:#f6b8dc;--green:#8b5279;--red:#b94d78;--amber:#ad718d;--shadow:0 18px 50px rgba(61,31,54,.10);--font:Inter,"Segoe UI","Microsoft YaHei",sans-serif}
 *{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 88% 0,rgba(241, 193, 211, .2),transparent 26rem),var(--paper);color:var(--ink);font:14px/1.55 var(--font)}button,input,select,textarea{font:inherit}button{cursor:pointer}button:disabled{opacity:.5;cursor:not-allowed}.shell{max-width:1540px;margin:auto;padding:0 34px 48px}.top{height:76px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:16px}.identity{display:flex;align-items:center;gap:12px}.mark{width:42px;height:42px;border-radius:14px;background:var(--ink);color:var(--lime);display:grid;place-items:center;font-size:19px;font-weight:900}.identity b{font-size:16px;letter-spacing:-.04em}.identity small{display:block;color:var(--muted);font-size:9px;letter-spacing:.18em;font-weight:850;margin-top:3px}.top-note{font-size:10px;letter-spacing:.14em;color:var(--muted);font-weight:850}.intro{display:flex;justify-content:space-between;align-items:flex-end;gap:18px;padding:31px 0 24px}.kicker{font-size:10px;color:var(--blue);font-weight:900;letter-spacing:.19em}.intro h1{font-size:clamp(28px,3vw,40px);line-height:1.08;letter-spacing:-.06em;margin:9px 0 7px}.intro p{font-size:12px;color:var(--muted);margin:0}.intro-stamp{min-width:140px;background:var(--lime);border-radius:15px;padding:13px 16px;font-size:10px;font-weight:900;letter-spacing:.1em;text-align:center}.tabs{display:flex;gap:6px;border-bottom:1px solid var(--line);margin-bottom:18px;overflow:auto}.tab{border:0;background:transparent;padding:12px 15px;color:var(--muted);font-weight:800;font-size:12px;white-space:nowrap;border-bottom:3px solid transparent}.tab:hover{color:var(--ink)}.tab.on{color:var(--blue);border-color:var(--blue)}.panel{display:none}.panel.on{display:block;animation:rise .24s ease both}@keyframes rise{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}.panel-head{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:0 0 14px}.panel-head h2{font-size:19px;letter-spacing:-.04em;margin:0}.panel-head p{font-size:11px;color:var(--muted);margin:5px 0 0}.actions{display:flex;gap:8px;flex-wrap:wrap}.btn{border:1px solid var(--line);background:var(--surface);border-radius:10px;padding:9px 13px;font-size:11px;font-weight:800;color:var(--ink);transition:.16s}.btn:hover{border-color:var(--blue);color:var(--blue);transform:translateY(-1px)}.btn.primary{background:var(--blue);border-color:var(--blue);color:#fff}.btn.dark{background:var(--ink);border-color:var(--ink);color:white}.btn.danger{color:var(--red);border-color:#e52870}.msg{font-size:11px;color:var(--muted);margin:8px 0}.msg:empty{display:none}.msg.err{color:var(--red);background:#f35b95;padding:9px 12px;border-radius:9px}.msg.ok:not(:empty){color:var(--green)}.history-grid{display:grid;grid-template-columns:1fr 310px;gap:14px;align-items:start}.box{min-width:0;background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:18px;box-shadow:0 4px 18px rgba(55, 35, 50, .025)}.box-title{font-size:13px;font-weight:900;margin:0 0 13px}.conv-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:11px}.card{position:relative;min-width:0;padding:16px;border:1px solid var(--line);background:#fff;border-radius:14px;transition:.16s}.card:hover{border-color:#f0a4f5;box-shadow:0 12px 28px rgba(50, 32, 46, .06)}.conv-count{display:inline-flex;padding:3px 8px;border-radius:30px;background:#ffffff;color:var(--blue);font-size:10px;font-weight:900;float:right}.conv-title{font-size:14px;font-weight:850;letter-spacing:-.02em;margin:4px 0 5px}.conv-id{font-size:10px;color:var(--muted);overflow-wrap:anywhere;margin-bottom:12px}.btn-import{border:0;border-radius:9px;background:var(--ink);color:white;padding:8px 11px;font-size:10px;font-weight:800}.btn-import:hover{background:var(--blue)}.toggle{display:inline-block;margin-left:9px;color:var(--blue);font-size:10px;font-weight:800;cursor:pointer}.lines{display:none;margin-top:13px;max-height:280px;overflow:auto;padding:10px;background:#780833;border-radius:9px}.lines.open{display:block}.line{font-size:11px;line-height:1.65;padding:7px 0;border-bottom:1px solid #4e0722;overflow-wrap:anywhere}.line:last-child{border:0}.preset-layout{display:grid;grid-template-columns:280px minmax(0,1fr);gap:14px}.preset-box{padding:17px}.preset-box h3{font-size:13px;margin:0 0 6px}.preset-box p{font-size:10px;color:var(--muted);margin:0 0 13px}.preset-list{display:grid;gap:7px}.preset-btn{border:1px solid var(--line);background:#fff;border-radius:12px;padding:11px;text-align:left;font-size:11px;font-weight:800;color:var(--ink)}.preset-btn small{display:block;font-size:9px;color:var(--muted);font-weight:500;margin-top:4px;line-height:1.5}.preset-btn.on{border-color:#ffffff;background:#ffffff;color:var(--blue)}.field-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:13px}.field{display:grid;gap:6px;align-content:start;padding:13px;border:1px solid var(--line);border-radius:12px;background:#fff}.field label{font-size:11px;font-weight:850}.field input,.field select,.field textarea{width:100%;border:1px solid var(--line);border-radius:9px;padding:9px 10px;background:#a00a44;color:var(--ink);outline:none;font-size:11px}.field textarea{min-height:78px;resize:vertical}.field input:focus,.field select:focus,.field textarea:focus{border-color:var(--blue);box-shadow:0 0 0 3px #e2abe51a}.field-hint{font-size:9px;color:var(--muted);line-height:1.55}.switch-field{grid-template-columns:1fr auto;align-items:center}.switch-field .field-hint{grid-column:1/-1}.switch-control{display:flex;align-items:center;gap:8px}.switch-control input{appearance:none;width:36px;height:21px;padding:0;border:0;background:#27061e;border-radius:30px;position:relative}.switch-control input:after{content:"";position:absolute;width:15px;height:15px;background:#fff;border-radius:50%;top:3px;left:3px;transition:.18s}.switch-control input:checked{background:var(--blue)}.switch-control input:checked:after{left:18px}.switch-state{font-size:10px;color:var(--muted);font-weight:800}.wake-layout{display:grid;grid-template-columns:260px minmax(0,1fr);gap:14px}.wake-controls{background:var(--ink);color:white;border-radius:18px;padding:20px;min-height:210px}.wake-controls .kicker{color:var(--lime)}.wake-controls h2{font-size:21px;letter-spacing:-.04em;margin:10px 0 8px}.wake-controls p{font-size:11px;color:#1c0516;line-height:1.7}.wake-controls .btn{width:100%;margin-top:8px}.wake-info{padding:19px}.wake-info .line{display:flex;gap:15px;align-items:flex-start}.wake-info .line b{min-width:110px;color:#1b0c17}.confirm-modal{display:none;position:fixed;inset:0;z-index:50;background:#49394480;backdrop-filter:blur(5px);place-items:center;padding:16px}.confirm-modal.open{display:grid}.confirm-card{background:var(--surface);border-radius:18px;padding:22px;width:min(420px,100%);box-shadow:var(--shadow)}.confirm-card h3{margin:0 0 7px;font-size:17px}.confirm-card p{font-size:11px;color:var(--muted)}.confirm-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}.footnote{font-size:10px;color:#12050f;margin-top:24px;border-top:1px solid var(--line);padding-top:12px}
@@ -178,9 +178,173 @@ body:before{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;opa
     @media(max-width:620px){.shell{--shell-x:13px}}
 
 </style>
+<style id="theme-newyear-style">
+/* ═══════════════════════════════════════════════════════════════
+   v1.9.6 新春红金 · 回忆心同款主题（默认）
+   仅作用于 html[data-pmb-theme="newyear"]，原「心忆手帐」粉白主题保持不动。
+   ═══════════════════════════════════════════════════════════════ */
+html[data-pmb-theme="newyear"]{
+  color-scheme:light;
+  --paper:#fff7ea;--surface:rgba(255,252,244,.96);--ink:#47201f;--muted:#8c6a5c;
+  --line:rgba(214,160,96,.42);--blue:#c8102e;--lime:#f6cf78;--green:#2c7a5b;
+  --red:#b3121f;--amber:#b47714;--shadow:0 20px 52px rgba(124,32,30,.15);
+}
+html[data-pmb-theme="newyear"]{
+  background:#fff7ea;
+  background-image:
+    radial-gradient(circle at 7% -8%,rgba(214,45,45,.18),0,transparent 30rem),
+    radial-gradient(circle at 97% 0%,rgba(240,176,72,.28),0,transparent 27rem),
+    radial-gradient(circle at 48% 110%,rgba(230,135,85,.16),0,transparent 34rem),
+    linear-gradient(180deg,#fffbf3 0%,#fff3e2 52%,#fbead4 100%);
+  background-attachment:fixed;
+}
+html[data-pmb-theme="newyear"] body{color:var(--ink);background:transparent;color-scheme:light}
+html[data-pmb-theme="newyear"] body:before{
+  content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;opacity:.55;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='260' height='260' viewBox='0 0 260 260'%3E%3Cg fill='none' stroke='%23cf3a3a' stroke-width='1.5' opacity='.42'%3E%3Cg transform='translate(46 48)'%3E%3Ccircle cx='0' cy='-10' r='6'/%3E%3Ccircle cx='9.5' cy='-3.1' r='6'/%3E%3Ccircle cx='5.9' cy='8.1' r='6'/%3E%3Ccircle cx='-5.9' cy='8.1' r='6'/%3E%3Ccircle cx='-9.5' cy='-3.1' r='6'/%3E%3C/g%3E%3Cpath d='M200 150c-2-9 4-15 12-13 7 2 9 10 4 15-3 3-8 3-11 0'/%3E%3C/g%3E%3Cg fill='none' stroke='%23c28a32' stroke-width='1.4' opacity='.5'%3E%3Cg transform='translate(174 54)'%3E%3Ccircle cx='0' cy='-8' r='5'/%3E%3Ccircle cx='7.6' cy='-2.5' r='5'/%3E%3Ccircle cx='4.7' cy='6.5' r='5'/%3E%3Ccircle cx='-4.7' cy='6.5' r='5'/%3E%3Ccircle cx='-7.6' cy='-2.5' r='5'/%3E%3Ccircle cx='0' cy='0' r='2' fill='%23c28a32' stroke='none'/%3E%3C/g%3E%3Ccircle cx='214' cy='112' r='9'/%3E%3Crect x='-3.5' y='-3.5' width='7' height='7' transform='translate(214 112)'/%3E%3Cpath d='M44 158c0-8 6-14 14-14 6 0 11 4 12 10 7 0 12 5 12 12H48'/%3E%3C/g%3E%3Cg fill='%23d9a441' opacity='.55'%3E%3Ccircle cx='118' cy='184' r='1.8'/%3E%3Ccircle cx='232' cy='218' r='1.6'/%3E%3Ccircle cx='130' cy='96' r='1.4'/%3E%3C/g%3E%3C/svg%3E");
+  background-size:260px 260px;
+}
+html[data-pmb-theme="newyear"] .shell{position:relative;z-index:1}
+html[data-pmb-theme="newyear"] ::selection{background:#f4c1a8;color:#5c1417}
+html[data-pmb-theme="newyear"] *{scrollbar-color:rgba(196,120,64,.48) transparent;scrollbar-width:thin}
+html[data-pmb-theme="newyear"] a{color:#b3121f}
+html[data-pmb-theme="newyear"] a:hover{color:#c8102e}
+
+/* 顶栏 */
+html[data-pmb-theme="newyear"] .top{background:transparent;border-bottom-color:transparent;box-shadow:none;backdrop-filter:none}
+html[data-pmb-theme="newyear"] .top:before{background:linear-gradient(180deg,rgba(255,247,235,.97) 0%,rgba(255,244,227,.92) 100%)}
+html[data-pmb-theme="newyear"] .mark{background:#fff7e6;border:1px solid #e8b860;box-shadow:0 0 0 4px rgba(255,214,126,.22),0 8px 20px rgba(40,0,0,.16)}
+html[data-pmb-theme="newyear"] .identity b{color:#4a1a1c}
+html[data-pmb-theme="newyear"] .identity small,html[data-pmb-theme="newyear"] .top-note{color:#a56a36;letter-spacing:.16em}
+
+/* 页面标题、印章与标签页 */
+html[data-pmb-theme="newyear"] .intro h1{background:linear-gradient(97deg,#7a0a16 0%,#b3121f 48%,#c18320 100%);-webkit-background-clip:text;background-clip:text;color:transparent!important;letter-spacing:-.05em}
+html[data-pmb-theme="newyear"] .intro p{color:#8c6a5c}
+html[data-pmb-theme="newyear"] .kicker{color:#b3121f}
+html[data-pmb-theme="newyear"] .intro-stamp{background:linear-gradient(145deg,#ffe9ad,#f3c45b 54%,#e2a63a);color:#6d0e14;border:1px solid #dcaa4f;box-shadow:0 8px 20px rgba(150,80,20,.16)}
+html[data-pmb-theme="newyear"] .tabs{border-bottom-color:var(--line)}
+html[data-pmb-theme="newyear"] .tab{color:#947260}
+html[data-pmb-theme="newyear"] .tab:hover{color:#6a2a20}
+html[data-pmb-theme="newyear"] .tab.on{color:#b3121f;border-color:#c8102e}
+
+/* 面板、卡片与按钮 */
+html[data-pmb-theme="newyear"] .box,html[data-pmb-theme="newyear"] .card,html[data-pmb-theme="newyear"] .preset-box,html[data-pmb-theme="newyear"] .field,html[data-pmb-theme="newyear"] .confirm-card{
+  background:linear-gradient(165deg,#fffdf8 0%,#fff5e6 100%);border-color:var(--line);
+  box-shadow:0 10px 28px rgba(140,60,25,.08),inset 0 1px 0 #fff;color:var(--ink);
+}
+html[data-pmb-theme="newyear"] .card:hover,html[data-pmb-theme="newyear"] .preset-btn:hover{border-color:#dba552;box-shadow:0 16px 36px rgba(140,55,25,.14)}
+html[data-pmb-theme="newyear"] .box-title{color:#4a1a1c}
+html[data-pmb-theme="newyear"] .panel-head p,html[data-pmb-theme="newyear"] .conv-id,html[data-pmb-theme="newyear"] .preset-box p,html[data-pmb-theme="newyear"] .field-hint,html[data-pmb-theme="newyear"] .msg,html[data-pmb-theme="newyear"] .footnote{color:var(--muted)}
+html[data-pmb-theme="newyear"] .btn{border-color:#ddb47c;background:rgba(255,251,243,.92);color:#7b2a22;border-radius:12px;box-shadow:0 4px 12px rgba(150,70,30,.08)}
+html[data-pmb-theme="newyear"] .btn:hover{border-color:#c8102e;color:#a40f22;background:#fffdf7;box-shadow:0 8px 20px rgba(160,55,30,.15)}
+html[data-pmb-theme="newyear"] .btn.primary,html[data-pmb-theme="newyear"] .btn-import{background:linear-gradient(135deg,#d81e2c 0%,#b3121f 52%,#8c0d1b 100%);border-color:rgba(255,216,140,.5);color:#ffeab4;box-shadow:0 10px 24px rgba(150,16,28,.30),inset 0 1px 0 rgba(255,235,180,.38)}
+html[data-pmb-theme="newyear"] .btn.primary:hover,html[data-pmb-theme="newyear"] .btn-import:hover{background:linear-gradient(135deg,#e62e38 0%,#c21627 52%,#9d1220 100%);border-color:transparent;color:#fff3cf}
+html[data-pmb-theme="newyear"] .btn.dark{background:linear-gradient(135deg,#4c1118,#7a1a22);border-color:rgba(255,214,130,.25);color:#ffe5ae}
+html[data-pmb-theme="newyear"] .btn.danger{color:#b3121f;border-color:#e3a79d;background:#fff7f1}
+html[data-pmb-theme="newyear"] .btn.danger:hover{background:#fde7e1;border-color:#d48174;color:#960e1c}
+html[data-pmb-theme="newyear"] .msg{color:#8c6a5c}
+html[data-pmb-theme="newyear"] .msg.err{background:#fde5df;color:#a81322;border:1px solid #efb6aa}
+html[data-pmb-theme="newyear"] .msg.ok:not(:empty){color:#216c52}
+html[data-pmb-theme="newyear"] .conv-count{background:#f9ecd5;color:#8a5216;border:1px solid #e5c083}
+html[data-pmb-theme="newyear"] .conv-title{color:#4a1a1c}
+html[data-pmb-theme="newyear"] .lines{background:#fff9ef;color:#553026;border:1px solid #ecd8bb}
+html[data-pmb-theme="newyear"] .line{border-color:#f1e2cc;color:#6a4034}
+html[data-pmb-theme="newyear"] .preset-btn{background:#fffdf8;border-color:#e8d1ae;color:#6a3528}
+html[data-pmb-theme="newyear"] .preset-btn small{color:#94705f}
+html[data-pmb-theme="newyear"] .preset-btn.on{background:linear-gradient(145deg,#fdeccf,#fff6e8);border-color:#e5bf82;color:#a52324}
+html[data-pmb-theme="newyear"] .field label{color:#5e3528}
+html[data-pmb-theme="newyear"] .field input,html[data-pmb-theme="newyear"] .field select,html[data-pmb-theme="newyear"] .field textarea,html[data-pmb-theme="newyear"] .switch-control input{background:#fffdf8;color:#4a231d;border-color:#dfbb86}
+html[data-pmb-theme="newyear"] .field input::placeholder,html[data-pmb-theme="newyear"] .field textarea::placeholder{color:#b3977f}
+html[data-pmb-theme="newyear"] .field input:focus,html[data-pmb-theme="newyear"] .field select:focus,html[data-pmb-theme="newyear"] .field textarea:focus{border-color:#c8102e;box-shadow:0 0 0 3px rgba(200,16,46,.13)}
+html[data-pmb-theme="newyear"] .switch-control input{background:#e5cfb4}
+html[data-pmb-theme="newyear"] .switch-control input:checked{background:linear-gradient(135deg,#d81e2c,#a50f1f)}
+
+/* 自我唤醒：红金主视觉 */
+html[data-pmb-theme="newyear"] .wake-controls{background:radial-gradient(circle at 86% 10%,rgba(255,210,126,.42),transparent 9rem),radial-gradient(circle at 4% 100%,rgba(255,120,94,.30),transparent 14rem),linear-gradient(145deg,#8e0d1b,#b3121f 58%,#6f0a16);border:1px solid #e2b257;box-shadow:0 14px 34px rgba(120,15,25,.25),inset 0 1px 0 rgba(255,228,170,.25);color:#fff5df}
+html[data-pmb-theme="newyear"] .wake-controls .kicker{color:#ffd98f}
+html[data-pmb-theme="newyear"] .wake-controls h2{color:#fff8e8}
+html[data-pmb-theme="newyear"] .wake-controls p{color:rgba(255,239,214,.84)}
+html[data-pmb-theme="newyear"] .wake-controls .btn{background:rgba(255,244,222,.12);color:#ffeccd;border-color:rgba(255,214,130,.48)}
+html[data-pmb-theme="newyear"] .wake-controls .btn:hover{background:rgba(255,244,222,.22);color:#fff7e6;border-color:#ffd98f}
+html[data-pmb-theme="newyear"] .wake-controls .btn.primary{background:linear-gradient(135deg,#ffeab0 0%,#f7ce72 52%,#e8ad45 100%);border-color:#d9a03c;color:#6c1015;box-shadow:0 8px 20px rgba(40,0,0,.22)}
+html[data-pmb-theme="newyear"] .wake-controls .btn.primary:hover{background:linear-gradient(135deg,#fff1c4 0%,#fbd889 52%,#efbb5c 100%);color:#5b0d12}
+html[data-pmb-theme="newyear"] .wake-info .line b{color:#4a1a1c}
+
+/* 弹窗 */
+html[data-pmb-theme="newyear"] .confirm-modal{background:rgba(46,6,10,.55);backdrop-filter:blur(8px)}
+html[data-pmb-theme="newyear"] .confirm-card{background:linear-gradient(168deg,#fffdf8,#fff5e6);border-color:#e5c188;box-shadow:0 30px 80px rgba(50,12,10,.35)}
+html[data-pmb-theme="newyear"] .confirm-card h3{color:#4a1a1c}
+html[data-pmb-theme="newyear"] .footnote{color:#8c6a5c}
+@media(max-width:620px){
+  html[data-pmb-theme="newyear"] .top{background:transparent;backdrop-filter:none}
+  html[data-pmb-theme="newyear"] .shell{padding-left:13px;padding-right:13px}
+  html[data-pmb-theme="newyear"] .intro h1{font-size:29px}
+  html[data-pmb-theme="newyear"] .mark{flex:0 0 40px;width:40px;height:40px}
+  html[data-pmb-theme="newyear"] .identity{gap:10px}
+  html[data-pmb-theme="newyear"] .identity b{font-size:15px}
+}
+
+
+/* 新春灯笼装饰（仅在窄屏显示，避免遮挡顶栏说明） */
+html[data-pmb-theme="newyear"] .ny-old-decor{display:none}
+@media(max-width:620px){
+  html[data-pmb-theme="newyear"] .ny-old-decor{display:flex;position:absolute;right:8px;top:-4px;gap:1px;pointer-events:none;filter:drop-shadow(0 6px 8px rgba(50,0,0,.25));z-index:2}
+  html[data-pmb-theme="newyear"] .ny-old-decor .ny-lantern{width:38px;height:72px;display:block}
+}
+</style>
 </head>
 <body><div class="shell">
-<header class="top"><div class="identity"><div class="mark"><img src="./logo.png" alt="记忆心插件图标"></div><div><b>记忆心 · 回忆心</b><small>MEMORY HEART / 1.9.0</small></div></div><div class="top-note">LOCAL HISTORY · IMPORT · SELF WAKE</div></header>
+<header class="top"><div class="identity"><div class="mark"><img src="./logo.png" alt="记忆心插件图标"></div><div><b>记忆心 · 回忆心</b><small>MEMORY HEART / 1.9.6</small></div></div><div class="top-note">LOCAL HISTORY · IMPORT · SELF WAKE</div><div class="ny-old-decor" aria-hidden="true"><svg class="ny-lantern" viewBox="0 0 64 120" aria-hidden="true">
+<ellipse cx="32" cy="48" rx="31" ry="32" fill="rgba(255,205,90,.11)"/>
+<path d="M32 0v10" stroke="#f6d27a" stroke-width="2.4" stroke-linecap="round"/>
+<circle cx="32" cy="4" r="2.1" fill="none" stroke="#ffe1a0" stroke-width="1.3"/>
+<path d="M25 10c4 3 10 3 14 0" fill="none" stroke="#f6c85f" stroke-width="1.5" stroke-linecap="round"/>
+<rect x="18" y="12" width="28" height="8" rx="3" fill="#f2bf55" stroke="#ffe7a3" stroke-width="1"/>
+<path d="M22 15h16M24 17.5h12" stroke="#c88625" stroke-width="1" opacity=".6" stroke-linecap="round"/>
+<ellipse cx="32" cy="47" rx="27" ry="29" fill="#c8102e" stroke="#f6d27a" stroke-width="2.5"/>
+<ellipse cx="23" cy="34" rx="9" ry="14" fill="rgba(255,130,105,.18)" transform="rotate(-18 23 34)"/>
+<path d="M7 43h50M9 57h46M19 25c8 7 18 7 26 0M19 69c8-6 18-6 26 0" fill="none" stroke="#f4c558" stroke-width="1.8" opacity=".8" stroke-linecap="round"/>
+<path d="M14 32c4 2 6 5 7 9M50 32c-4 2-6 5-7 9M14 62c4-2 6-5 7-9M50 62c-4-2-6-5-7-9" fill="none" stroke="#f4c558" stroke-width="1.2" opacity=".55" stroke-linecap="round"/>
+<path d="M22 21c6 5 14 5 20 0M22 73c6-5 14-5 20 0" fill="none" stroke="#ffe7a3" stroke-width="1" opacity=".6" stroke-linecap="round"/>
+<circle cx="32" cy="47" r="18.3" fill="none" stroke="#ffe6a8" stroke-width="1" stroke-dasharray="1.4 2.6" opacity=".88"/>
+<circle cx="32" cy="47" r="15.6" fill="rgba(100,4,15,.44)" stroke="#ffe6a8" stroke-width="1.6"/>
+<circle cx="32" cy="47" r="13.8" fill="none" stroke="#f2bf55" stroke-width=".75" opacity=".85"/>
+<text x="32" y="54" text-anchor="middle" font-size="21" font-weight="900" fill="#ffe8a6" font-family="'Songti SC','Noto Serif SC',serif">新</text>
+<rect x="20" y="73" width="24" height="7" rx="3" fill="#f2bf55" stroke="#ffe7a3" stroke-width="1"/>
+<path d="M24 76.5h16" stroke="#c88625" stroke-width="1" opacity=".6" stroke-linecap="round"/>
+<path d="M32 80v3" stroke="#f6c85f" stroke-width="1.5" stroke-linecap="round"/>
+<path d="M32 83c-5-2-6 3-2 4 2 .8 2 1.8 2 2.8 0-1 0-2 2-2.8 4-1 3-6-2-4z" fill="#c8102e" stroke="#f6d27a" stroke-width="1.1"/>
+<path d="M27 85c-3 0-4 3-1 4M37 85c3 0 4 3 1 4" fill="none" stroke="#f6d27a" stroke-width="1.1" stroke-linecap="round"/>
+<circle cx="32" cy="91" r="3" fill="#f6d27a" stroke="#fff0c4" stroke-width=".9"/>
+<path d="M25 95v15M28 95v20M31 95v24M34 95v24M37 95v20M40 95v15" stroke="#f6c85f" stroke-width="1.7" stroke-linecap="round"/>
+<circle cx="25" cy="111" r="1.5" fill="#ffdf8f"/><circle cx="28" cy="116" r="1.6" fill="#f6c85f"/><circle cx="31" cy="119" r="1.7" fill="#ffdf8f"/><circle cx="34" cy="119" r="1.7" fill="#ffdf8f"/><circle cx="37" cy="116" r="1.6" fill="#f6c85f"/><circle cx="40" cy="111" r="1.5" fill="#ffdf8f"/>
+</svg>
+<svg class="ny-lantern" viewBox="0 0 64 120" aria-hidden="true">
+<ellipse cx="32" cy="48" rx="31" ry="32" fill="rgba(255,205,90,.11)"/>
+<path d="M32 0v10" stroke="#f6d27a" stroke-width="2.4" stroke-linecap="round"/>
+<circle cx="32" cy="4" r="2.1" fill="none" stroke="#ffe1a0" stroke-width="1.3"/>
+<path d="M25 10c4 3 10 3 14 0" fill="none" stroke="#f6c85f" stroke-width="1.5" stroke-linecap="round"/>
+<rect x="18" y="12" width="28" height="8" rx="3" fill="#f2bf55" stroke="#ffe7a3" stroke-width="1"/>
+<path d="M22 15h16M24 17.5h12" stroke="#c88625" stroke-width="1" opacity=".6" stroke-linecap="round"/>
+<ellipse cx="32" cy="47" rx="27" ry="29" fill="#c8102e" stroke="#f6d27a" stroke-width="2.5"/>
+<ellipse cx="23" cy="34" rx="9" ry="14" fill="rgba(255,130,105,.18)" transform="rotate(-18 23 34)"/>
+<path d="M7 43h50M9 57h46M19 25c8 7 18 7 26 0M19 69c8-6 18-6 26 0" fill="none" stroke="#f4c558" stroke-width="1.8" opacity=".8" stroke-linecap="round"/>
+<path d="M14 32c4 2 6 5 7 9M50 32c-4 2-6 5-7 9M14 62c4-2 6-5 7-9M50 62c-4-2-6-5-7-9" fill="none" stroke="#f4c558" stroke-width="1.2" opacity=".55" stroke-linecap="round"/>
+<path d="M22 21c6 5 14 5 20 0M22 73c6-5 14-5 20 0" fill="none" stroke="#ffe7a3" stroke-width="1" opacity=".6" stroke-linecap="round"/>
+<circle cx="32" cy="47" r="18.3" fill="none" stroke="#ffe6a8" stroke-width="1" stroke-dasharray="1.4 2.6" opacity=".88"/>
+<circle cx="32" cy="47" r="15.6" fill="rgba(100,4,15,.44)" stroke="#ffe6a8" stroke-width="1.6"/>
+<circle cx="32" cy="47" r="13.8" fill="none" stroke="#f2bf55" stroke-width=".75" opacity=".85"/>
+<text x="32" y="54" text-anchor="middle" font-size="21" font-weight="900" fill="#ffe8a6" font-family="'Songti SC','Noto Serif SC',serif">年</text>
+<rect x="20" y="73" width="24" height="7" rx="3" fill="#f2bf55" stroke="#ffe7a3" stroke-width="1"/>
+<path d="M24 76.5h16" stroke="#c88625" stroke-width="1" opacity=".6" stroke-linecap="round"/>
+<path d="M32 80v3" stroke="#f6c85f" stroke-width="1.5" stroke-linecap="round"/>
+<path d="M32 83c-5-2-6 3-2 4 2 .8 2 1.8 2 2.8 0-1 0-2 2-2.8 4-1 3-6-2-4z" fill="#c8102e" stroke="#f6d27a" stroke-width="1.1"/>
+<path d="M27 85c-3 0-4 3-1 4M37 85c3 0 4 3 1 4" fill="none" stroke="#f6d27a" stroke-width="1.1" stroke-linecap="round"/>
+<circle cx="32" cy="91" r="3" fill="#f6d27a" stroke="#fff0c4" stroke-width=".9"/>
+<path d="M25 95v15M28 95v20M31 95v24M34 95v24M37 95v20M40 95v15" stroke="#f6c85f" stroke-width="1.7" stroke-linecap="round"/>
+<circle cx="25" cy="111" r="1.5" fill="#ffdf8f"/><circle cx="28" cy="116" r="1.6" fill="#f6c85f"/><circle cx="31" cy="119" r="1.7" fill="#ffdf8f"/><circle cx="34" cy="119" r="1.7" fill="#ffdf8f"/><circle cx="37" cy="116" r="1.6" fill="#f6c85f"/><circle cx="40" cy="111" r="1.5" fill="#ffdf8f"/>
+</svg>
+</div></header>
 <section class="intro"><div><div class="kicker">THE ORIGINAL RECORDS</div><h1>原始对话与系统控制。</h1><p>浏览私聊历史，按需导入原始消息，管理记忆心的检索与自我唤醒行为。</p></div><div class="intro-stamp">PRIVATE BY DESIGN<br>LOCAL FIRST</div></section>
 <nav class="tabs" aria-label="回忆心导航"><button class="tab on" data-p="hist" type="button">01　对话档案</button><button class="tab" data-p="conf" type="button">02　检索与系统设置</button><button class="tab" data-p="wake" type="button">03　自我唤醒</button></nav>
 <section class="panel on" id="hist"><div class="panel-head"><div><h2>私聊历史档案</h2><p>查看 AstrBot 可读取的历史会话；选择单个会话导入，或一次导入全部私聊。</p></div><div class="actions"><button class="btn" id="btnRefresh" type="button">刷新历史</button><button class="btn primary" id="btnImportAll" type="button">导入全部私聊</button><button class="btn danger" id="btnClearHist" type="button">清空插件历史</button></div></div><div class="msg" id="histMsg" role="status"></div><div class="history-grid"><div class="box"><div class="box-title">会话列表</div><div class="conv-grid" id="convList"><div class="card">正在读取会话…</div></div></div><aside class="box"><div class="box-title">导入说明</div><div class="line">只导入私聊历史，不会改写 AstrBot 原始会话数据。</div><div class="line">重复消息会依据来源标识去重；无法恢复的时间戳会明确保留为未知。</div><div class="line">旧聊天导入后仍需在记忆心按需生成长期记忆候选，不会自动篡改现有主题。</div><button class="btn" id="btnReloadHist" type="button" style="margin-top:13px;width:100%">重新加载会话</button><div id="clearMsg" class="msg"></div><button class="btn danger" id="btnClearHist2" type="button" style="margin-top:7px;width:100%">清空插件聊天记录</button></aside></div></section>
